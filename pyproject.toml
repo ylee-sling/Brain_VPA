@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "brain-vpa"
+version = "0.1.0"
+description = "Brain-VPA: a unified eight-part cortico-cerebellar stack for multi-rate embodied control, 100% on-device"
+requires-python = ">=3.11"
+dependencies = ["numpy>=1.26"]
+
+[project.optional-dependencies]
+# Neural models, training and offline consolidation (M2 onward).
+models = ["torch>=2.2"]
+# SMT checks V1-V5 of the consolidation daemon (M5).
+consolidation = ["z3-solver>=4.12"]
+dev = ["pytest>=8", "mypy>=1.10", "ruff>=0.5"]
+
+[tool.setuptools.packages.find]
+include = ["brain_vpa*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-ra --strict-markers"
+
+[tool.mypy]
+strict = true
+warn_unreachable = true
+files = ["brain_vpa"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "RUF", "SIM", "PL"]
+ignore = [
+    "PLR0913", # explicit keyword interfaces are intended at module boundaries
+    "PLR2004", # paper constants appear as literals in tests
+    "PLR0911",
+    "PLR0912",
+    "PLR0915",
+]
