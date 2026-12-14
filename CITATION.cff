@@ -14,7 +14,7 @@ url: "https://arxiv.org/abs/2612.16461v1"
 identifiers:
   - type: other
     value: "arXiv:2612.16461v1"
-    description: "arXiv preprint"
+    description: "arXiv preprint, primary class cs.RO (Robotics)"
 keywords:
   - embodied AI
   - JEPA
@@ -29,8 +29,9 @@ preferred-citation:
       given-names: Yeonseok
       affiliation: "SLING AI Inc."
   year: 2026
-  journal: "arXiv preprint arXiv:2612.16461"
+  journal: "arXiv preprint arXiv:2612.16461 [cs.RO]"
   url: "https://arxiv.org/abs/2612.16461v1"
   identifiers:
     - type: other
       value: "arXiv:2612.16461v1"
+      description: "arXiv preprint, primary class cs.RO (Robotics)"

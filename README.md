@@ -11,7 +11,7 @@
 This repository is the official open-source implementation of
 
 > Yeonseok Lee (SLING AI Inc.), *Brain-VPA: A Unified Eight-Part Cortico-Cerebellar Architecture
-> for Multi-Rate Embodied Control*, [arXiv:2612.16461v1](https://arxiv.org/abs/2612.16461v1), 2026.
+> for Multi-Rate Embodied Control*, [arXiv:2612.16461v1](https://arxiv.org/abs/2612.16461v1) [cs.RO], 2026.
 
 Brain-VPA is a control stack for embodied agents that runs **entirely on the device**: a small,
 fast subcortical loop (encoder, forward predictor, flow-matching solver, deterministic shield)
@@ -239,6 +239,7 @@ Non-loopback planner URLs are refused: the stack has no cloud dependency at run 
   year          = {2026},
   eprint        = {2612.16461},
   archivePrefix = {arXiv},
+  primaryClass  = {cs.RO},
   note          = {arXiv:2612.16461v1},
   url           = {https://arxiv.org/abs/2612.16461v1}
 }
