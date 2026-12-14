@@ -1,0 +1,280 @@
+# Copyright (C) 2026 SLING AI Inc.
+# SPDX-License-Identifier: GPL-3.0-only
+"""Calibration and readiness tools (run after training, before any closed-loop test).
+
+* ``identify_delay``: fits the dead time ``T_dead`` and the first-order lag ``T_lag`` of the
+  velocity loop from a logged command and response (remedy S2; inputs of Proposition 4).
+* split-conformal gate threshold ``tau`` (Lemma 1) from held-out episodes;
+* dispersion thresholds ``sigma_lo`` and ``sigma_crit`` as quantiles of validation dispersion;
+* k-NN banks for the latent support test (G1) and the thalamic OOD score (G2);
+* decision-latency profile of this machine for the governor's configuration set.
+
+Thresholds are never transferred between domains (S3): rerun this on data from the domain
+the stack will run in.
+
+Launch::
+
+    brain-vpa-calibrate --checkpoint runs/stage2/models.pt --data /data/brain_vpa/val \\
+        --out runs/calibration --profile-latency 200 --delay-log logs/step_response.npz
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import time
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import numpy.typing as npt
+import torch
+import yaml
+
+from ..basal_ganglia.milestone_fsm import conformal_threshold
+from ..cerebellum.forward import dispersion
+from ..models import TINY_MODEL, ModelConfig, SubcorticalModels
+from ..numerics import KnnScore
+from .common import resolve_spec
+from .data import EpisodeSet, load_episodes, synthetic_episodes
+
+__all__ = [
+    "DelayModel",
+    "calibrate_from_episodes",
+    "gate_scores",
+    "identify_delay",
+    "main",
+    "profile_latency",
+]
+
+F64 = npt.NDArray[np.float64]
+
+
+@dataclass(frozen=True, slots=True)
+class DelayModel:
+    """First-order lag with dead time: ``T_lag v'(t) = u(t - T_dead) - v(t)``.
+
+    Attributes:
+        t_dead_us, t_lag_us: identified delays [us].
+        residual: root-mean-square one-step prediction error in the units of the response.
+    """
+
+    t_dead_us: int
+    t_lag_us: int
+    residual: float
+
+
+def identify_delay(
+    t_us: npt.NDArray[Any],
+    command: npt.NDArray[Any],
+    response: npt.NDArray[Any],
+    *,
+    max_dead_us: int = 1_000_000,
+) -> DelayModel:
+    """Fit ``T_dead`` and ``T_lag`` to a uniformly sampled command/response log.
+
+    The lag equation is discretised exactly for a command held over a sample,
+    ``v[k+1] = a v[k] + (1 - a) u[k - n]`` with ``a = exp(-dt / T_lag)``. For each dead time
+    ``n dt`` the coefficient ``a`` follows from least squares; the pair with the smallest
+    residual is returned. The log must excite the loop (steps or a chirp).
+    """
+    times = np.asarray(t_us, dtype=np.int64)
+    u = np.asarray(command, dtype=np.float64)
+    v = np.asarray(response, dtype=np.float64)
+    if not (times.shape == u.shape == v.shape) or times.ndim != 1 or times.shape[0] < 16:
+        raise ValueError("need three equally long vectors with at least 16 samples")
+    steps = np.diff(times)
+    dt_us = int(np.median(steps))
+    if dt_us <= 0 or int(np.abs(steps - dt_us).max()) > dt_us // 10:
+        raise ValueError("the log must be uniformly sampled")
+    best: tuple[float, int, float] | None = None
+    for n in range(max_dead_us // dt_us + 1):
+        if v.shape[0] - 1 - n < 8:
+            break
+        now, nxt = v[n:-1], v[n + 1 :]
+        delayed = u[: v.shape[0] - 1 - n]
+        # v[k+1] - u[k-n] = a (v[k] - u[k-n])
+        x, y = now - delayed, nxt - delayed
+        denominator = float(x @ x)
+        if denominator <= 1e-12:
+            continue
+        a = min(max(float(x @ y) / denominator, 0.0), 1.0 - 1e-9)
+        residual = float(np.sqrt(np.mean((y - a * x) ** 2)))
+        if best is None or residual < best[0] - 1e-12:
+            best = (residual, n, a)
+    if best is None:
+        raise ValueError("the command never differs from the response: nothing to identify")
+    residual, n, a = best
+    t_lag_us = 0 if a <= 0.0 else round(-dt_us / math.log(a))
+    return DelayModel(t_dead_us=n * dt_us, t_lag_us=t_lag_us, residual=residual)
+
+
+@torch.no_grad()
+def gate_scores(
+    models: SubcorticalModels,
+    data: EpisodeSet,
+    *,
+    batches: int,
+    batch_size: int,
+    rng: np.random.Generator,
+) -> tuple[F64, F64, F64, npt.NDArray[np.float32]]:
+    """Encode held-out samples and return the nonconformity scores ``||z_t - z_g||_2`` of
+    states that have not reached their milestone (the sampler only draws steps at least
+    ``max(nu, H)`` decisions before the end of an episode), the ensemble dispersion, the
+    latents and the class tokens."""
+    scores, sigmas, latents, tokens = [], [], [], []
+    scale = float(models.latent_scale.item())
+    stream = data.batches(batch_size, rng)
+    for _ in range(batches):
+        batch = next(stream)
+        z, cls = models.encode(batch.views)
+        z_goal, _ = models.encode(batch.views_goal)
+        heads = models.predict(z, batch.u, batch.a_bar)
+        sigmas.append(dispersion(heads, scale).double().numpy())
+        latents.append(z.double().numpy())
+        tokens.append(cls.float().numpy())
+        scores.append(torch.linalg.vector_norm(z - z_goal, dim=-1).double().numpy())
+    return (
+        np.concatenate(scores),
+        np.concatenate(sigmas),
+        np.concatenate(latents),
+        np.concatenate(tokens),
+    )
+
+
+def profile_latency(models: SubcorticalModels, *, repeats: int, seed: int = 0) -> dict[str, Any]:
+    """Wall-clock latency of one decision (encode, select, predict, solve) on this machine,
+    for each ``(K, n_e)``: median and 99th percentile [us]. Run it on the target board in the
+    power mode of interest; the numbers of a workstation say nothing about a Jetson."""
+    spec = models.spec
+    generator = torch.Generator().manual_seed(seed)
+    views = torch.rand((1, spec.n_views, *spec.obs_shape), generator=generator)
+    state = torch.zeros(1, spec.d_state)
+    a_bar = torch.zeros(1, spec.d_action)
+    c_text = torch.zeros(1, spec.d_text)
+    noise = torch.randn((1, spec.horizon_knots, spec.d_action), generator=generator)
+    goal_feature = torch.zeros(1, spec.d_goal_feature) if spec.d_goal_feature else None
+    enabled = torch.ones(models.n_primitives, dtype=torch.bool)
+    out: dict[str, Any] = {}
+    with torch.no_grad():
+        for k in (1, 2):
+            for n_e in sorted({min(3, spec.n_ensemble), spec.n_ensemble}):
+                samples = []
+                for _ in range(repeats):
+                    start = time.perf_counter_ns()
+                    z, _ = models.encode(views)
+                    models.act(
+                        z, z, c_text, state, a_bar, noise,
+                        enabled=enabled, goal_feature=goal_feature, euler_steps=k, n_active=n_e,
+                    )  # fmt: skip
+                    samples.append((time.perf_counter_ns() - start) / 1_000.0)
+                out[f"K{k}_ne{n_e}"] = {
+                    "median_us": round(float(np.median(samples))),
+                    "p99_us": round(float(np.quantile(samples, 0.99))),
+                }
+    return out
+
+
+def calibrate_from_episodes(
+    models: SubcorticalModels,
+    data: EpisodeSet,
+    *,
+    eps: float = 0.05,
+    sigma_quantiles: tuple[float, float] = (0.90, 0.99),
+    batches: int = 16,
+    batch_size: int = 32,
+    seed: int = 0,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Compute the calibrated thresholds and the k-NN banks.
+
+    Returns:
+        ``(overrides, arrays)``: a mapping that overrides ``StackConfig`` fields, and the
+        arrays of ``calibration.npz`` (support bank, OOD bank and their scales).
+    """
+    rng = np.random.default_rng(seed)
+    spec_dtype = models.spec.latent_dtype
+    scores, sigmas, latents, tokens = gate_scores(
+        models, data, batches=batches, batch_size=batch_size, rng=rng
+    )
+    tau = conformal_threshold(scores, eps)
+    # Goal latents travel as FP16 on the D-bus; the bank holds the same representable values,
+    # so that a retrieved goal is a bank entry exactly.
+    latents = latents.astype(spec_dtype).astype(np.float64)
+    sigma_lo, sigma_crit = (float(np.quantile(sigmas, q)) for q in sigma_quantiles)
+    if sigma_crit <= sigma_lo:
+        sigma_crit = sigma_lo * 1.5 + 1e-6
+    k = min(5, latents.shape[0] - 1)
+
+    # The scale is never below the FP16 resolution of the stored features.
+    def resolution(x: npt.NDArray[Any]) -> float:
+        return float(np.abs(x).max()) * 2.0**-10 * math.sqrt(x.shape[1]) + 1e-12
+
+    support = KnnScore(latents, k=k, min_scale=resolution(latents))
+    ood = KnnScore(tokens, k=k, min_scale=resolution(tokens))
+    overrides = {
+        "fast": {"gate_threshold": float(tau)},
+        "attenuation": {"sigma_lo": sigma_lo, "sigma_crit": sigma_crit},
+    }
+    arrays: dict[str, Any] = {
+        "support_bank": latents.astype(np.float32),
+        "support_scale": np.array(support.scale),
+        "ood_bank": tokens.astype(np.float32),
+        "ood_scale": np.array(ood.scale),
+        "gate_scores": scores,
+        "eps": np.array(eps),
+    }
+    return overrides, arrays
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Brain-VPA calibration and readiness tools")
+    parser.add_argument("--checkpoint", type=Path, help="models.pt of stage 2")
+    parser.add_argument("--data", type=Path, help="held-out episodes (.npz directory)")
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--synthetic", action="store_true")
+    parser.add_argument("--tiny", action="store_true", help="tiny model, for smoke tests")
+    parser.add_argument("--eps", type=float, default=0.05, help="false-pass level of Lemma 1")
+    parser.add_argument("--delay-log", type=Path, help=".npz with t_us, command, response")
+    parser.add_argument("--profile-latency", type=int, default=0, metavar="N")
+    parser.add_argument("--embodiment", default="quadrotor_px4_sitl")
+    args = parser.parse_args(argv)
+    args.out.mkdir(parents=True, exist_ok=True)
+    spec = resolve_spec(args.embodiment)
+    cfg = ModelConfig(**TINY_MODEL) if args.tiny else ModelConfig()
+    models = SubcorticalModels(spec, cfg)
+    if args.checkpoint is not None:
+        payload: dict[str, Any] = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
+        models.load_checkpoint(payload)
+    models.eval()
+    summary: dict[str, Any] = {}
+    if args.delay_log is not None:
+        with np.load(args.delay_log) as log:
+            delay = identify_delay(log["t_us"], log["command"], log["response"])
+        summary["delay"] = {
+            "t_dead_us": delay.t_dead_us,
+            "t_lag_us": delay.t_lag_us,
+            "residual": delay.residual,
+        }
+    if args.synthetic or args.data is not None:
+        episodes = (
+            synthetic_episodes(spec, n_episodes=4, length=48, seed=1)
+            if args.synthetic
+            else load_episodes(args.data)
+        )
+        data = EpisodeSet(episodes, spec, nu=cfg.nu)
+        overrides, arrays = calibrate_from_episodes(models, data, eps=args.eps)
+        (args.out / "calibration.yaml").write_text(yaml.safe_dump(overrides), encoding="utf-8")
+        np.savez(args.out / "calibration.npz", **arrays)
+        summary["thresholds"] = overrides
+    if args.profile_latency > 0:
+        summary["latency"] = profile_latency(models, repeats=args.profile_latency)
+    (args.out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(summary, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

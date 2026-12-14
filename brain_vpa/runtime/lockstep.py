@@ -1,0 +1,216 @@
+# Copyright (C) 2026 SLING AI Inc.
+# SPDX-License-Identifier: GPL-3.0-only
+"""Runners: lockstep (virtual time, Stage S0) and threaded (wall clock).
+
+``LockstepRunner`` is Algorithm 1 executed by one thread in virtual time. Every run with the
+same seeds is identical, which is what paired missions and the tests need. A decision can be
+given a compute latency in ticks; the chunk then arrives that much after its capture time, so
+capture-time indexing and the cross-fade are exercised as on hardware.
+
+``ThreadedRunner`` runs the reflex tier and the fast tier on two threads against the wall
+clock. It is a functional test bed: under the GIL it gives no timing guarantee. The pacing
+sleeps live here, outside the fast path, and each loop only sleeps until its own next tick.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+from collections import deque
+from collections.abc import Callable
+from dataclasses import dataclass, field
+
+from ..contracts.clock import ManualClock, MultiRateTicker, SystemMonotonicClock, TierSchedule
+from ..contracts.world import Observation
+from ..embodiments.quadrotor import Plant
+from .fast_loop import DecisionReport, FastLoop
+from .reflex_loop import ReflexLoop
+
+__all__ = ["LockstepRunner", "RunSummary", "ThreadedRunner"]
+
+
+@dataclass(slots=True)
+class RunSummary:
+    """Counters of a run."""
+
+    ticks: int = 0
+    decisions: int = 0
+    interrupts: int = 0
+    installs: int = 0
+    milestone_advances: int = 0
+    holds: int = 0
+    shield_interventions: int = 0
+    max_level: int = 0
+    complete: bool = False
+    terminal: bool = False
+    reports: list[DecisionReport] = field(default_factory=list)
+
+    def absorb(self, report: DecisionReport, *, keep: bool) -> None:
+        self.decisions += 1
+        self.interrupts += int(report.raised is not None)
+        self.installs += int(report.installed)
+        self.milestone_advances += int(report.advanced)
+        self.max_level = max(self.max_level, int(report.level))
+        self.complete, self.terminal = report.complete, report.terminal
+        if keep:
+            self.reports.append(report)
+
+
+class LockstepRunner:
+    """Deterministic single-thread scheduler over the three tiers.
+
+    Args:
+        schedule: tier schedule.
+        clock: virtual clock shared by every module.
+        plant: vehicle or simulator.
+        reflex, fast: the two fast tiers.
+        governor: called on governor ticks with ``(tick, now_us)`` (Algorithm 1, lines 20-22).
+        background: called on every tick with ``now_us``; stands in for the asynchronous
+            parties (cortex link, hippocampus writer), which never block the tiers above.
+        decision_divider: returns the governor's current divider of the decision rate.
+        latency_ticks: compute latency of a decision in ticks.
+    """
+
+    def __init__(
+        self,
+        *,
+        schedule: TierSchedule,
+        clock: ManualClock,
+        plant: Plant,
+        reflex: ReflexLoop,
+        fast: FastLoop,
+        governor: Callable[[int, int], None] | None = None,
+        background: Callable[[int], None] | None = None,
+        decision_divider: Callable[[], int] | None = None,
+        latency_ticks: int = 0,
+    ) -> None:
+        if latency_ticks < 0:
+            raise ValueError("latency_ticks must be >= 0")
+        self._schedule = schedule
+        self._clock = clock
+        self._plant = plant
+        self._reflex = reflex
+        self._fast = fast
+        self._governor = governor
+        self._background = background
+        self._divider = decision_divider
+        self._latency = latency_ticks
+        self._ticker = MultiRateTicker(schedule, t0_us=clock.now_us())
+        self._pending: deque[tuple[int, int, Observation]] = deque()
+        self.summary = RunSummary()
+
+    def step(self, *, keep_reports: bool = False) -> DecisionReport | None:
+        """Run one brainstem tick and whatever slower work falls on it."""
+        event = self._ticker.step()
+        now = self._clock.set(event.t_nominal_us)
+        out = self._reflex.tick(now)
+        self.summary.ticks += 1
+        self.summary.holds += int(out.hold)
+        self.summary.shield_interventions += int(out.intervened)
+        divider = 1 if self._divider is None else max(1, self._divider())
+        if event.is_decision and event.decision_index % divider == 0:
+            self._pending.append((event.n + self._latency, event.n, self._plant.observe(now)))
+        report: DecisionReport | None = None
+        while self._pending and self._pending[0][0] <= event.n:
+            _, capture_tick, obs = self._pending.popleft()
+            report = self._fast.decide(capture_tick, now, obs)
+            self.summary.absorb(report, keep=keep_reports)
+        if event.is_governor and self._governor is not None:
+            self._governor(event.n, now)
+        if self._background is not None:
+            self._background(now)
+        self._plant.step(self._schedule.delta_b_us)
+        return report
+
+    def run(self, n_ticks: int, *, keep_reports: bool = False) -> RunSummary:
+        for _ in range(n_ticks):
+            self.step(keep_reports=keep_reports)
+        return self.summary
+
+
+class ThreadedRunner:
+    """Reflex and fast tiers on separate threads against the wall clock."""
+
+    def __init__(
+        self,
+        *,
+        schedule: TierSchedule,
+        clock: SystemMonotonicClock,
+        plant: Plant,
+        reflex: ReflexLoop,
+        fast: FastLoop,
+    ) -> None:
+        self._schedule = schedule
+        self._clock = clock
+        self._plant = plant
+        self._reflex = reflex
+        self._fast = fast
+        self._stop = threading.Event()
+        self._errors: list[BaseException] = []
+        self.reflex_ticks = 0
+        self.decisions = 0
+        self.max_reflex_lateness_us = 0
+
+    def _sleep_until(self, deadline_us: int) -> None:
+        remaining = deadline_us - self._clock.now_us()
+        if remaining > 0:
+            time.sleep(remaining / 1e6)
+
+    def _reflex_thread(self, t0_us: int) -> None:
+        ticker = MultiRateTicker(self._schedule, t0_us=t0_us)
+        try:
+            while not self._stop.is_set():
+                self._sleep_until(ticker.next_deadline_us())
+                event = ticker.advance_to(self._clock.now_us())
+                if event is None:
+                    continue
+                now = self._clock.now_us()
+                self._reflex.tick(now)
+                self._plant.step((1 + event.skipped) * self._schedule.delta_b_us)
+                self.reflex_ticks += 1
+                self.max_reflex_lateness_us = max(
+                    self.max_reflex_lateness_us, ticker.lateness_us(now)
+                )
+        except BaseException as exc:
+            self._errors.append(exc)
+            self._stop.set()
+
+    def _fast_thread(self, t0_us: int) -> None:
+        period = self._schedule.t_d_us
+        index = 0
+        try:
+            while not self._stop.is_set():
+                self._sleep_until(t0_us + index * period)
+                now = self._clock.now_us()
+                index = max(index, (now - t0_us) // period)
+                self._fast.decide(index * self._schedule.n_d, now, self._plant.observe(now))
+                self.decisions += 1
+                index += 1
+        except BaseException as exc:
+            self._errors.append(exc)
+            self._stop.set()
+
+    def stop(self) -> None:
+        """Ask a running :meth:`run` to return early (callable from any thread)."""
+        self._stop.set()
+
+    def run(self, duration_s: float) -> None:
+        """Run both tiers for ``duration_s`` seconds, then stop and re-raise any error.
+
+        A runner runs once: the tiers claim their endpoints for the threads started here.
+        """
+        if self._stop.is_set():
+            raise RuntimeError("this runner has already run; build a new stack to run again")
+        t0_us = self._clock.now_us() + 10_000
+        threads = [
+            threading.Thread(target=self._reflex_thread, args=(t0_us,), name="reflex", daemon=True),
+            threading.Thread(target=self._fast_thread, args=(t0_us,), name="fast", daemon=True),
+        ]
+        for thread in threads:
+            thread.start()
+        self._stop.wait(duration_s)
+        self._stop.set()
+        for thread in threads:
+            thread.join(timeout=5.0)
+        if self._errors:
+            raise self._errors[0]

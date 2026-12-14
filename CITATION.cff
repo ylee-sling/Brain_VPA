@@ -1,0 +1,36 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite the paper below."
+title: "Brain-VPA: official implementation"
+type: software
+authors:
+  - family-names: Lee
+    given-names: Yeonseok
+    affiliation: "SLING AI Inc."
+version: 0.6.0
+date-released: "2026-12-14"
+license: GPL-3.0-only
+repository-code: "https://github.com/ylee-sling/Brain_VPA"
+url: "https://arxiv.org/abs/2612.16461v1"
+identifiers:
+  - type: other
+    value: "arXiv:2612.16461v1"
+    description: "arXiv preprint"
+keywords:
+  - embodied AI
+  - JEPA
+  - flow matching
+  - runtime shield
+  - edge robotics
+preferred-citation:
+  type: article
+  title: "Brain-VPA: A Unified Eight-Part Cortico-Cerebellar Architecture for Multi-Rate Embodied Control"
+  authors:
+    - family-names: Lee
+      given-names: Yeonseok
+      affiliation: "SLING AI Inc."
+  year: 2026
+  journal: "arXiv preprint arXiv:2612.16461"
+  url: "https://arxiv.org/abs/2612.16461v1"
+  identifiers:
+    - type: other
+      value: "arXiv:2612.16461v1"

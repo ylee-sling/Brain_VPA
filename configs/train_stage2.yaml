@@ -1,0 +1,25 @@
+# Stage 2: selector and flow-matching solver (brain_vpa.training.common.Stage2Config).
+embodiment: quadrotor_px4_sitl
+model:
+  encoder: reference
+  k1: true
+  k2: true
+  nu: 5
+optim:
+  lr: 3.0e-4
+  weight_decay: 0.05
+  batch_size: 64
+  max_steps: 100000
+  warmup_steps: 1000
+  grad_clip: 1.0
+  log_every: 50
+  save_every: 5000
+  seed: 0
+euler_steps: 2
+lambda_sel: 1.0
+lambda_swap: 0.1            # L_swap, Eq. (33)
+lambda_fel: 0.05            # L_FEL, Eq. (34); small: the shield is safe, not goal-optimal
+fel_knots: 3
+fade_us: 10000
+ell_max_us: 45000
+scale_batches: 8            # batches used to estimate the K2 innovation scale

@@ -45,6 +45,7 @@ import numpy.typing as npt
 from .clock import as_count, as_duration_us, as_timestamp_us
 
 __all__ = [
+    "QUADROTOR_STATE_LABELS",
     "AllostaticEnvelope",
     "BoolArray",
     "EnergyThermalState",
@@ -216,6 +217,12 @@ class InterfaceSpec:
     latent_dtype: np.dtype[Any] = _F16
     action_dtype: np.dtype[Any] = _F16
     state_dtype: np.dtype[Any] = _F32
+    d_goal_feature: int = 0
+    action_frame: str = "body"
+    state_labels: tuple[str, ...] = ()
+    k1_excluded_state_idx: tuple[int, ...] = ()
+    speed_channels: tuple[int, ...] = ()
+    goal_state_idx: tuple[int, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not self.name:
@@ -264,6 +271,24 @@ class InterfaceSpec:
             if dtype not in allowed:
                 raise ValueError(f"{attr}={dtype} is not one of {[str(d) for d in allowed]}")
             object.__setattr__(self, attr, dtype)
+        object.__setattr__(self, "d_goal_feature", as_count(self.d_goal_feature, "d_goal_feature"))
+        if not isinstance(self.action_frame, str) or not self.action_frame:
+            raise ValueError("action_frame must be a non-empty string")
+        labels = tuple(self.state_labels)
+        if labels and len(labels) != self.d_state:
+            raise ValueError(f"state_labels must hold d_state={self.d_state} entries")
+        object.__setattr__(self, "state_labels", labels)
+        for attr, bound in (
+            ("k1_excluded_state_idx", self.d_state),
+            ("speed_channels", self.d_action),
+            ("goal_state_idx", self.d_state),
+        ):
+            indices = tuple(as_count(i, attr) for i in getattr(self, attr))
+            if len(set(indices)) != len(indices) or any(i >= bound for i in indices):
+                raise ValueError(f"{attr} must hold distinct indices below {bound}")
+            object.__setattr__(self, attr, indices)
+        if self.goal_state_idx and len(self.goal_state_idx) != self.d_goal_feature:
+            raise ValueError("goal_state_idx must name d_goal_feature state slots, or be empty")
 
     @property
     def horizon_us(self) -> int:
@@ -276,6 +301,48 @@ class InterfaceSpec:
         ``d_u + 2 d + d_s + d_c``. Routing K1 (Section 3.3.3) changes what ``S_t``
         contains, not this formula."""
         return self.d_primitive_embed + 2 * self.d_latent + self.d_state + self.d_text
+
+    @property
+    def k1_state_keep_idx(self) -> tuple[int, ...]:
+        """Channels of ``S_t`` that may enter ``e_t`` under routing K1 (Section 3.3.3):
+        everything except the efference copy and the measured velocity."""
+        excluded = set(self.k1_excluded_state_idx)
+        return tuple(i for i in range(self.d_state) if i not in excluded)
+
+    @property
+    def solver_conditioning_dim_k1(self) -> int:
+        """Width of ``e_t`` under K1: ``d_u + 2 d + |kept S_t channels| + d_c``."""
+        kept = self.d_state - len(self.k1_excluded_state_idx)
+        return self.d_primitive_embed + 2 * self.d_latent + kept + self.d_text
+
+    @property
+    def speed_idx(self) -> tuple[int, ...]:
+        """Action channels that carry translational speed (all channels if unset)."""
+        return self.speed_channels or tuple(range(self.d_action))
+
+
+#: Layout of the quadrotor state ``S_t in R^17``. The paper fixes only ``d_s = 17``; this
+#: layout is a project decision (see DECISIONS.md). Channels 0-3 are measured velocity and
+#: 13-16 the efference copy, the two groups that routing K1 keeps out of ``e_t``.
+QUADROTOR_STATE_LABELS: Final[tuple[str, ...]] = (
+    "v_x",
+    "v_y",
+    "v_z",
+    "yaw_rate",
+    "q_w",
+    "q_x",
+    "q_y",
+    "q_z",
+    "altitude",
+    "goal_dx",
+    "goal_dy",
+    "goal_dz",
+    "goal_dyaw",
+    "abar_v_x",
+    "abar_v_y",
+    "abar_v_z",
+    "abar_yaw_rate",
+)
 
 
 def quadrotor_px4_sitl_spec(
@@ -299,8 +366,9 @@ def quadrotor_px4_sitl_spec(
 
     Not from the paper (deployment bounds, override as needed): ``max_milestones``,
     ``sigma_window``, ``n_sectors``, ``max_barrier_points``, ``max_keyframes``,
-    ``n_shield_param_sets``. The action channel layout (three linear velocities and a yaw
-    rate) is assumed from "four-token velocity command"; confirm against the Aero-VPA code.
+    ``n_shield_param_sets``, and the state layout ``QUADROTOR_STATE_LABELS``. Actions are
+    ``(v_x, v_y, v_z, yaw_rate)`` in the body frame (m/s, rad/s). Optional goal features are
+    waypoints ``(x, y, z, yaw)`` in the odometry frame, ``d_goal_feature = 4``.
     """
     return InterfaceSpec(
         name=name,
@@ -325,6 +393,12 @@ def quadrotor_px4_sitl_spec(
         action_units=("m/s", "m/s", "m/s", "rad/s"),
         latent_dtype=latent_dtype,
         action_dtype=action_dtype,
+        d_goal_feature=4,
+        action_frame="body",
+        state_labels=QUADROTOR_STATE_LABELS,
+        k1_excluded_state_idx=(0, 1, 2, 3, 13, 14, 15, 16),
+        speed_channels=(0, 1, 2),
+        goal_state_idx=(9, 10, 11, 12),
     )
 
 
@@ -527,6 +601,11 @@ class GoalPacket:
             ``Xi`` (the set has no "off" entry).
         envelope: allostatic envelope ``B``.
         ttl_us: time to live, counted from ``t_snap_us`` [us], ``> 0``.
+        goal_features: optional embodiment goal features per milestone, shape
+            ``(M, d_goal_feature)`` float32 (a single ``(d_goal_feature,)`` vector is
+            repeated for every milestone). For the quadrotor these are waypoints
+            ``(x, y, z, yaw)`` in the odometry frame [m, m, m, rad], which keeps the
+            packet compatible with Aero-VPA's ``g_t in R^4``.
     """
 
     k: int
@@ -541,6 +620,7 @@ class GoalPacket:
     shield_param_index: int
     envelope: AllostaticEnvelope
     ttl_us: int
+    goal_features: FloatArray | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "k", _count(self.k, "k"))
@@ -603,6 +683,16 @@ class GoalPacket:
         object.__setattr__(self, "mask", mask)
         object.__setattr__(self, "dwell_timeouts_us", dwell)
         object.__setattr__(self, "preconditions", preconditions)
+        if self.goal_features is not None:
+            raw = self.goal_features
+            if isinstance(raw, np.ndarray) and raw.ndim == 1:
+                raw = np.tile(raw, (n_milestones, 1))
+            features = _array(raw, "goal_features", dtypes=(_F32,), ndim=2)
+            if features.shape[0] != n_milestones or features.shape[1] < 1:
+                raise PacketValidationError(
+                    f"goal_features: shape {features.shape} for {n_milestones} milestones"
+                )
+            object.__setattr__(self, "goal_features", features)
 
     @property
     def n_milestones(self) -> int:
@@ -631,6 +721,11 @@ class GoalPacket:
             return f"mask shape {self.mask.shape} != ({spec.n_primitives},)"
         if self.preconditions[0].d_state != spec.d_state:
             return f"Gamma d_state {self.preconditions[0].d_state} != {spec.d_state}"
+        if self.goal_features is not None and self.goal_features.shape[1] != spec.d_goal_feature:
+            return (
+                f"goal_features width {self.goal_features.shape[1]}"
+                f" != d_goal_feature {spec.d_goal_feature}"
+            )
         return None
 
     def check_spec(self, spec: InterfaceSpec) -> None:
