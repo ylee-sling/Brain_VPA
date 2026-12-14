@@ -1,0 +1,31 @@
+# Stage 1: encoder E_psi and forward model P_omega (brain_vpa.training.common.Stage1Config).
+embodiment: quadrotor_px4_sitl
+model:
+  encoder: reference
+  nu: 5
+optim:
+  lr: 3.0e-4
+  weight_decay: 0.05
+  batch_size: 64            # B <= d = 256: the split-batch estimator is the right default
+  max_steps: 100000
+  warmup_steps: 1000
+  grad_clip: 1.0
+  log_every: 50
+  save_every: 5000
+  seed: 0
+vicreg:
+  mode: split               # split (V-a) | queue (V-b) | grouped (V-c) | plain (ablation)
+  gamma: 1.0
+  eps: 1.0e-4
+  lambda_v: 25.0
+  lambda_c: 1.0
+  queue_batches: 5          # Q >= ceil((d + 1) / B) = 5 for full rank in queue mode
+  group_size: 0             # 0 picks min(d, B - 1, 32) in grouped mode
+ema: 0.996
+head_keep: 0.8
+lambda_pred: 1.0
+lambda_reg: 0.1             # Eq. (30); used only if episodes carry task_state
+mu0: 0.5
+l0: 4.0
+nuisance_scale: 0.05
+lambda_aux: 0.5             # K4 heads; used only if episodes carry geometry

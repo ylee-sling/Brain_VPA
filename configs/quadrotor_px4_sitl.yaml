@@ -1,0 +1,67 @@
+# Brain-VPA stack configuration: quadrotor, PX4 SITL interface (the reference target).
+# Every key is optional; the values below are the defaults of brain_vpa.config.StackConfig.
+# Thresholds marked "calibrate" are starting values: brain-vpa-calibrate writes the calibrated
+# ones to <out>/calibration.yaml, and brain-vpa-run merges that file over this one.
+embodiment: quadrotor_px4_sitl
+checkpoint: null            # path of models.pt; null runs random weights (dry runs only)
+seed: 20261210
+
+schedule:                   # three nested clocks; periods must be whole microseconds
+  f_b_hz: 100               # brainstem tick
+  f_d_hz: 50                # decision rate of the fast loop
+  f_g_hz: 2                 # governor
+
+chunk:
+  fade_us: 10000            # cross-fade window w; no overlap at T_d = 20 ms
+  ell_max_us: 45000         # largest chunk age the fast loop commits to
+  n_miss_required: 3        # missed decisions Proposition 8 must cover
+  history_depth: 4
+  latency_ticks: 2          # decision latency emulated in lockstep runs
+
+bus:
+  kappa_stale: 0.5          # staleness threshold of Eq. (37); calibrate
+  min_free_range_m: 1.0     # shield feasibility of the first milestone (A3)
+  cortex_timeout_us: 15000000
+  refractory_us: 500000
+
+model:
+  encoder: reference        # "reference" (depth 6, 11.17M) or "vit_s" (depth 12, about 22M)
+  freeze_backbone: false    # true with a pretrained frozen backbone (remedy S1)
+  backbone_weights: null
+  lora_rank: 8
+  k1: true                  # efference copy and measured velocity go to P_omega only
+  k2: true                  # innovation-normalised solver targets
+  nu: 5                     # prediction stride of P_omega: 5 decisions = 0.1 s at 50 Hz
+
+fast:
+  gate_threshold: null      # tau of Eq. (28); null uses 0.35 sqrt(2 d) gamma_bar; calibrate
+  n_dw: 3
+  reservoir_every: 25       # mean rate of routine records in the episodic store
+  reservoir_burst: 24
+  cortex_link_required: true
+
+attenuation:                # Eq. (7); calibrate
+  sigma_lo: 0.10
+  sigma_crit: 0.30
+  alpha_min: 0.20
+  alpha_sigma: 0.05
+
+ladder:                     # Proposition 10; T_esc = 2 + 2*2 + 2*3 + 2*20 = 52 s
+  t_det_us: 2000000
+  n1: 2
+  t1_us: 2000000
+  n2: 2
+  t2_us: 3000000
+  n3: 2
+  t3_us: 20000000
+
+lcne:                       # Eq. (27)
+  theta0: 2.0
+  kappa_w: 1.0
+  e_wake_j: 30.0
+
+shield:                     # pre-verified set Xi, from nominal to most conservative
+  - {margin_m: 0.55, gamma: 0.012, v_cap_mps: 2.0, sense_range_m: 8.0}
+  - {margin_m: 0.55, gamma: 0.010, v_cap_mps: 1.5, sense_range_m: 8.0}
+  - {margin_m: 0.80, gamma: 0.008, v_cap_mps: 1.0, sense_range_m: 8.0}
+  - {margin_m: 1.00, gamma: 0.005, v_cap_mps: 0.5, sense_range_m: 8.0}

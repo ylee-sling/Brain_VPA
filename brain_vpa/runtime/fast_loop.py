@@ -1,0 +1,546 @@
+# Copyright (C) 2026 SLING AI Inc.
+# SPDX-License-Identifier: GPL-3.0-only
+"""Fast subcortical loop: one decision of Algorithm 1 (lines 6-19 and 23-29).
+
+Thalamus -> basal ganglia -> cerebellum -> X-bus, then the LC-NE gate, the escalation ladder
+and the I-bus. Everything here runs on the fast-loop thread and nothing waits: goal packets
+are taken from the D-bus if present, interrupts are pushed into bounded rings, and settings
+are read from mailboxes.
+
+Interrupt policy (see DECISIONS.md). One interrupt is outstanding at a time. An interrupt is
+raised when the ladder starts a cortical replan (level L3), when the D-bus asks for a fresh
+one after a stale or expired plan (J4), or when the cortical link expires. A stall first tries
+shield-local recovery (L1) and basal-ganglia re-selection or a consolidated rule (L2), so a
+rule that handles an anomaly keeps the cortex asleep, which is what Hypothesis 5 measures.
+"""
+
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
+import numpy.typing as npt
+import torch
+
+from ..basal_ganglia.escalation import (
+    EscalationLadder,
+    LadderConfig,
+    Level,
+    RuleEngine,
+    rule_goal_packet,
+)
+from ..basal_ganglia.milestone_fsm import MilestoneFSM, ProgressTracker, default_threshold
+from ..brainstem.lc_ne import LcNeConfig, SolverNoise, surprise
+from ..contracts.buses import BusSet, LatestValue, RaiseStatus, Resolution, SpscRing
+from ..contracts.packets import (
+    EnergyThermalState,
+    ExecutionChunk,
+    GoalPacket,
+    InterfaceSpec,
+    InterruptCause,
+    Keyframe,
+    ShieldConstraintSummary,
+)
+from ..contracts.rules import rule_features
+from ..contracts.world import (
+    F64,
+    SALIENT_FLAGS,
+    GovernorSettings,
+    Observation,
+    Pose,
+    StepFlags,
+    StepRecord,
+)
+from ..diencephalon.thalamus.ood import OodMonitor, RoutingGate
+from ..embodiments.quadrotor import Embodiment
+from ..models import SubcorticalModels
+
+__all__ = ["DecisionReport", "FastLoop", "FastLoopConfig", "FastLoopPorts"]
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class FastLoopConfig:
+    """Thresholds of the fast loop. Uncalibrated defaults; ``training.calibrate`` replaces them.
+
+    Attributes:
+        gate_threshold: calibrated gate threshold ``tau`` (Lemma 1); ``None`` uses VPA's
+            ``tau* = gate_kappa sqrt(2 d) gamma_bar*``.
+        gate_kappa: multiplier ``kappa`` of the default threshold.
+        n_dw: decisions the gate must hold (Eq. 28).
+        progress_fraction: ``delta_p`` as a fraction of ``sqrt(2 d) gamma_bar*``.
+        sigma_crit: critical dispersion (Eq. 7); alpha_sigma: release rate of Eq. (5).
+        sustain: decisions a condition must persist to become a hard cause.
+        reservoir_every, reservoir_burst: mean reservoir rate of the episodic log and the
+            length of each stored window [decisions].
+        episode_tail: decisions logged after a recovery ends, so that its outcome is on record.
+        noise_seed: seed of the solver noise.
+        cortex_link_required: raise ``LINK`` when the cortex has been silent for ``T_C^max``.
+    """
+
+    gate_threshold: float | None = None
+    gate_kappa: float = 0.35
+    n_dw: int = 3
+    progress_fraction: float = 0.02
+    sigma_crit: float = 0.30
+    alpha_sigma: float = 0.05
+    sustain: int = 5
+    reservoir_every: int = 25
+    reservoir_burst: int = 24
+    episode_tail: int = 10
+    noise_seed: int = 0
+    cortex_link_required: bool = True
+
+
+@dataclass(slots=True)
+class FastLoopPorts:
+    """Mailboxes that connect the fast loop to the other tiers (each has one writer).
+
+    Read by the fast loop: ``settings`` (governor), ``shield_summary``, ``efference`` and
+    ``shield_active`` (brainstem), ``energy`` (governor).
+    Written by the fast loop: ``recover`` (ask the brainstem for shield back-off, L1),
+    ``shield_index`` (``xi_Pi`` of the active plan), ``pose`` (for the bearing check of A3),
+    ``latent`` (capture time and latent of the last decision, the snapshot the cortex plans on).
+    """
+
+    settings: LatestValue[GovernorSettings]
+    shield_summary: LatestValue[ShieldConstraintSummary | None]
+    efference: LatestValue[F64]
+    shield_active: LatestValue[bool]
+    energy: LatestValue[EnergyThermalState]
+    recover: LatestValue[bool]
+    shield_index: LatestValue[int]
+    pose: LatestValue[Pose | None]
+    latent: LatestValue[tuple[int, npt.NDArray[Any]] | None]
+
+
+@dataclass(frozen=True, slots=True)
+class DecisionReport:
+    """What one decision did (for logs, metrics and tests)."""
+
+    tick: int
+    m: int
+    u: int
+    level: Level
+    hold: bool
+    installed: bool
+    advanced: bool
+    progress: bool
+    complete: bool
+    terminal: bool
+    raised: InterruptCause | None
+    sigma_bar: float
+    surprise: float
+    ood: float
+    flags: StepFlags
+
+
+class FastLoop:
+    """One instance per subcortical process; :meth:`decide` is called once per decision."""
+
+    def __init__(
+        self,
+        *,
+        spec: InterfaceSpec,
+        buses: BusSet,
+        models: SubcorticalModels,
+        embodiment: Embodiment,
+        ports: FastLoopPorts,
+        cfg: FastLoopConfig,
+        ladder: LadderConfig,
+        lcne: LcNeConfig,
+        ood: OodMonitor | None = None,
+        rules: RuleEngine | None = None,
+        log: SpscRing[StepRecord] | None = None,
+    ) -> None:
+        self._spec = spec
+        self._buses = buses
+        self._models = models.eval()
+        self._embodiment = embodiment
+        self._ports = ports
+        self._cfg = cfg
+        self._ladder_cfg = ladder
+        self._lcne = lcne
+        self._ood = ood if ood is not None else OodMonitor(None)
+        self._rules = rules
+        self._log = log
+        self._dtype = next(models.parameters()).dtype
+        self._scale = float(models.latent_scale.item())
+        unit = float(np.sqrt(2.0 * spec.d_latent)) * self._scale
+        self._tau = (
+            cfg.gate_threshold
+            if cfg.gate_threshold is not None
+            else default_threshold(cfg.gate_kappa, spec.d_latent, self._scale)
+        )
+        self._progress = ProgressTracker(cfg.progress_fraction * unit)
+        self._ladder = EscalationLadder(ladder, 0)
+        self._gate = RoutingGate(cfg.reservoir_every, cfg.reservoir_burst)
+        self._episode_open = False
+        self._episode_tail = 0
+        self._noise = SolverNoise(spec.horizon_knots, spec.d_action, seed=cfg.noise_seed)
+        self._sigma_bar = 0.0
+        self._sigma_hist: deque[float] = deque(maxlen=spec.sigma_window)
+        self._sigma_run = 0
+        self._keyframes: deque[Keyframe] = deque(maxlen=max(spec.max_keyframes, 1))
+        self._fsm: MilestoneFSM | None = None
+        self._resume: MilestoneFSM | None = None
+        self._forced: tuple[int, ...] | None = None
+        self._rule_cause: InterruptCause | None = None
+        self._c_text = torch.zeros(1, spec.d_text, dtype=self._dtype)
+        self._complete = False
+        self._terminal = False
+        self._waiting = False
+        self._link_lost = False
+        self._cause: InterruptCause | None = None
+        self._last_cause: InterruptCause | None = None
+        self._pending_cause: InterruptCause | None = None
+        self._stalled_u: int | None = None
+        self._backoffs = 0
+        self._empty_summary = ShieldConstraintSummary(
+            barrier_points_body_m=np.zeros((0, 3), dtype=np.float32),
+            free_range_m=np.zeros(spec.n_sectors, dtype=np.float32),
+            azimuth_min_rad=-np.pi,
+            azimuth_max_rad=np.pi,
+            retrace_available=False,
+        )
+
+    # -- state visible to tests and the runner ------------------------------------
+    @property
+    def terminal(self) -> bool:
+        """The ladder reached L4: terminal safe behavior, operator requested."""
+        return self._terminal
+
+    @property
+    def complete(self) -> bool:
+        return self._complete
+
+    @property
+    def level(self) -> Level:
+        return self._ladder.level
+
+    @property
+    def pointer(self) -> int:
+        return 0 if self._fsm is None else self._fsm.m
+
+    # -- helpers --------------------------------------------------------------------
+    def _new_fsm(self, goal: GoalPacket, now_us: int) -> MilestoneFSM:
+        return MilestoneFSM(goal, self._tau, n_dw=self._cfg.n_dw, t_start_us=now_us)
+
+    def _install(self, goal: GoalPacket, now_us: int) -> None:
+        idle = self._fsm is None or self._complete
+        self._fsm = self._new_fsm(goal, now_us)  # Algorithm 1, line 25: m <- 1
+        self._resume, self._forced, self._rule_cause = None, None, None
+        self._c_text = torch.from_numpy(goal.c_text.astype(np.float32)).to(self._dtype)[None]
+        self._progress.reset()
+        self._complete = False
+        self._waiting = False
+        if idle or self._ladder.level is Level.L0:
+            self._ladder = EscalationLadder(self._ladder_cfg, now_us)
+        self._ports.shield_index.publish(goal.shield_param_index)
+
+    def _raise(
+        self,
+        cause: InterruptCause,
+        now_us: int,
+        z16: npt.NDArray[Any],
+        m: int,
+        summary: ShieldConstraintSummary,
+    ) -> bool:
+        window = np.zeros(self._spec.sigma_window, dtype=np.float32)
+        if self._sigma_hist:
+            window[-len(self._sigma_hist) :] = np.array(self._sigma_hist, dtype=np.float32)
+        result = self._buses.i.raise_interrupt(
+            cause=cause,
+            t_us=now_us,
+            z=z16,
+            m=m,
+            sigma_bar_window=window,
+            b=summary,
+            keyframes=tuple(self._keyframes),
+            energy_thermal=self._ports.energy.read(),
+        )
+        if result.status is not RaiseStatus.RAISED:
+            return False  # refractory period: retried at the next decision
+        self._last_cause = cause
+        return True
+
+    def _start_rule(
+        self,
+        cause: InterruptCause,
+        state: npt.NDArray[Any],
+        summary: ShieldConstraintSummary,
+        z16: npt.NDArray[Any],
+        now_us: int,
+    ) -> bool:
+        fsm = self._fsm
+        if self._rules is None or fsm is None or self._resume is not None:
+            return False
+        rule = self._rules.match(cause, rule_features(state, fsm.m, summary))
+        if rule is None:
+            return False
+        packet, forced = rule_goal_packet(
+            rule, fsm.goal, n_primitives=self._models.n_primitives, t_snap_us=now_us, z_snap=z16
+        )
+        self._rules.begin(rule)
+        self._resume, self._fsm = fsm, self._new_fsm(packet, now_us)
+        self._forced, self._rule_cause = forced, cause
+        self._ports.shield_index.publish(rule.shield_param_index)
+        return True
+
+    def _end_rule(self) -> None:
+        if self._resume is not None:
+            self._fsm, self._resume, self._forced = self._resume, None, None
+            self._ports.shield_index.publish(self._fsm.goal.shield_param_index)
+
+    # -- one decision ------------------------------------------------------------------
+    def decide(self, tick: int, now_us: int, obs: Observation) -> DecisionReport:
+        """Run one decision.
+
+        Args:
+            tick: decision tick at which the frame was captured (a chunk boundary).
+            now_us: current time [us]; ``now_us - obs.t_cap_us`` is the chunk age.
+            obs: sensor sample.
+        """
+        spec, cfg, ports = self._spec, self._cfg, self._ports
+        settings = ports.settings.read()
+        flags = StepFlags.NONE
+        with torch.no_grad():
+            z_t, cls_t = self._models.encode(torch.from_numpy(obs.views[None]).to(self._dtype))
+        z16 = z_t[0].float().numpy().astype(spec.latent_dtype)
+        z64 = z16.astype(np.float64)
+        ood = self._ood.update(cls_t[0].float().numpy())
+        summary = ports.shield_summary.read() or self._empty_summary
+        ports.pose.publish(obs.pose)
+        ports.latent.publish((obs.t_cap_us, z16))
+
+        # Lines 23-29: install a pending goal packet at this chunk boundary, or refuse it.
+        swap = self._buses.try_swap(
+            tick=tick, now_us=now_us, z_now=z16, latent_scale=self._scale, shield_summary=summary
+        )
+        installed = swap.installed is not None
+        if swap.installed is not None:
+            self._install(swap.installed, now_us)
+            flags |= StepFlags.CORTICAL
+        elif swap.raise_fresh_interrupt:
+            self._pending_cause = self._last_cause or InterruptCause.LINK
+
+        # Lines 8-10: milestone gate and pointer.
+        a_bar = ports.efference.read()
+        fsm = self._fsm
+        waypoint = None
+        if fsm is not None and fsm.goal.goal_features is not None:
+            waypoint = fsm.goal.goal_features[fsm.m - 1]
+        state = self._embodiment.assemble_state(obs, waypoint, a_bar)
+        advanced, progress = False, False
+        hard: InterruptCause | None = None
+        at_least: Level | None = None
+        active = fsm is not None and not self._terminal and not self._complete
+        if fsm is not None and active:
+            in_rule = self._resume is not None
+            step = fsm.step(z64, state, now_us)
+            if not in_rule:
+                # Progress events count the plan's own progress only (Proposition 10); the
+                # steps of a recovery rule do not reset the ladder.
+                advanced = step.advanced
+                progress = self._progress.update(step.distance, step.advanced)
+            if advanced:
+                flags |= StepFlags.MILESTONE
+            if step.complete:
+                if in_rule:  # rule body finished: THEN RESUME the interrupted plan
+                    self._end_rule()
+                else:  # the last gate fired: the plan is done, which is progress
+                    self._complete, active, progress = True, False, True
+                    self._ladder.update(now_us, progress=True)
+                    self._backoffs, self._stalled_u, self._cause = 0, None, None
+            elif step.dwell_exceeded:
+                if in_rule:  # a rule step timed out: ELSE ESCALATE
+                    hard, at_least = self._rule_cause or InterruptCause.BLOCKED, Level.L3
+                    self._end_rule()
+                else:
+                    hard = InterruptCause.DWELL
+            fsm = self._fsm
+
+        # Lines 11-13: select, predict, solve, publish.
+        level = self._ladder.level
+        hold = fsm is None or not active or (level is Level.L3 and self._waiting)
+        u = 0
+        if hold or fsm is None:
+            chunk = np.zeros((spec.horizon_knots, spec.d_action), dtype=np.float64)
+            flags |= StepFlags.HOLD
+        else:
+            index = fsm.m - 1
+            enabled = torch.zeros(self._models.n_primitives, dtype=torch.bool)
+            count = min(fsm.goal.mask.shape[0], enabled.shape[0])
+            enabled[:count] = torch.from_numpy(fsm.goal.mask[:count].copy())
+            forced = None if self._forced is None else self._forced[index]
+            if forced is None and level is Level.L2 and self._stalled_u is not None:
+                alternative = enabled.clone()
+                alternative[self._stalled_u] = False
+                if bool(alternative.any()):
+                    enabled = alternative
+            tonic = level >= Level.L2
+            gain = self._lcne.g_tonic if tonic else self._lcne.g_phasic
+            goal_feature = None
+            if spec.d_goal_feature:
+                feature = self._embodiment.goal_feature(obs.pose, waypoint)
+                goal_feature = torch.from_numpy(feature).to(self._dtype)[None]
+            out = self._models.act(
+                z_t,
+                torch.from_numpy(fsm.goal.z_goals[index].astype(np.float32)).to(self._dtype)[None],
+                self._c_text,
+                torch.from_numpy(state).to(self._dtype)[None],
+                torch.from_numpy(a_bar.astype(np.float32)).to(self._dtype)[None],
+                self._noise.sample(tonic=tonic, gain=gain).to(self._dtype),
+                enabled=enabled,
+                goal_feature=goal_feature,
+                euler_steps=settings.chi.euler_steps,
+                n_active=min(settings.chi.ensemble_heads, spec.n_ensemble),
+                forced_u=forced,
+            )
+            u = out.u
+            self._sigma_bar = max(
+                out.sigma, (1.0 - cfg.alpha_sigma) * self._sigma_bar + cfg.alpha_sigma * out.sigma
+            )
+            chunk = np.clip(np.nan_to_num(out.chunk.double().numpy()), -1.0e4, 1.0e4)
+        self._sigma_hist.append(self._sigma_bar)
+        self._buses.x.publish(
+            ExecutionChunk(
+                t_cap_us=obs.t_cap_us,
+                u=u,
+                actions=chunk.astype(spec.action_dtype),
+                sigma_bar=self._sigma_bar,
+                horizon_knots=spec.horizon_knots,
+            ),
+            now_us,
+        )
+
+        # Lines 15-18: surprise, causes, escalation, interrupts.
+        self._sigma_run = self._sigma_run + 1 if self._sigma_bar >= cfg.sigma_crit else 0
+        if hard is None and self._sigma_run >= cfg.sustain:
+            hard = InterruptCause.UNCERTAINTY
+        if hard is None and self._ood.novel:
+            hard = InterruptCause.NOVEL
+        if hard is None and settings.budget_infeasible:
+            hard = InterruptCause.BUDGET
+        score = surprise(
+            self._lcne,
+            sigma_bar=self._sigma_bar,
+            sigma_crit=cfg.sigma_crit,
+            dwell_us=0 if fsm is None else fsm.dwell_us(now_us),
+            dwell_timeout_us=1 if fsm is None else fsm.dwell_timeout_us,
+            backoffs=self._backoffs,
+            n1=self._ladder_cfg.n1,
+            ood=ood,
+            threshold=settings.theta_w,
+        )
+        raised: InterruptCause | None = None
+        if fsm is not None and active:
+            cause = hard if hard is not None else (score.dominant if score.wake else None)
+            if cause is not None and self._ladder.level < Level.L3:
+                self._cause = cause
+                if at_least is None:
+                    rule_ready = (
+                        self._rules is not None
+                        and self._resume is None
+                        and self._ladder.level < Level.L2
+                        and self._rules.match(cause, rule_features(state, fsm.m, summary))
+                        is not None
+                    )
+                    at_least = Level.L2 if rule_ready else Level.L3
+            status = self._ladder.update(now_us, progress=progress, at_least=at_least)
+            if progress:
+                self._backoffs, self._stalled_u, self._cause = 0, None, None
+                if self._rules is not None and self._resume is None:
+                    self._rules.reset()
+            if status.attempt_started:
+                if status.level is Level.L1:
+                    self._backoffs += 1
+                    self._stalled_u = u
+                    flags |= StepFlags.RECOVERY
+                elif status.level is Level.L2:
+                    if self._start_rule(
+                        self._cause or InterruptCause.BLOCKED, state, summary, z16, now_us
+                    ):
+                        flags |= StepFlags.SUBGOAL_SWITCH
+                elif status.level is Level.L3:
+                    self._end_rule()
+                    self._pending_cause = self._cause or InterruptCause.BLOCKED
+                    self._waiting = True
+                elif status.level is Level.L4:
+                    self._terminal = True
+            ports.recover.publish(self._ladder.level is Level.L1)
+        else:
+            ports.recover.publish(False)
+
+        # Link loss (G4): finish the milestones already held, then go to L4. Never wait.
+        if cfg.cortex_link_required:
+            expired = self._buses.d.link_expired(now_us)
+            if expired and not self._link_lost:
+                self._pending_cause = InterruptCause.LINK
+            self._link_lost = expired
+            if expired and (self._complete or self._waiting):
+                self._terminal = True
+        if self._terminal and self._buses.i.outstanding_epoch is not None:
+            self._buses.i.resolve(self._buses.i.outstanding_epoch, Resolution.TERMINAL_HANDOFF)
+
+        if self._pending_cause is not None and self._raise(
+            self._pending_cause, now_us, z16, self.pointer, summary
+        ):
+            raised, self._pending_cause = self._pending_cause, None
+            flags |= StepFlags.INTERRUPT
+
+        # An episode stays on record from the first sign of trouble until progress resumes
+        # (Section 3.1, "tagging while awake"), plus a short tail that shows the outcome.
+        trouble = raised is not None or self._ladder.level > Level.L0
+        if trouble and not self._terminal:
+            self._episode_open = True
+        elif self._episode_open and (progress or self._complete or self._terminal):
+            self._episode_open, self._episode_tail = False, cfg.episode_tail
+        if self._episode_open:
+            flags |= StepFlags.EPISODE
+        elif self._episode_tail > 0:
+            self._episode_tail -= 1
+            flags |= StepFlags.EPISODE
+
+        # Line 14: episodic log through the thalamic routing gate.
+        if ports.shield_active.read():
+            flags |= StepFlags.SHIELD_ACTIVE
+        if flags & SALIENT_FLAGS:
+            self._keyframes.append(Keyframe(t_cap_us=obs.t_cap_us, z=z16))
+        if self._log is not None:
+            store, flags = self._gate.admit(flags)
+            if store:
+                self._log.try_push(
+                    StepRecord(
+                        t_us=now_us,
+                        z=z16,
+                        state=state,
+                        u=u,
+                        a_exe=a_bar.astype(spec.action_dtype),
+                        sigma_bar=self._sigma_bar,
+                        flags=flags,
+                        m=self.pointer,
+                        epoch=self._buses.i.epoch,
+                        k=0 if self._fsm is None else self._fsm.goal.k,
+                        free_range_m=summary.free_range_m,
+                        retrace=summary.retrace_available,
+                    )
+                )
+        return DecisionReport(
+            tick=tick,
+            m=self.pointer,
+            u=u,
+            level=self._ladder.level,
+            hold=hold,
+            installed=installed,
+            advanced=advanced,
+            progress=progress,
+            complete=self._complete,
+            terminal=self._terminal,
+            raised=raised,
+            sigma_bar=self._sigma_bar,
+            surprise=score.score,
+            ood=ood,
+            flags=flags,
+        )

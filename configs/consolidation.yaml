@@ -1,0 +1,31 @@
+# Offline consolidation cycle (brain_vpa.hippocampus.swr.daemon.ConsolidationConfig).
+replay_episodes: 64
+eta: 1.0                    # Eq. (14)
+lambda_a: 1.0e-4            # 1/s
+stride: 1
+surprise_quantile: 0.95
+min_segment: 4
+epsilon_nov: 0.0            # Eq. (15); calibrate on routine data
+n_mc: 4
+cluster_radius: 0.75
+n_min: 3
+max_rehearsal: 4096
+max_false_recruitment: 0.01
+seed: 0
+install:
+  steps: 200
+  batch: 64
+  lr: 1.0e-3
+  lambda_p: 1.0
+  lambda_h: 1.0
+rules:
+  max_steps: 8
+  max_dwell_us: 60000000
+  max_reentry: 2
+  min_recall: 0.8
+  min_precision: 0.9
+promotion:
+  delta_ni: 0.05
+  alpha: 0.05
+  canary_seeds: [0, 1, 2, 3, 4, 5, 6, 7]
+  anomaly_seeds: [100, 101, 102, 103, 104, 105, 106, 107]
