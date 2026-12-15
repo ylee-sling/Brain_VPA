@@ -58,7 +58,7 @@ from ..platform.resources import (
 from ..runtime.cortex_link import CortexService, InlineCortexLink
 from ..runtime.fast_loop import FastLoop, FastLoopPorts
 from ..runtime.governor_loop import GovernorLoop
-from ..runtime.lockstep import LockstepRunner
+from ..runtime.lockstep import LockstepRunner, ThreadedRunner
 from ..runtime.reflex_loop import ReflexLoop
 
 __all__ = [
@@ -141,6 +141,36 @@ class Stack:
 
             kwargs["background"] = background
         return LockstepRunner(
+            schedule=self.schedule,
+            clock=self.clock,
+            plant=self.plant,
+            reflex=self.reflex,
+            fast=self.fast,
+            **kwargs,
+        )
+
+    def threaded(self, **kwargs: Any) -> ThreadedRunner:
+        """Wall-clock runner over this stack; requires a :class:`SystemMonotonicClock`.
+
+        An attached governor and the background parties (and ``background=``) run on the
+        runner's slow thread. A lockstep cortex (:class:`InlineCortexLink`) is left out: a
+        threaded stack talks to its cortex through a :class:`ProcessCortexLink`.
+        """
+        if not isinstance(self.clock, SystemMonotonicClock):
+            raise TypeError("a threaded runner needs a SystemMonotonicClock")
+        if self.governor is not None:
+            kwargs.setdefault("governor", self.governor.step)
+        extra = kwargs.pop("background", None)
+        parties = [p for p in self.background if not isinstance(p, InlineCortexLink)]
+        parties += [extra] if extra is not None else []
+        if parties:
+
+            def background(now_us: int) -> None:
+                for party in parties:
+                    party(now_us)
+
+            kwargs["background"] = background
+        return ThreadedRunner(
             schedule=self.schedule,
             clock=self.clock,
             plant=self.plant,

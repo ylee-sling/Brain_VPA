@@ -1,0 +1,142 @@
+# Copyright (C) 2026 SLING AI Inc.
+# SPDX-License-Identifier: GPL-3.0-only
+"""Views and obstacle points for a PX4 vehicle.
+
+MAVLink carries the vehicle's state, not its camera. Two sources are provided:
+
+* :class:`KnownMapPerception` renders the RGB-D views and senses obstacle points from a list
+  of cylinders and the pose PX4 reports, with the renderer of the mock plant. It is meant for
+  Stage S0 runs in a simulator world whose obstacles are known; the cylinders must match the
+  world.
+* :class:`ExternalPerception` takes frames and points that a bridge thread publishes (for
+  example from a Gazebo or ROS 2 camera). The bridge is not part of this package.
+
+Both are read on the hot path: they never wait.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Protocol
+
+import numpy as np
+import numpy.typing as npt
+
+from ...contracts.buses import LatestValue
+from ...contracts.packets import InterfaceSpec
+from ...contracts.world import Pose
+from ..rendering import depth_columns, render_views, surface_points
+from .config import PerceptionConfig
+
+__all__ = [
+    "ExternalPerception",
+    "KnownMapPerception",
+    "Perception",
+    "depth_scan_points",
+    "make_perception",
+]
+
+F64 = npt.NDArray[np.float64]
+F32 = npt.NDArray[np.float32]
+
+
+class Perception(Protocol):
+    def views(self, pose: Pose, t_us: int) -> tuple[int, F32]:
+        """``(capture time [us], views (B_v, C, H, W) float32 in [0, 1])``."""
+        ...
+
+    def obstacles(self, pose: Pose) -> F64:
+        """Obstacle points in the world frame, shape ``(N, 3)`` [m]."""
+        ...
+
+
+class KnownMapPerception:
+    """Procedural camera and obstacle sensing from known cylinders (see the module docstring).
+
+    Args:
+        spec: interface specification (view shape).
+        cfg: cylinders and camera parameters.
+    """
+
+    def __init__(self, spec: InterfaceSpec, cfg: PerceptionConfig) -> None:
+        self._spec = spec
+        self._cfg = cfg
+        self._obstacles: F64 = np.asarray(cfg.obstacles_xy, dtype=np.float64).reshape(-1, 2)
+
+    @property
+    def obstacles_xy(self) -> F64:
+        return self._obstacles.copy()
+
+    def views(self, pose: Pose, t_us: int) -> tuple[int, F32]:
+        depth = depth_columns(
+            pose.position_m,
+            pose.yaw_rad,
+            self._obstacles,
+            radius_m=self._cfg.obstacle_radius_m,
+            fov_rad=self._cfg.fov_rad,
+            depth_range_m=self._cfg.depth_range_m,
+            width=self._spec.obs_shape[2],
+        )
+        return t_us, render_views(self._spec, depth / self._cfg.depth_range_m)
+
+    def obstacles(self, pose: Pose) -> F64:
+        return surface_points(
+            pose.position_m,
+            self._obstacles,
+            radius_m=self._cfg.obstacle_radius_m,
+            depth_range_m=self._cfg.depth_range_m,
+        )
+
+    def clearance_m(self, position_m: npt.NDArray[Any]) -> float:
+        """Horizontal distance to the nearest cylinder surface [m] (``inf`` without any)."""
+        if self._obstacles.shape[0] == 0:
+            return float("inf")
+        offsets = self._obstacles - np.asarray(position_m, dtype=np.float64)[None, :2]
+        return float(np.linalg.norm(offsets, axis=1).min()) - self._cfg.obstacle_radius_m
+
+
+class ExternalPerception:
+    """Frames and obstacle points published by a bridge thread (one writer per mailbox).
+
+    Until the first frame arrives, views are blank and carry the time of the request.
+    """
+
+    def __init__(self, spec: InterfaceSpec, *, enforce_ownership: bool = True) -> None:
+        self._spec = spec
+        self.frames: LatestValue[tuple[int, F32] | None] = LatestValue(
+            None, name="external frames", enforce_ownership=enforce_ownership
+        )
+        self.points: LatestValue[F64] = LatestValue(
+            np.zeros((0, 3)), name="external obstacle points", enforce_ownership=enforce_ownership
+        )
+
+    def views(self, pose: Pose, t_us: int) -> tuple[int, F32]:
+        frame = self.frames.read()
+        if frame is None:
+            blank = np.zeros((self._spec.n_views, *self._spec.obs_shape), dtype=np.float32)
+            return t_us, blank
+        return frame
+
+    def obstacles(self, pose: Pose) -> F64:
+        return self.points.read()
+
+
+def depth_scan_points(
+    depth_m: npt.NDArray[Any], pose: Pose, *, fov_rad: float, depth_range_m: float
+) -> F64:
+    """World points of a horizontal depth scan with one ray per column (the camera model of
+    :mod:`brain_vpa.embodiments.rendering`): column 0 looks to the left edge of the field of
+    view; returns at or beyond the depth range are dropped. Shape ``(N, 3)`` [m]."""
+    depth = np.asarray(depth_m, dtype=np.float64).reshape(-1)
+    azimuth = pose.yaw_rad + np.linspace(fov_rad / 2, -fov_rad / 2, depth.shape[0])
+    hit = depth < depth_range_m - 1e-9
+    xy = pose.position_m[None, :2] + depth[hit, None] * np.column_stack(
+        [np.cos(azimuth[hit]), np.sin(azimuth[hit])]
+    )
+    points: F64 = np.column_stack([xy, np.full(xy.shape[0], pose.position_m[2])])
+    return points
+
+
+def make_perception(spec: InterfaceSpec, cfg: PerceptionConfig) -> Perception:
+    if cfg.source == "known_map":
+        return KnownMapPerception(spec, cfg)
+    return ExternalPerception(spec)

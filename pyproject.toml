@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,12 +7,12 @@ name = "brain-vpa"
 version = "0.6.0"
 description = "Official implementation of Brain-VPA (arXiv:2612.16461): a unified eight-part cortico-cerebellar architecture for multi-rate embodied control, 100% on-device"
 readme = "README.md"
-license = { text = "GPL-3.0-only" }
+license = "GPL-3.0-only"
+license-files = ["LICENSE"]
 authors = [{ name = "Yeonseok Lee" }]
 requires-python = ">=3.11"
 keywords = ["embodied-ai", "jepa", "flow-matching", "robotics", "edge", "runtime-shield"]
 classifiers = [
-    "License :: OSI Approved :: GNU General Public License v3 (GPLv3)",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
@@ -25,7 +25,9 @@ dependencies = ["numpy>=1.26", "torch>=2.2", "pyyaml>=6.0", "z3-solver>=4.12"]
 llama = ["llama-cpp-python>=0.2.80"]
 # Frozen CLIP ViT-B/32 text encoder, loaded from local weights.
 clip = ["open-clip-torch>=2.24"]
-dev = ["pytest>=8", "mypy>=1.10", "ruff>=0.5", "types-PyYAML"]
+# PX4 plant adapter (MAVLink over UDP).
+px4 = ["pymavlink>=2.4.40"]
+dev = ["pytest>=8", "mypy>=1.10", "ruff>=0.5", "types-PyYAML", "pymavlink>=2.4.40"]
 
 [project.urls]
 Paper = "https://arxiv.org/abs/2612.16461v1"
@@ -37,6 +39,7 @@ brain-vpa-train-stage1 = "brain_vpa.training.train_stage1_jepa:main"
 brain-vpa-train-stage2 = "brain_vpa.training.train_stage2_flow:main"
 brain-vpa-calibrate = "brain_vpa.training.calibrate:main"
 brain-vpa-consolidate = "brain_vpa.app.consolidate:main"
+brain-vpa-sitl = "brain_vpa.app.run_px4_sitl:main"
 
 [tool.setuptools.packages.find]
 include = ["brain_vpa*"]
@@ -55,7 +58,7 @@ warn_unreachable = true
 files = ["brain_vpa"]
 
 [[tool.mypy.overrides]]
-module = ["z3", "z3.*", "llama_cpp", "llama_cpp.*", "open_clip", "open_clip.*"]
+module = ["z3", "z3.*", "llama_cpp", "llama_cpp.*", "open_clip", "open_clip.*", "pymavlink", "pymavlink.*"]
 ignore_missing_imports = true
 
 [tool.ruff]
