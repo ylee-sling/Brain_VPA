@@ -12,7 +12,10 @@ brain_vpa/
   numerics.py           L1  k-NN score, small geometry helpers
   platform/             L1  traffic.py (Eq. 1, Prop. 1), jetson.py (profiles, memory plans),
                             resources.py (Eqs. 19-20, power and thermal sensors)
-  embodiments/          L1  quadrotor.py (state layout, goal features, mock plant)
+  embodiments/          L1  quadrotor.py (state layout, goal features, mock plant), rendering.py
+    px4/                    adapter.py (PX4SITLPlantAdapter), link.py (offboard state machine),
+                            mavlink.py (typed codec), frames.py, ports.py, perception.py,
+                            supervisor.py, fake.py (fake PX4, lockstep loopback)
   cortex/               L2  planner.py, prompt.py, backends.py, text.py, worker.py
   basal_ganglia/        L2  selector.py, milestone_fsm.py, escalation.py
   association/          L2  callosum.py, projectors.py, composer.py
@@ -30,13 +33,16 @@ brain_vpa/
   analysis.py           L3  Corollary 1
   runtime/              L3  reflex_loop.py, fast_loop.py, governor_loop.py, cortex_link.py,
                             lockstep.py
+  drivers/              L3  mavlink_udp.py (I/O thread of the PX4 link), fake_px4_udp.py
   training/             L3  vicreg.py, losses.py, data.py, common.py, train_stage1_jepa.py,
                             train_stage2_flow.py, calibrate.py
-  app/                  L4  assembly.py (composition root), run_brain_vpa.py, consolidate.py
+  app/                  L4  assembly.py (composition root), run_brain_vpa.py, run_px4_sitl.py,
+                            consolidate.py
   verification/         L4  source_scan.py, suites.py, report.py
-configs/                    quadrotor_px4_sitl.yaml, train_stage1.yaml, train_stage2.yaml,
-                            consolidation.yaml
-tests/                      one file per milestone
+configs/                    quadrotor_px4_sitl.yaml, sitl_px4.yaml, train_stage1.yaml,
+                            train_stage2.yaml, consolidation.yaml
+scripts/                    run_px4_sitl.py
+tests/                      one file per milestone, test_px4_adapter.py
 ```
 
 ## Dependency rules
@@ -48,6 +54,8 @@ tests/                      one file per milestone
    exception: the offline engine trains the cerebellar and basal-ganglia models, so it imports
    them, and it never runs while the online stack does.
 3. Only `models.py`, `runtime/`, `training/`, `app/` and `verification/` compose regions.
+   `embodiments/` imports `contracts/` and `numerics.py` (and `pymavlink` in `px4/`);
+   `drivers/` adds sockets and threads on top of it and is never on the fast path.
 4. The cortex worker process imports `contracts/` and `cortex/` only; it does not load PyTorch.
 
 `verification/source_scan.py` enforces rule 2 (`cross_region_imports`) and scans the fast path
@@ -64,6 +72,9 @@ tests/                      one file per milestone
 | Hippocampus writer | background | `hippocampus/episodes.py` | episodic store, episode book, sleep pressure |
 | Cortex worker | own process | `cortex/worker.py` | the planner and the text encoder |
 | Consolidation | offline, docked | `hippocampus/swr/daemon.py` | registry versions |
+| Slow thread (threaded runs) | `T_d`, governor every `T_g` | `runtime/lockstep.py` (`ThreadedRunner`) | the governor's outputs above; plant supervisor (`supervisor_fallback`) |
+| PX4 link (I/O thread) | 1 ms poll and every datagram | `drivers/mavlink_udp.py`, `embodiments/px4/link.py` | the MAVLink socket; PX4 telemetry and link status mailboxes |
+| Operator | main thread | `app/run_px4_sitl.py` | `engage` and the operator's fallback request |
 
 Every cross-tier value travels through a `LatestValue` mailbox or a bounded `SpscRing`; neither
 blocks its reader or its writer, and both carry thread-identity guards that raise on a second
@@ -72,8 +83,22 @@ writer. The reflex tier and the fast loop contain no lock, wait or sleep.
 Two runners drive the tiers. `LockstepRunner` executes Algorithm 1 in virtual time on one
 thread, with an emulated decision latency; every run with the same seeds is identical, which
 is what Stage S0 and paired missions need. `ThreadedRunner` runs the reflex and fast tiers on
-two threads against the wall clock as a functional test bed. In Stage S1 the reflex tier moves
-to a C++20 real-time thread behind the same interface.
+two threads against the wall clock as a functional test bed, with the governor and background
+parties on an optional third thread. In Stage S1 the reflex tier moves to a C++20 real-time
+thread behind the same interface.
+
+## Plants
+
+A plant implements `embodiments.quadrotor.Plant` (`observe`, `shield_observation`, `write`,
+`step`) and is also the actuator port that the executor claims. `MockQuadrotor` is the
+kinematic Stage S0 plant. `PX4SITLPlantAdapter` (`embodiments/px4/`) is the PX4 plant: its
+four methods only read and publish mailboxes (`LinkPorts`), and `Px4Link`, a sans-IO MAVLink
+state machine, does the offboard protocol on the I/O thread. Commands go to PX4 as local-frame
+velocity setpoints, one per reflex tick, rotated with the yaw the shield checked; telemetry
+comes back as the mock's state layout. The link owns the bring-up (prestream, OFFBOARD, arm,
+climb), the fallbacks (hover on stale commands or telemetry, land after longer losses or on
+request) and the hand-over to PX4 when PX4 or the operator takes control. For lockstep runs
+`LoopbackPx4Plant` couples adapter, link and a fake PX4 in virtual time. See `PX4_SITL.md`.
 
 ## Buses
 

@@ -32,10 +32,10 @@ the training commands below launch as written once episodes are mounted.
 | | State |
 |---|---|
 | Code for all eight parts, three buses, training, calibration, consolidation, runtime | complete, no stubs |
-| Tests | 286 passing (`pytest`), strict `mypy`, `ruff` |
+| Tests | 322 passing (`pytest`), strict `mypy`, `ruff` |
 | Trained weights | **none**: nothing has been trained beyond one-step smoke runs on synthetic data |
 | Closed-loop results, latency, power, memory on a Jetson | **not measured**: budget figures below are analytic or planning values |
-| Plant | kinematic mock quadrotor (Stage S0); the PX4 SITL adapter and the C++ reflex tier are Stage S1 work |
+| Plant | kinematic mock quadrotor (Stage S0); PX4 SITL adapter (MAVLink offboard), tested against a built-in fake PX4, not yet against a PX4 binary; the C++ reflex tier is Stage S1 work |
 | `llama.cpp`, TensorRT-LLM and CLIP adapters, Jetson sysfs sensor | written; exercised against test doubles only, not against real weights or a board |
 
 ## Architecture
@@ -122,12 +122,13 @@ python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
 python -m pip install -e ".[dev]"          # core + pytest, mypy, ruff
 python -m pip install -e ".[llama]"        # optional: in-process llama.cpp cortex
 python -m pip install -e ".[clip]"         # optional: frozen CLIP text encoder
+python -m pip install -e ".[px4]"          # optional: PX4 SITL adapter (pymavlink)
 ```
 
 ## Verification
 
 ```bash
-pytest                                     # 286 tests: gates P1-P10, L1, C1, V1-V5, smoke runs
+pytest                                     # 322 tests: gates P1-P10, L1, C1, V1-V5, PX4 adapter, smoke runs
 mypy                                       # strict typing of brain_vpa/
 ruff check brain_vpa tests && ruff format --check brain_vpa tests
 python -m brain_vpa.verification.report    # parameter counts, traffic, memory plans, source scans
@@ -143,6 +144,7 @@ What the tests cover, by milestone:
 | `tests/test_m4_allostasis_cortex.py` | 41 | Prop. 1, Prop. 3 and Prop. 4 with controls, Eq. 25 by brute force, Eq. 26, memory plans, cortex over the buses, worker-process kill test |
 | `tests/test_m5_hippocampus_swr.py` | 22 | Storage figure, Eqs. 13-15, Prop. 2 with controls, Z3 checks V1-V5 (each passing and failing), promotion criteria, registry rollback, Algorithm 2 end to end |
 | `tests/test_m6_training_app.py` | 15 | Props. 6-7, Eq. 30, K1-K5, delay identification, one-step Stage 1, Stage 2, calibration, runtime and consolidation |
+| `tests/test_px4_adapter.py` | 35 | PX4 adapter: frames, MAVLink codec, offboard bring-up, one setpoint per executor command, hover and land fallbacks, take-over, envelope keeps the shield's constraints, full stack with cortex loss, UDP, launcher |
 
 The source scan asserts that the reflex and fast paths contain no lock, wait or sleep and that no
 brain region imports another. The paper's own script can be run next to the test suite:
@@ -157,6 +159,22 @@ brain-vpa-run --tiny --duration 20 --waypoints "4,0,1.5,0;4,4,1.5,0" --store run
 With random weights the run exercises timing, buses, shield, governor and logging; its
 milestone gates and commands carry no meaning (`plan_complete` only says that the latent gates
 fired, and the vehicle does not reach the waypoints).
+
+### PX4 SITL
+
+The PX4 plant adapter flies the threaded stack through MAVLink offboard control
+(`docs/PX4_SITL.md`). A built-in fake PX4 runs it without a PX4 binary:
+
+```bash
+brain-vpa-sitl --fake --engage --tiny --duration 10      # or: python scripts/run_px4_sitl.py ...
+```
+
+Against PX4 SITL (`make px4_sitl gz_x500` in a PX4-Autopilot checkout), run once without
+`--engage` (shadow: telemetry only, nothing armed), then:
+
+```bash
+brain-vpa-sitl --engage --duration 30 --waypoints "4,0,1.5,0" --tiny
+```
 
 ## Training
 
