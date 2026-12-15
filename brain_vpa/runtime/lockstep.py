@@ -8,8 +8,10 @@ given a compute latency in ticks; the chunk then arrives that much after its cap
 capture-time indexing and the cross-fade are exercised as on hardware.
 
 ``ThreadedRunner`` runs the reflex tier and the fast tier on two threads against the wall
-clock. It is a functional test bed: under the GIL it gives no timing guarantee. The pacing
-sleeps live here, outside the fast path, and each loop only sleeps until its own next tick.
+clock, and optionally the governor and background parties (plant supervisor, hippocampus
+writer) on a third, slow thread. It is a functional test bed: under the GIL it gives no
+timing guarantee. The pacing sleeps live here, outside the fast path, and each loop only
+sleeps until its own next tick.
 """
 
 from __future__ import annotations
@@ -129,7 +131,14 @@ class LockstepRunner:
 
 
 class ThreadedRunner:
-    """Reflex and fast tiers on separate threads against the wall clock."""
+    """Reflex and fast tiers on separate threads against the wall clock.
+
+    Args:
+        schedule, clock, plant, reflex, fast: as for :class:`LockstepRunner`.
+        governor: called on governor ticks with ``(tick, now_us)`` on the slow thread.
+        background: called every ``background_period_us`` with ``now_us`` on the slow thread.
+        background_period_us: period of the slow thread (default: the decision period).
+    """
 
     def __init__(
         self,
@@ -139,16 +148,27 @@ class ThreadedRunner:
         plant: Plant,
         reflex: ReflexLoop,
         fast: FastLoop,
+        governor: Callable[[int, int], None] | None = None,
+        background: Callable[[int], None] | None = None,
+        background_period_us: int | None = None,
     ) -> None:
+        period = schedule.t_d_us if background_period_us is None else background_period_us
+        if period <= 0:
+            raise ValueError("background_period_us must be positive")
         self._schedule = schedule
         self._clock = clock
         self._plant = plant
         self._reflex = reflex
         self._fast = fast
+        self._governor = governor
+        self._background = background
+        self._slow_period_us = period
         self._stop = threading.Event()
         self._errors: list[BaseException] = []
         self.reflex_ticks = 0
         self.decisions = 0
+        self.governor_steps = 0
+        self.slow_ticks = 0
         self.max_reflex_lateness_us = 0
 
     def _sleep_until(self, deadline_us: int) -> None:
@@ -190,12 +210,31 @@ class ThreadedRunner:
             self._errors.append(exc)
             self._stop.set()
 
+    def _slow_thread(self, t0_us: int) -> None:
+        period, t_g = self._slow_period_us, self._schedule.t_g_us
+        next_governor, index = t0_us, 0
+        try:
+            while not self._stop.is_set():
+                self._sleep_until(t0_us + index * period)
+                now = self._clock.now_us()
+                index = max(index + 1, (now - t0_us) // period + 1)
+                if self._governor is not None and now >= next_governor:
+                    self._governor((now - t0_us) // self._schedule.delta_b_us, now)
+                    self.governor_steps += 1
+                    next_governor += t_g * max(1, (now - next_governor) // t_g + 1)
+                if self._background is not None:
+                    self._background(now)
+                self.slow_ticks += 1
+        except BaseException as exc:
+            self._errors.append(exc)
+            self._stop.set()
+
     def stop(self) -> None:
         """Ask a running :meth:`run` to return early (callable from any thread)."""
         self._stop.set()
 
     def run(self, duration_s: float) -> None:
-        """Run both tiers for ``duration_s`` seconds, then stop and re-raise any error.
+        """Run the tiers for ``duration_s`` seconds, then stop and re-raise any error.
 
         A runner runs once: the tiers claim their endpoints for the threads started here.
         """
@@ -206,6 +245,10 @@ class ThreadedRunner:
             threading.Thread(target=self._reflex_thread, args=(t0_us,), name="reflex", daemon=True),
             threading.Thread(target=self._fast_thread, args=(t0_us,), name="fast", daemon=True),
         ]
+        if self._governor is not None or self._background is not None:
+            threads.append(
+                threading.Thread(target=self._slow_thread, args=(t0_us,), name="slow", daemon=True)
+            )
         for thread in threads:
             thread.start()
         self._stop.wait(duration_s)

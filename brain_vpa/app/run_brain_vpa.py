@@ -23,6 +23,7 @@ import argparse
 import dataclasses
 import json
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -40,7 +41,7 @@ from ..cortex.prompt import PlanDefaults
 from ..diencephalon.thalamus.ood import OodMonitor
 from ..embodiments.quadrotor import MockQuadrotor
 from ..hippocampus.swr.registry import Registry
-from ..models import TINY_MODEL
+from ..models import TINY_MODEL, SubcorticalModels
 from ..numerics import KnnScore
 from ..platform.jetson import CortexFootprint, device_profile, online_memory_plan
 from ..platform.traffic import GB
@@ -53,7 +54,7 @@ from .assembly import (
     load_models,
 )
 
-__all__ = ["build_runtime", "main", "parse_waypoints"]
+__all__ = ["StackInputs", "build_runtime", "load_stack_inputs", "main", "parse_waypoints"]
 
 
 def parse_waypoints(text: str) -> list[tuple[float, float, float, float]]:
@@ -115,8 +116,21 @@ def _planner(args: argparse.Namespace, stack: Stack, waypoints: Sequence[Any]) -
     )
 
 
-def build_runtime(args: argparse.Namespace) -> tuple[Stack, dict[str, Any]]:
-    """Assemble the full stack from command-line arguments; returns it with a memory report."""
+@dataclass(slots=True)
+class StackInputs:
+    """Configuration, models, consolidated rules and calibrated banks of a run."""
+
+    cfg: StackConfig
+    models: SubcorticalModels
+    rules: RuleEngine | None
+    support: LatentSupport | None
+    ood: OodMonitor | None
+
+
+def load_stack_inputs(args: argparse.Namespace) -> StackInputs:
+    """Read ``--config``, ``--calibration``, ``--registry``, ``--checkpoint``, ``--tiny`` and
+    ``--seed``: the stack configuration, the fast-loop models with consolidated skills, the
+    recovery rules, and the calibrated support and OOD banks."""
     data: dict[str, Any] = load_yaml(args.config) if args.config is not None else {}
     if args.calibration is not None:
         overrides = yaml.safe_load((args.calibration / "calibration.yaml").read_text("utf-8"))
@@ -130,8 +144,7 @@ def build_runtime(args: argparse.Namespace) -> tuple[Stack, dict[str, Any]]:
         data["seed"] = args.seed
     cfg: StackConfig = from_mapping(StackConfig, data)
     torch.manual_seed(cfg.seed)
-    spec = cfg.spec()
-    models = load_models(spec, cfg)
+    models = load_models(cfg.spec(), cfg)
     rules: RuleEngine | None = None
     if args.registry is not None and Registry(args.registry).current is not None:
         registry = Registry(args.registry)
@@ -146,6 +159,20 @@ def build_runtime(args: argparse.Namespace) -> tuple[Stack, dict[str, Any]]:
                 KnnScore(banks["support_bank"], k=k, scale=float(banks["support_scale"]))
             )
             ood = OodMonitor(KnnScore(banks["ood_bank"], k=k, scale=float(banks["ood_scale"])))
+    return StackInputs(cfg, models, rules, support, ood)
+
+
+def build_runtime(args: argparse.Namespace) -> tuple[Stack, dict[str, Any]]:
+    """Assemble the full stack from command-line arguments; returns it with a memory report."""
+    inputs = load_stack_inputs(args)
+    cfg, models, rules, support, ood = (
+        inputs.cfg,
+        inputs.models,
+        inputs.rules,
+        inputs.support,
+        inputs.ood,
+    )
+    spec = cfg.spec()
     device = device_profile(args.device_profile)
     report = models.parameter_report()
     footprint = CortexFootprint(bits_per_param=args.cortex_bits)
