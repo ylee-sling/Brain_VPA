@@ -1,0 +1,120 @@
+# Copyright (C) 2026 SLING AI Inc.
+# SPDX-License-Identifier: GPL-3.0-only
+"""``brain-vpa-eval``: paired ablation runs (Table 6) with Wilson, McNemar and Holm.
+
+List the registry (every arm of Table 6, with what it needs)::
+
+    brain-vpa-eval --list
+
+Fly arms on the same test worlds and write ``report.json`` and ``report.md``::
+
+    brain-vpa-eval --out runs/eval --arms A2.none,A2.shield,A2.attenuation,A2.both \\
+        --episodes 180 --checkpoint runs/stage2/models.pt
+
+Stage S0 dry run on random weights, with the privileged expert standing in for a trained
+cerebellum and the geometric milestone gate::
+
+    brain-vpa-eval --out runs/eval-s0 --tiny --policy expert --bootstrap --episodes 10
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+from ..config import StackConfig, from_mapping, load_yaml
+from ..eval.dagger import BOOTSTRAP_RUNTIME, BOOTSTRAP_STACK
+from ..eval.registry import ARMS, FAMILIES
+from ..eval.report import write_report
+from ..eval.runner import EvalConfig, run_paired
+from ..models import TINY_MODEL, ModelConfig
+
+__all__ = ["load_eval_config", "main", "registry_table"]
+
+
+def load_eval_config(path: str | Path | None) -> EvalConfig:
+    """``configs/eval_ablations.yaml`` (or the defaults when ``path`` is ``None``)."""
+    if path is None:
+        return EvalConfig()
+    return from_mapping(EvalConfig, load_yaml(path))
+
+
+def registry_table() -> str:
+    """The registry as a Markdown table."""
+    lines = ["| arm | kind | variant | reference | requires |", "|---|---|---|---|---|"]
+    for item in ARMS.values():
+        reference = "yes" if FAMILIES[item.family].reference == item.arm_id else ""
+        lines.append(
+            f"| {item.arm_id} | {item.kind} | {item.label} | {reference} | {item.requires} |"
+        )
+    return "\n".join(lines)
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="brain-vpa-eval", description=__doc__.split("\n")[0])
+    parser.add_argument("--config", type=Path, help="evaluation YAML (eval_ablations.yaml)")
+    parser.add_argument("--stack-config", type=Path, help="stack YAML (quadrotor_px4_sitl.yaml)")
+    parser.add_argument("--out", type=Path, help="output directory")
+    parser.add_argument("--list", action="store_true", help="print the ablation registry")
+    parser.add_argument("--arms", help="comma-separated arm ids (override)")
+    parser.add_argument("--episodes", type=int, help="override episodes (paired missions)")
+    parser.add_argument("--policy", choices=("learner", "expert"), help="override policy")
+    parser.add_argument("--checkpoint", type=Path, help="models.pt for every arm without one")
+    parser.add_argument("--calibration", type=Path, help="calibration.yaml for calibration arms")
+    parser.add_argument("--allow-untrained", action="store_true", help="plumbing runs only")
+    parser.add_argument("--tiny", action="store_true", help="tiny random models (smoke runs)")
+    parser.add_argument(
+        "--bootstrap",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="geometric milestone gate for random weights",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = _parser().parse_args(argv)
+    if args.list:
+        print(registry_table())
+        return 0
+    if args.out is None:
+        raise SystemExit("pass --out DIR (or --list)")
+    cfg = load_eval_config(args.config)
+    changes: dict[str, Any] = {}
+    if args.arms:
+        changes["arms"] = tuple(a.strip() for a in args.arms.split(",") if a.strip())
+    if args.episodes is not None:
+        changes["episodes"] = args.episodes
+    if args.policy is not None:
+        changes["policy"] = args.policy
+    if args.checkpoint is not None:
+        changes["checkpoints"] = {**cfg.checkpoints, "*": str(args.checkpoint)}
+    if args.calibration is not None:
+        changes["calibration"] = str(args.calibration)
+    if args.allow_untrained or args.tiny:
+        changes["allow_untrained"] = True
+    if args.bootstrap is True:
+        changes["stack_overrides"] = {**cfg.stack_overrides, **BOOTSTRAP_STACK}
+        changes["runtime"] = {**cfg.runtime, **BOOTSTRAP_RUNTIME}
+    elif args.bootstrap is False:
+        changes["stack_overrides"] = {
+            k: v for k, v in cfg.stack_overrides.items() if k not in BOOTSTRAP_STACK
+        }
+        changes["runtime"] = {k: v for k, v in cfg.runtime.items() if k not in BOOTSTRAP_RUNTIME}
+    cfg = dataclasses.replace(cfg, **changes)
+    stack_cfg = StackConfig.from_yaml(args.stack_config) if args.stack_config else StackConfig()
+    if args.tiny:
+        stack_cfg = dataclasses.replace(stack_cfg, model=ModelConfig(**TINY_MODEL))
+    result = run_paired(cfg, stack_cfg, progress=print)
+    json_path, md_path = write_report(result, args.out)
+    print(md_path.read_text())
+    print(f"wrote {json_path} and {md_path}")
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover
+    sys.exit(main())

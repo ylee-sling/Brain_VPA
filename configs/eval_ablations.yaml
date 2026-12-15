@@ -1,0 +1,67 @@
+# Paired ablation runs of Table 6 (brain_vpa.eval.runner.EvalConfig). Run with brain-vpa-eval;
+# brain-vpa-eval --list prints every arm of A1-A10 and what it needs.
+# Every key is optional; the values below are the defaults.
+arms:                       # arm ids of brain_vpa.eval.registry.ARMS
+  - A1.fixed
+  - A1.clocked
+  - A1.surprise
+  - A2.none
+  - A2.shield
+  - A2.attenuation
+  - A2.both
+references: {}              # per family, the arm others are compared with (default: Table 6)
+episodes: 20                # paired missions per arm (the paper fixes 180 over 36 worlds)
+split: test                 # test worlds, disjoint from the development worlds of DAgger
+seed_base: 0
+policy: learner             # learner | expert (privileged stand-in for a trained cerebellum)
+
+expert:                     # used with policy: expert
+  k_p: 0.8
+  v_max_mps: 1.0
+  v_z_max_mps: 0.5
+  k_yaw: 1.0
+  yaw_rate_max: 1.0
+  influence_m: 2.0
+  d_safe_m: 1.1
+  k_c: 0.5
+  slide: 1.0
+  side_deadband: 0.05
+  face_travel_m: 1.0
+  min_travel_mps: 0.2
+perturbation:
+  bound: []
+  hold_us: 20000
+  seed: 0
+expert_blind: false         # the stand-in ignores obstacles: only the shield prevents contact
+
+mission:
+  duration_s: 20.0
+  goal_tolerance_m: 0.75
+  settle_s: 1.0
+  tail_s: 0.0
+
+scenario:
+  goal_distance_m: 4.0
+  n_waypoints: 1
+  side_offset_m: 1.5
+  n_scatter: 4
+  scatter_lateral_m: [2.0, 4.0]
+  p_blocker: 0.5
+  blocker_fraction: [0.45, 0.55]
+  blocker_jitter_m: 0.1
+  obstacle_radius_m: 0.3
+  waypoint_clearance_m: 1.2
+  altitude_m: 1.5
+  instruction: fly to the waypoints
+
+stack_overrides: {}         # dotted StackConfig overrides for every arm
+runtime: {}                 # base RuntimeOptions for every arm (arms override fields)
+checkpoints: {}             # arm id -> models.pt; "*" for every arm without its own
+calibration: null           # calibration.yaml for calibration arms (A5.conformal)
+allow_untrained: false      # fly training / calibration arms without them (plumbing only)
+
+alpha: 0.05                 # family-wise error of the Holm-corrected primary family
+auroc_horizon_s: 1.0        # "dangerous" decision: shield acts or contact within this time
+false_pass_radius_m: 1.0
+theta_max_c: 85.0
+latent_stride: 10           # every n-th latent kept for the effective rank

@@ -63,7 +63,9 @@ REGIONS: tuple[str, ...] = (
     "brainstem",
 )
 
-#: Everything that runs inside the reflex tick (f_b) or the decision step (f_d).
+#: Everything that runs inside the reflex tick (f_b) or the decision step (f_d). The two
+#: ``eval`` modules are the collection probe and the privileged expert, which an attached
+#: probe runs inside the brainstem tick; the rest of ``eval`` runs off the hot paths.
 FAST_PATH: tuple[str, ...] = (
     "contracts",
     "numerics.py",
@@ -78,6 +80,8 @@ FAST_PATH: tuple[str, ...] = (
     "association",
     "runtime/fast_loop.py",
     "runtime/reflex_loop.py",
+    "eval/probe.py",
+    "eval/expert.py",
 )
 
 

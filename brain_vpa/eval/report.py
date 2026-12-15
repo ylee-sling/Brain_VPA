@@ -1,0 +1,327 @@
+# Copyright (C) 2026 SLING AI Inc.
+# SPDX-License-Identifier: GPL-3.0-only
+"""Report of a paired evaluation: per-arm summaries, paired comparisons, Holm correction.
+
+* Per arm: Wilson intervals of the binary outcomes; mean and median of the continuous
+  metrics; pooled AUROC of ``sigma_bar`` and of ``o_t`` for dangerous decisions; and the
+  effective rank of the kept latents.
+* Per comparison (each arm against its family's reference, on the same seeds): McNemar's
+  test (exact and asymptotic) for every binary outcome, and the exact sign test for every
+  continuous metric.
+* The primary family: one hypothesis per comparison, on the first primary metric of
+  Table 6 that is measured per episode. Its p-values are adjusted with Holm's procedure at
+  the configured ``alpha``.
+
+:func:`write_report` writes ``report.json`` (everything, per-episode rows included) and
+``report.md`` (the tables).
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from collections import Counter
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+
+from ..training.vicreg import effective_rank
+from .registry import FAMILIES
+from .runner import EpisodeMetrics, EvalResult
+from .stats import auroc, holm_adjust, paired_binary, paired_continuous, wilson_interval
+
+__all__ = [
+    "BINARY_METRICS",
+    "CONTINUOUS_METRICS",
+    "build_report",
+    "primary_metric",
+    "to_markdown",
+    "write_report",
+]
+
+BINARY_METRICS: tuple[str, ...] = ("success", "collision", "timeout", "terminal")
+CONTINUOUS_METRICS: tuple[str, ...] = (
+    "completion_s",
+    "duration_s",
+    "min_clearance_m",
+    "shield_fraction",
+    "would_intervene_fraction",
+    "hold_fraction",
+    "setpoint_gap_ms",
+    "setpoint_step",
+    "interrupts",
+    "stalls",
+    "false_passes",
+    "gate_firings",
+    "link_interrupts",
+    "link_recoveries",
+    "cortical_tokens",
+    "plans",
+    "refusals",
+    "refusal_rate",
+    "max_level",
+    "latency_ms_p50",
+    "latency_ms_p95",
+    "latency_ms_p99",
+    "jitter_ms",
+    "decision_age_ms",
+    "energy_j",
+    "peak_theta_c",
+    "thermal_violations",
+)
+
+
+def _clean(value: Any) -> Any:
+    """JSON-safe copy: NaN and infinities become ``None``, numpy scalars become Python."""
+    if isinstance(value, dict):
+        return {str(k): _clean(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_clean(v) for v in value]
+    if isinstance(value, (np.floating, float)):
+        number = float(value)
+        return number if math.isfinite(number) else None
+    if isinstance(value, np.integer):
+        return int(value)
+    if isinstance(value, np.bool_):
+        return bool(value)
+    return value
+
+
+def primary_metric(family: str) -> str | None:
+    """First primary metric of the family (Table 6) that is measured per episode."""
+    for name in FAMILIES[family].primary:
+        if name in BINARY_METRICS or name in CONTINUOUS_METRICS:
+            return name
+    return None
+
+
+def _column(episodes: Sequence[EpisodeMetrics], name: str) -> np.ndarray:
+    return np.array([float(getattr(e, name)) for e in episodes], dtype=np.float64)
+
+
+def _summarize(episodes: Sequence[EpisodeMetrics], confidence: float) -> dict[str, Any]:
+    out: dict[str, Any] = {"n": len(episodes)}
+    out["outcomes"] = dict(Counter(e.outcome for e in episodes))
+    out["h7_violations"] = sum(e.timeout for e in episodes)
+    for name in BINARY_METRICS:
+        k = sum(bool(getattr(e, name)) for e in episodes)
+        ci = wilson_interval(k, len(episodes), confidence=confidence)
+        out[name] = {"k": k, "rate": ci.estimate, "lower": ci.lower, "upper": ci.upper}
+    for name in CONTINUOUS_METRICS:
+        values = _column(episodes, name)
+        valid = values[~np.isnan(values)]
+        out[name] = {
+            "mean": float(valid.mean()) if valid.size else math.nan,
+            "median": float(np.median(valid)) if valid.size else math.nan,
+            "n": int(valid.size),
+        }
+    sigma = np.concatenate([e.sigma_bar for e in episodes]) if episodes else np.zeros(0)
+    ood = np.concatenate([e.ood for e in episodes]) if episodes else np.zeros(0)
+    danger = np.concatenate([e.danger for e in episodes]) if episodes else np.zeros(0, bool)
+    out["auroc_sigma"] = auroc(sigma, danger) if sigma.size else math.nan
+    out["auroc_ood"] = auroc(ood, danger) if ood.size else math.nan
+    out["dangerous_decisions"] = int(danger.sum())
+    latents = [e.latents for e in episodes if e.latents.size]
+    if latents:
+        pooled = torch.from_numpy(np.concatenate(latents).astype(np.float64))
+        out["effective_rank"] = effective_rank(pooled) if pooled.shape[0] > 1 else math.nan
+        out["latents"] = int(pooled.shape[0])
+    else:
+        out["effective_rank"] = math.nan
+        out["latents"] = 0
+    out["dropped"] = sum(e.dropped for e in episodes)
+    return out
+
+
+def _compare(
+    arm: Sequence[EpisodeMetrics], reference: Sequence[EpisodeMetrics], confidence: float
+) -> dict[str, Any]:
+    if [e.seed for e in arm] != [e.seed for e in reference]:
+        raise ValueError("comparisons must be paired: the arms flew different seeds")
+    out: dict[str, Any] = {"n": len(arm), "binary": {}, "continuous": {}}
+    for name in BINARY_METRICS:
+        result = paired_binary(
+            [bool(getattr(e, name)) for e in arm],
+            [bool(getattr(e, name)) for e in reference],
+            confidence=confidence,
+        )
+        out["binary"][name] = {
+            "rate": result.a.estimate,
+            "rate_reference": result.b.estimate,
+            "difference": result.difference,
+            "arm_only": result.a_only,
+            "reference_only": result.b_only,
+            "p_exact": result.test.p_exact,
+            "chi2": result.test.statistic,
+            "p_asymptotic": result.test.p_asymptotic,
+        }
+    for name in CONTINUOUS_METRICS:
+        cont = paired_continuous(_column(arm, name), _column(reference, name))
+        out["continuous"][name] = {
+            "n": cont.n,
+            "mean": cont.mean_a,
+            "mean_reference": cont.mean_b,
+            "mean_difference": cont.mean_difference,
+            "median_difference": cont.median_difference,
+            "sd_difference": cont.sd_difference,
+            "higher": cont.test.positive,
+            "lower": cont.test.negative,
+            "ties": cont.test.ties,
+            "p_sign": cont.test.p_exact,
+        }
+    return out
+
+
+def build_report(result: EvalResult, *, confidence: float = 0.95) -> dict[str, Any]:
+    """Everything of the module docstring, as plain data."""
+    cfg = result.config
+    arms = {
+        item.arm_id: {
+            "family": item.family,
+            "label": item.label,
+            "kind": item.kind,
+            **_summarize(result.episodes[item.arm_id], confidence),
+        }
+        for item in result.arms
+    }
+    comparisons: list[dict[str, Any]] = []
+    notes: list[str] = []
+    for family in sorted({item.family for item in result.arms}, key=lambda f: int(f[1:])):
+        reference = cfg.reference(family)
+        members = [i.arm_id for i in result.arms if i.family == family and i.arm_id != reference]
+        if not members:
+            continue
+        if reference not in result.episodes:
+            notes.append(f"{family}: reference {reference} was not flown; no comparison")
+            continue
+        metric = primary_metric(family)
+        for arm_id in members:
+            entry = {
+                "family": family,
+                "arm": arm_id,
+                "reference": reference,
+                **_compare(result.episodes[arm_id], result.episodes[reference], confidence),
+            }
+            if metric is None:
+                entry["primary"] = {"metric": None, "p": math.nan}
+            elif metric in BINARY_METRICS:
+                entry["primary"] = {
+                    "metric": metric,
+                    "test": "McNemar exact",
+                    "effect": entry["binary"][metric]["difference"],
+                    "p": entry["binary"][metric]["p_exact"],
+                }
+            else:
+                entry["primary"] = {
+                    "metric": metric,
+                    "test": "sign test (exact)",
+                    "effect": entry["continuous"][metric]["mean_difference"],
+                    "p": entry["continuous"][metric]["p_sign"],
+                }
+            comparisons.append(entry)
+    adjusted = holm_adjust([c["primary"]["p"] for c in comparisons])
+    for entry, p_holm in zip(comparisons, adjusted, strict=True):
+        entry["primary"]["p_holm"] = p_holm
+        entry["primary"]["reject"] = bool(not math.isnan(p_holm) and p_holm <= cfg.alpha)
+    report: dict[str, Any] = _clean(
+        {
+            "alpha": cfg.alpha,
+            "confidence": confidence,
+            "policy": cfg.policy,
+            "seeds": list(result.seeds),
+            "arms": arms,
+            "comparisons": comparisons,
+            "notes": notes,
+            "episodes": [e.export() for item in result.arms for e in result.episodes[item.arm_id]],
+            "stack_overrides": cfg.stack_overrides,
+            "runtime": cfg.runtime,
+        }
+    )
+    return report
+
+
+def _pct(entry: dict[str, Any]) -> str:
+    rate, lo, hi = entry["rate"], entry["lower"], entry["upper"]
+    if rate is None:
+        return "-"
+    return f"{100 * rate:.1f} [{100 * lo:.1f}, {100 * hi:.1f}]"
+
+
+def _num(value: Any, digits: int = 3) -> str:
+    if value is None:
+        return "-"
+    if isinstance(value, float):
+        return f"{value:.{digits}g}"
+    return str(value)
+
+
+def to_markdown(report: dict[str, Any]) -> str:
+    """The report's tables in Markdown."""
+    lines = [
+        "# Paired evaluation",
+        "",
+        f"{len(report['seeds'])} paired missions per arm; policy `{report['policy']}`; "
+        f"Wilson {int(100 * report['confidence'])}% intervals; Holm at alpha = "
+        f"{report['alpha']}.",
+        "",
+        "## Arms",
+        "",
+        "| arm | kind | n | success % | collision % | timeout % | terminal % | shield % "
+        "| tokens | energy J | AUROC sigma |",
+        "|---|---|---|---|---|---|---|---|---|---|---|",
+    ]
+    for arm_id, s in report["arms"].items():
+        lines.append(
+            f"| {arm_id} | {s['kind']} | {s['n']} | {_pct(s['success'])} | "
+            f"{_pct(s['collision'])} | {_pct(s['timeout'])} | {_pct(s['terminal'])} | "
+            f"{_num(None if s['shield_fraction']['mean'] is None else 100 * s['shield_fraction']['mean'])} | "
+            f"{_num(s['cortical_tokens']['mean'])} | {_num(s['energy_j']['mean'])} | "
+            f"{_num(s['auroc_sigma'])} |"
+        )
+    lines += [
+        "",
+        "## Paired comparisons (primary family, Holm-corrected)",
+        "",
+        "| family | arm | reference | primary metric | test | effect | p | p (Holm) | reject |",
+        "|---|---|---|---|---|---|---|---|---|",
+    ]
+    for c in report["comparisons"]:
+        p = c["primary"]
+        lines.append(
+            f"| {c['family']} | {c['arm']} | {c['reference']} | {p['metric']} | "
+            f"{p.get('test', '-')} | {_num(p.get('effect'))} | {_num(p['p'])} | "
+            f"{_num(p.get('p_holm'))} | {'yes' if p.get('reject') else 'no'} |"
+        )
+    if report["comparisons"]:
+        lines += [
+            "",
+            "## Binary outcomes per comparison (McNemar)",
+            "",
+            "| arm | reference | outcome | rate | reference rate | arm only | reference only "
+            "| p exact | p asymptotic |",
+            "|---|---|---|---|---|---|---|---|---|",
+        ]
+        for c in report["comparisons"]:
+            for name, b in c["binary"].items():
+                lines.append(
+                    f"| {c['arm']} | {c['reference']} | {name} | {_num(b['rate'])} | "
+                    f"{_num(b['rate_reference'])} | {b['arm_only']} | {b['reference_only']} | "
+                    f"{_num(b['p_exact'])} | {_num(b['p_asymptotic'])} |"
+                )
+    for note in report["notes"]:
+        lines += ["", f"Note: {note}"]
+    return "\n".join(lines) + "\n"
+
+
+def write_report(result: EvalResult, out_dir: str | Path) -> tuple[Path, Path]:
+    """Write ``report.json`` and ``report.md`` under ``out_dir``."""
+    root = Path(out_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    report = build_report(result)
+    json_path, md_path = root / "report.json", root / "report.md"
+    json_path.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
+    md_path.write_text(to_markdown(report))
+    return json_path, md_path
