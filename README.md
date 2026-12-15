@@ -26,13 +26,14 @@ every equation and bound; the code cites them by number.
 
 ## Status
 
-The repository is **pre-training ready**. All six milestones are implemented, typed and tested;
-the training commands below launch as written once episodes are mounted.
+The repository is **pre-training ready**. Milestones M1-M8 are implemented, typed and tested.
+`brain-vpa-collect` writes DAgger episodes in the training format, and the training commands
+below launch as written on them. `brain-vpa-eval` runs the paired ablations of Table 6.
 
 | | State |
 |---|---|
 | Code for all eight parts, three buses, training, calibration, consolidation, runtime | complete, no stubs |
-| Tests | 322 passing (`pytest`), strict `mypy`, `ruff` |
+| Tests | 349 passing (`pytest`), strict `mypy`, `ruff` |
 | Trained weights | **none**: nothing has been trained beyond one-step smoke runs on synthetic data |
 | Closed-loop results, latency, power, memory on a Jetson | **not measured**: budget figures below are analytic or planning values |
 | Plant | kinematic mock quadrotor (Stage S0); PX4 SITL adapter (MAVLink offboard), tested against a built-in fake PX4, not yet against a PX4 binary; the C++ reflex tier is Stage S1 work |
@@ -70,7 +71,8 @@ wait for the cortex or the governor.
 
 Supporting layers: `contracts/` (clock, packets, buses; depends on NumPy only), `runtime/` (reflex,
 fast, governor and cortex loops), `training/`, `app/` (composition root and command-line tools),
-`verification/` (source scans, mission suite, readiness report). Regions never import each other;
+`eval/` (ablation registry, paired runner, statistics, DAgger collector), `verification/`
+(source scans, mission suite, readiness report). Regions never import each other;
 `docs/ARCHITECTURE.md` has the dependency rules and `docs/DECISIONS.md` lists every design choice
 that the paper leaves open.
 
@@ -128,10 +130,10 @@ python -m pip install -e ".[px4]"          # optional: PX4 SITL adapter (pymavli
 ## Verification
 
 ```bash
-pytest                                     # 322 tests: gates P1-P10, L1, C1, V1-V5, PX4 adapter, smoke runs
+pytest                                     # 349 tests: gates P1-P10, L1, C1, V1-V5, PX4 adapter, eval and DAgger, smoke runs
 mypy                                       # strict typing of brain_vpa/
 ruff check brain_vpa tests && ruff format --check brain_vpa tests
-python -m brain_vpa.verification.report    # parameter counts, traffic, memory plans, source scans
+python -m brain_vpa.verification.report    # parameter counts, traffic, memory plans, source scans, harness checks
 ```
 
 What the tests cover, by milestone:
@@ -145,6 +147,7 @@ What the tests cover, by milestone:
 | `tests/test_m5_hippocampus_swr.py` | 22 | Storage figure, Eqs. 13-15, Prop. 2 with controls, Z3 checks V1-V5 (each passing and failing), promotion criteria, registry rollback, Algorithm 2 end to end |
 | `tests/test_m6_training_app.py` | 15 | Props. 6-7, Eq. 30, K1-K5, delay identification, one-step Stage 1, Stage 2, calibration, runtime and consolidation |
 | `tests/test_px4_adapter.py` | 35 | PX4 adapter: frames, MAVLink codec, offboard bring-up, one setpoint per executor command, hover and land fallbacks, take-over, envelope keeps the shield's constraints, full stack with cortex loss, UDP, launcher |
+| `tests/test_m8_eval_dagger.py` | 26 | Wilson, McNemar, Holm, sign test and sample size against closed forms and the paper's own numbers; Table 6 coverage and override isolation; probe transparency; hot paths never wait on a stalled recorder; DAgger shards on the mock and through the PX4 adapter, then one step of Stage 1 and Stage 2; paired runner determinism; report |
 
 The source scan asserts that the reflex and fast paths contain no lock, wait or sleep and that no
 brain region imports another. The paper's own script can be run next to the test suite:
@@ -176,6 +179,55 @@ Against PX4 SITL (`make px4_sitl gz_x500` in a PX4-Autopilot checkout), run once
 brain-vpa-sitl --engage --duration 30 --waypoints "4,0,1.5,0" --tiny
 ```
 
+## Evaluation and data collection
+
+### DAgger collection
+
+`brain-vpa-collect` flies the full stack on generated worlds with a privileged expert and
+writes one shard per episode in the training format below, so the Stage 1 and Stage 2
+commands read the directory as it is. The expert drives in segments drawn with probability
+`beta`; otherwise the learner drives. A bounded perturbation is added either way (K3). Labels
+are the expert's commands on the visited states. Shield corrections are tagged (K5) and the
+shield's geometry is kept (K4).
+
+```bash
+# Iteration 0: random weights, the expert drives (beta = 1), geometric milestone gate
+brain-vpa-collect --config configs/dagger.yaml --out /data/brain_vpa/dagger --episodes 64 --tag it0
+# Iteration k: trained weights, the learner drives, the expert labels
+brain-vpa-collect --out /data/brain_vpa/dagger --episodes 64 --tag it1 --beta 0 \
+    --checkpoint runs/stage2/models.pt --no-bootstrap
+# The same through the PX4 adapter and link, against the built-in fake PX4 (lockstep)
+brain-vpa-collect --out /data/brain_vpa/dagger-px4 --episodes 8 --plant px4_loopback --tiny
+```
+
+The collector taps the stack at two points. The fast loop pushes a trace of every decision
+into one bounded SPSC ring, and an executor probe pushes a record of every brainstem tick into
+another. Both pushes use `try_push`: a full ring drops the record and counts it, and the hot
+path never waits. A background party drains both rings, off the 100 Hz and 50 Hz paths. The
+probe and the expert run inside the brainstem tick, so they are on the scanned fast path. The
+expert's command replaces the cerebellar reference only; attenuation, the speed cap, the stop
+line, the back-off and the shield still apply.
+
+### Ablations and paired statistics
+
+`brain-vpa-eval` flies arms of Table 6 on the same test worlds with the same seeds. It writes
+`report.json` and `report.md` with Wilson intervals, McNemar's test (exact and asymptotic),
+the exact sign test for continuous metrics, and Holm's correction over the primary family.
+
+```bash
+brain-vpa-eval --list                                         # all arms of A1-A10, what each needs
+brain-vpa-eval --out runs/eval --arms A2.none,A2.shield,A2.attenuation,A2.both \
+    --episodes 180 --checkpoint runs/stage2/models.pt
+brain-vpa-eval --out runs/eval-s0 --tiny --policy expert --bootstrap --episodes 10   # S0 dry run
+```
+
+Each arm is a set of declarative overrides (`brain_vpa/eval/registry.py`), and every arm runs
+through the same assembly code and lockstep loop. Arms that need trained checkpoints,
+calibration, the sleep-cycle protocol, the target hardware, or a switch this release does not
+have are declared as such. The runner refuses them with the reason instead of faking them.
+With random weights, `--policy expert` lets the privileged expert stand in for a trained
+cerebellum, so that the safety, cortical and allostatic arms can be dry-run in Stage S0.
+
 ## Training
 
 ### 1. Mount the data
@@ -192,7 +244,7 @@ One episode is one `.npz` file. Frames are consecutive decisions at the decision
 | `milestone` | `(T,)` int64 | index of the frame that is the current milestone (hindsight goal) |
 | `expert_action` | `(T, 4)` float32, optional | privileged expert's command on these states (K3) |
 | `shield_active` | `(T,)` bool, optional | the shield altered the command (K5) |
-| `geometry` | `(T, 19)` float32, optional | nearest clearance, cos and sin of its bearing, 16 free ranges (K4) |
+| `geometry` | `(T, 15)` float32, optional | nearest clearance, cos and sin of its bearing, 12 free ranges (K4) |
 | `task_state` | `(T, d_y)` float32, optional | simulator task state for Eq. (30) |
 
 Optional arrays switch the corresponding loss on. `brain_vpa/training/data.py` documents and

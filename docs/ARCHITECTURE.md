@@ -37,10 +37,14 @@ brain_vpa/
   training/             L3  vicreg.py, losses.py, data.py, common.py, train_stage1_jepa.py,
                             train_stage2_flow.py, calibrate.py
   app/                  L4  assembly.py (composition root), run_brain_vpa.py, run_px4_sitl.py,
-                            consolidate.py
+                            consolidate.py, collect_dagger.py, run_eval.py
+  eval/                 L4  stats.py, scenarios.py, registry.py (Table 6), missions.py,
+                            runner.py, report.py, recorder.py, dagger.py, baselines.py;
+                            probe.py and expert.py run inside the brainstem tick
   verification/         L4  source_scan.py, suites.py, report.py
 configs/                    quadrotor_px4_sitl.yaml, sitl_px4.yaml, train_stage1.yaml,
-                            train_stage2.yaml, consolidation.yaml
+                            train_stage2.yaml, consolidation.yaml, dagger.yaml,
+                            eval_ablations.yaml
 scripts/                    run_px4_sitl.py
 tests/                      one file per milestone, test_px4_adapter.py
 ```
@@ -53,13 +57,18 @@ tests/                      one file per milestone, test_px4_adapter.py
    `GovernorSettings`, recovery rules and the plan schema. `hippocampus/swr/` is the one
    exception: the offline engine trains the cerebellar and basal-ganglia models, so it imports
    them, and it never runs while the online stack does.
-3. Only `models.py`, `runtime/`, `training/`, `app/` and `verification/` compose regions.
+3. Only `models.py`, `runtime/`, `training/`, `app/`, `eval/` and `verification/` compose
+   regions.
    `embodiments/` imports `contracts/` and `numerics.py` (and `pymavlink` in `px4/`);
    `drivers/` adds sockets and threads on top of it and is never on the fast path.
 4. The cortex worker process imports `contracts/` and `cortex/` only; it does not load PyTorch.
 
 `verification/source_scan.py` enforces rule 2 (`cross_region_imports`) and scans the fast path
 (`scan_fast_path`) for locks, conditions, queues, sleeps and blocking I/O. Both run in the tests.
+The fast path includes `eval/probe.py` and `eval/expert.py`: an attached collection probe, and
+the expert it may call, run inside the brainstem tick. The rest of `eval/` runs off the hot
+paths. Its recorder drains the probe's and the fast loop's collection rings as a background
+party.
 
 ## Tiers, threads and processes
 

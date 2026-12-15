@@ -2,7 +2,9 @@
 
 Reference: arXiv:2612.16461v1. Milestones M1 to M6 are complete; the repository is at the
 verified pre-training state. M7, the PX4 SITL plant adapter, is implemented and tested against
-a fake PX4; it has not yet run against a PX4 binary. Gate labels (P1-P10, L1, C1, V1-V5) follow the paper and its
+a fake PX4; it has not yet run against a PX4 binary. M8, the evaluation harness and the DAgger
+collector, is implemented and tested in Stage S0 (mock plant, PX4 loopback); no ablation has
+been run with trained weights. Gate labels (P1-P10, L1, C1, V1-V5) follow the paper and its
 verification script.
 
 ## Completed
@@ -16,14 +18,17 @@ verification script.
 | M5 Hippocampus and consolidation | `hippocampus/`, `hippocampus/swr/` | 92.16 MB/h figure, Eqs. (13)-(15), P2 with three controls, V1-V5 each passing and failing, promotion criteria, registry rollback, Algorithm 2 end to end | 22 |
 | M6 Training, app, verification | `training/`, `app/`, `verification/` | P6 rows a-d, P7 rows a-g, Eq. (30), K1-K5, delay identification, one-step Stage 1, Stage 2, calibration, runtime and consolidation | 15 |
 | M7 PX4 SITL plant adapter | `embodiments/px4/`, `drivers/`, `app/run_px4_sitl.py` | frames, MAVLink codec, offboard bring-up and refusals, one setpoint per executor command, hover and land on stale commands or telemetry, operator take-over, PX4 offboard-loss control, envelope keeps the shield's constraints, full stack with cortex loss (LINK, L4, land), UDP in both connection modes, launcher | 35 |
+| M8 Evaluation harness and DAgger collector | `eval/`, `app/collect_dagger.py`, `app/run_eval.py` | Wilson intervals of Section 1 and the 167-per-arm size of Section 4.1 reproduced; exact and asymptotic McNemar, Holm, sign test against closed forms; Table 6 registry coverage and override isolation; collection probe and decision trace leave the flight bit-identical; hot paths never wait on a stalled consumer; K3 perturbation, beta mixture, K5 tags, hindsight goals; shards from the mock and through the PX4 adapter train Stage 1 and Stage 2; paired runner determinism; A1 cortex modes, A2 monitor shield and attenuation switch, A4 baselines, A9 indexing switch | 26 |
 
-Total: 322 tests (three more check that the YAML files state the defaults), strict `mypy` on 100 source files, `ruff` clean.
+Total: 349 tests (four of them check that the YAML files state the defaults), strict `mypy` on 114 source files, `ruff` clean, readiness report 11/11.
 
 ## Next: from pre-training to Stage S1
 
-1. **Data.** Collect expert and on-policy episodes in PX4 SITL in the format of
-   `training/data.py`, with shield geometry (K4), shield corrections (K5) and expert labels on
-   perturbed states (K3).
+1. **Data.** Collect expert and on-policy episodes with `brain-vpa-collect` (M8): iteration 0
+   with the expert driving, then DAgger iterations with trained checkpoints. In PX4 SITL this
+   needs the collector attached to the threaded `brain-vpa-sitl` run (the recorder already
+   drains on the slow thread; the launcher has no `--record` option yet) and a world whose
+   obstacles the expert knows.
 2. **Stage 1 and Stage 2 training** with the commands in the README. Monitor representation
    health on at least `10 d` held-out latents (effective rank, per-dimension scale).
 3. **Probes** for the two copycat hypotheses of Section 3.3.3 (clearance and expert innovation
@@ -37,18 +42,31 @@ Total: 322 tests (three more check that the YAML files state the defaults), stri
    with the quantised planner loaded, decision latency and age, power and junction temperature.
    These replace the planning values in `platform/jetson.py` and `hypothalamus/profiles.py`.
 7. **C++20 reflex tier** behind the interface of `runtime/reflex_loop.py`.
-8. **Hypothesis tests H1-H7** of the paper's evaluation plan, paired by seed.
+8. **Hypothesis tests H1-H7** of the paper's evaluation plan, paired by seed, with
+   `brain-vpa-eval` (M8) once checkpoints and calibration exist.
 
 ## Evaluation plan (not yet run)
 
 The hypotheses H1-H7 and the ablations A1-A10 of the paper are decided by Stage S0 and S1 runs
 with trained models; none has been run. Proposition gates are analytic and are the ones the
-tests above cover. Switches for the ablation arms that already exist: `model.k1`, `model.k2`,
-`vicreg.mode`, `lambda_swap`, `lambda_fel`, `lambda_aux`, `model.encoder`, `chunk.fade_us`,
-and the governor's Euler steps and ensemble heads. Still to write for the evaluation: an arm
-registry (including a clocked cortex and a build without the governor), the paired statistics
-(Wilson intervals, exact McNemar, Holm), the DAgger collector with command perturbation, the
-probes of step 3, and the hardware-in-the-loop harness.
+tests above cover.
+
+M8 provides the harness: a registry of 49 arms covering every variant of Table 6, a paired
+runner, the statistics and the DAgger collector. Arms by what they need:
+
+| Kind | Arms | Status |
+|---|---|---|
+| runtime | A1 (3), A2 (4), A4 (3), A5 latent, precondition, dwell, A6 single and five heads, A7 Euler steps (3), A9 arrival indexing and fade widths (5), A10 projected and retrieved, each with and without the admissibility test (4) | flyable now with any checkpoint |
+| training | A7 K1-K5 singly and combined (7), A8 (6) | flyable with a checkpoint per arm; training and collection overrides are declared |
+| calibration | A5 conformal threshold | needs `brain-vpa-calibrate` output |
+| consolidation | A3 none, unprioritized, skill-gated | need a sleep-cycle protocol (mission blocks with consolidation in between) |
+| hardware | A9 single-threaded vs partitioned | threaded runtime on the target |
+| missing | A3 full fine-tuning, A6 solver without `z_hat`, A10 generated goals | the switch does not exist yet |
+
+Still to write: the sleep-cycle protocol for A3 (wake-rate decay, forgetting), the three
+missing switches, the swap-sensitivity metric of A7 (a model-level measurement, not a mission
+metric), the probes of step 3, process-parallel episode runs (one lockstep mission takes about
+3 s of CPU per 15 s of flight with tiny models), and the hardware-in-the-loop harness.
 
 ## Out of scope for this release
 
