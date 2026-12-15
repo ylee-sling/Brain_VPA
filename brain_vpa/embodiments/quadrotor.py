@@ -24,6 +24,7 @@ import numpy.typing as npt
 from ..contracts.packets import InterfaceSpec
 from ..contracts.world import F64, Observation, Pose, ShieldObservation
 from ..numerics import rot_z, wrap_angle
+from .rendering import depth_columns, render_views, surface_points
 
 __all__ = [
     "Embodiment",
@@ -201,48 +202,32 @@ class MockQuadrotor:
     # -- sensors ---------------------------------------------------------------
     def shield_observation(self) -> ShieldObservation:
         """Nearest surface point of every obstacle within depth range, at flight altitude."""
-        offsets = self.position[None, :2] - self._obstacles
-        distance = np.linalg.norm(offsets, axis=1)
-        near = distance - self.cfg.obstacle_radius_m <= self.cfg.depth_range_m
-        unit = offsets[near] / np.maximum(distance[near], 1e-9)[:, None]
-        surface = self._obstacles[near] + self.cfg.obstacle_radius_m * unit
-        points = np.column_stack([surface, np.full(surface.shape[0], self.position[2])])
+        points = surface_points(
+            self.position,
+            self._obstacles,
+            radius_m=self.cfg.obstacle_radius_m,
+            depth_range_m=self.cfg.depth_range_m,
+        )
         return ShieldObservation(self.pose, points)
-
-    def _depth_columns(self, width: int) -> F64:
-        azimuth = self.yaw + np.linspace(self.cfg.fov_rad / 2, -self.cfg.fov_rad / 2, width)
-        directions = np.column_stack([np.cos(azimuth), np.sin(azimuth)])
-        depth = np.full(width, self.cfg.depth_range_m, dtype=np.float64)
-        if self._obstacles.shape[0]:
-            to_center = self._obstacles - self.position[None, :2]
-            along = directions @ to_center.T
-            perp_sq = np.sum(to_center**2, axis=1)[None, :] - along**2
-            radius_sq = self.cfg.obstacle_radius_m**2
-            hit = (along > 0.0) & (perp_sq <= radius_sq)
-            reach = np.where(hit, along - np.sqrt(np.maximum(radius_sq - perp_sq, 0.0)), np.inf)
-            depth = np.minimum(depth, np.clip(reach.min(axis=1), 0.0, None))
-        return depth
 
     def observe(self, now_us: int) -> Observation:
         """RGB-D frame ``(B_v, C, H, W)`` in ``[0, 1]`` and the raw state (goal and efference
         slots left at zero for the embodiment adapter)."""
         spec = self._spec
-        channels, height, width = spec.obs_shape
-        depth = self._depth_columns(width) / self.cfg.depth_range_m
-        rows = np.linspace(0.0, 1.0, height)[:, None]
-        frame = np.empty((channels, height, width), dtype=np.float32)
-        frame[0] = 1.0 - depth[None, :]
-        if channels > 1:
-            frame[1] = rows * depth[None, :]
-        if channels > 2:
-            frame[2] = 0.5
-        if channels > 3:
-            frame[3] = depth[None, :]
+        depth = depth_columns(
+            self.position,
+            self.yaw,
+            self._obstacles,
+            radius_m=self.cfg.obstacle_radius_m,
+            fov_rad=self.cfg.fov_rad,
+            depth_range_m=self.cfg.depth_range_m,
+            width=spec.obs_shape[2],
+        )
+        views = render_views(spec, depth / self.cfg.depth_range_m)
         state = np.zeros(spec.d_state, dtype=np.float32)
         if spec.d_state == 17:
             state[0:3] = rot_z(self.yaw).T @ self.velocity
             state[3] = self.yaw_rate
             state[4:8] = (math.cos(self.yaw / 2), 0.0, 0.0, math.sin(self.yaw / 2))
             state[8] = self.position[2]
-        views = np.repeat(frame[None], spec.n_views, axis=0)
         return Observation(t_cap_us=now_us, views=views, state=state, pose=self.pose)
