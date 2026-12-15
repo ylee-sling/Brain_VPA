@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,12 +7,12 @@ name = "brain-vpa"
 version = "0.6.0"
 description = "Official implementation of Brain-VPA (arXiv:2612.16461): a unified eight-part cortico-cerebellar architecture for multi-rate embodied control, 100% on-device"
 readme = "README.md"
-license = { text = "GPL-3.0-only" }
+license = "GPL-3.0-only"
+license-files = ["LICENSE"]
 authors = [{ name = "Yeonseok Lee" }]
 requires-python = ">=3.11"
 keywords = ["embodied-ai", "jepa", "flow-matching", "robotics", "edge", "runtime-shield"]
 classifiers = [
-    "License :: OSI Approved :: GNU General Public License v3 (GPLv3)",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
