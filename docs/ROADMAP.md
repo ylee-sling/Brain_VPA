@@ -1,8 +1,8 @@
 # Brain-VPA: roadmap
 
 Reference: arXiv:2612.16461v1. Milestones M1 to M6 are complete; the repository is at the
-verified pre-training state. M7, the PX4 SITL plant adapter, is in review on the branch
-`feat/px4-sitl-adapter`. Gate labels (P1-P10, L1, C1, V1-V5) follow the paper and its
+verified pre-training state. M7, the PX4 SITL plant adapter, is implemented and tested against
+a fake PX4; it has not yet run against a PX4 binary. Gate labels (P1-P10, L1, C1, V1-V5) follow the paper and its
 verification script.
 
 ## Completed
@@ -15,7 +15,7 @@ verification script.
 | M4 Allostasis and cortex | `diencephalon/hypothalamus/`, `platform/`, `cortex/`, `runtime/governor_loop.py`, `runtime/cortex_link.py` | P1 rows a-f, P3 rows a-h, P4 rows a-f, Eq. (25) by brute force, Eq. (26), memory plans, cortex over the buses, worker-process kill | 41 |
 | M5 Hippocampus and consolidation | `hippocampus/`, `hippocampus/swr/` | 92.16 MB/h figure, Eqs. (13)-(15), P2 with three controls, V1-V5 each passing and failing, promotion criteria, registry rollback, Algorithm 2 end to end | 22 |
 | M6 Training, app, verification | `training/`, `app/`, `verification/` | P6 rows a-d, P7 rows a-g, Eq. (30), K1-K5, delay identification, one-step Stage 1, Stage 2, calibration, runtime and consolidation | 15 |
-| M7 PX4 SITL plant adapter (in review) | `embodiments/px4/`, `drivers/`, `app/run_px4_sitl.py` | frames, MAVLink codec, offboard bring-up and refusals, one setpoint per executor command, hover and land on stale commands or telemetry, operator take-over, PX4 offboard-loss control, envelope keeps the shield's constraints, full stack with cortex loss (LINK, L4, land), UDP in both connection modes, launcher | 35 |
+| M7 PX4 SITL plant adapter | `embodiments/px4/`, `drivers/`, `app/run_px4_sitl.py` | frames, MAVLink codec, offboard bring-up and refusals, one setpoint per executor command, hover and land on stale commands or telemetry, operator take-over, PX4 offboard-loss control, envelope keeps the shield's constraints, full stack with cortex loss (LINK, L4, land), UDP in both connection modes, launcher | 35 |
 
 Total: 322 tests (three more check that the YAML files state the defaults), strict `mypy` on 100 source files, `ruff` clean.
 
