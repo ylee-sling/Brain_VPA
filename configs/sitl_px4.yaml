@@ -1,0 +1,43 @@
+# PX4 plant adapter: MAVLink link, safety envelope and perception
+# (brain_vpa.embodiments.px4.config.Px4SitlConfig). Every key is optional; the values below
+# are the defaults. Times are integer microseconds. Review every value before a real vehicle.
+link:
+  connection: "udpin:0.0.0.0:14540"   # PX4 SITL's onboard link sends to UDP 14540
+  system_id: 1                  # this companion's MAVLink ids (191 = onboard computer)
+  component_id: 191
+  target_system: 0              # PX4's ids; 0 learns them from the first autopilot heartbeat
+  target_component: 0
+  heartbeat_period_us: 500000
+  keepalive_period_us: 50000    # largest gap between setpoints (PX4 needs > 2 Hz)
+  poll_period_us: 1000          # I/O thread wake-up: bounds command forwarding latency
+  status_period_us: 10000
+  heartbeat_timeout_us: 3000000
+  telemetry_timeout_us: 300000  # older pose telemetry is stale -> hover
+  command_timeout_us: 100000    # older runtime command is stale -> hover
+  prestream_us: 1000000         # hold setpoints streamed before OFFBOARD is requested
+  command_retry_us: 500000
+  max_command_retries: 10
+  odometry_interval_us: 10000   # ODOMETRY requested at 100 Hz (SET_MESSAGE_INTERVAL)
+  takeoff_altitude_m: 1.5
+  climb_rate_mps: 0.8
+  altitude_tolerance_m: 0.1
+  descent_rate_mps: 0.5         # offboard descent if PX4 refuses its land mode
+  fallback_fade_us: 10000       # fade between setpoint sources = cross-fade window w
+
+safety:                         # applied after the shield; only ever reduces motion
+  max_horizontal_speed_mps: 3.0
+  max_vertical_speed_mps: 1.0
+  max_yaw_rate_rps: 1.5
+  min_altitude_m: 0.3
+  max_altitude_m: 10.0
+  fence_radius_m: 50.0          # around the EKF origin
+  command_loss_land_us: 5000000     # runtime silent this long -> land
+  telemetry_loss_land_us: 3000000   # telemetry silent this long -> land
+  terminal_hover_us: 10000000       # stack terminal (L4) this long -> land
+
+perception:
+  source: known_map             # "known_map" (cylinders below) or "external" (a camera bridge)
+  obstacles_xy: []              # cylinder centres [[x, y], ...] in ENU metres; must match the world
+  obstacle_radius_m: 0.3
+  fov_rad: 1.5
+  depth_range_m: 8.0
