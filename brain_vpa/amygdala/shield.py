@@ -33,7 +33,7 @@ from ..contracts.packets import InterfaceSpec, ShieldConstraintSummary
 from ..contracts.world import F64, Shield, ShieldObservation
 from ..numerics import rot_z
 
-__all__ = ["BarrierShield", "Shield", "ShieldParams"]
+__all__ = ["BarrierShield", "MonitorShield", "Shield", "ShieldParams"]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -112,6 +112,10 @@ class BarrierShield:
     @property
     def param_sets(self) -> tuple[ShieldParams, ...]:
         return self._params
+
+    @property
+    def spec(self) -> InterfaceSpec:
+        return self._spec
 
     # -- memory -----------------------------------------------------------
     def _active(self, obs: ShieldObservation, params: ShieldParams) -> F64:
@@ -241,3 +245,43 @@ class BarrierShield:
             azimuth_max_rad=np.pi,
             retrace_available=len(self._crumbs) > 1,
         )
+
+
+class MonitorShield:
+    """Ablation A2 only ("no shield"): computes ``Pi`` and executes the candidate unchanged.
+
+    The wrapped shield still runs on every tick, so its point memory, the breadcrumb trail of
+    the back-off, the constraint summary ``b_t`` and the count of ticks on which ``Pi`` would
+    have altered the command stay exactly as in a shielded run. ``project`` reports no
+    alteration, because none happened. No configuration file selects this class: the
+    evaluation harness builds it through ``build_stack(shield_mode="monitor")``.
+    """
+
+    def __init__(self, inner: BarrierShield) -> None:
+        self._inner = inner
+        self._d_action = inner.spec.d_action
+        self.would_intervene = 0
+
+    @property
+    def inner(self) -> BarrierShield:
+        return self._inner
+
+    @property
+    def param_sets(self) -> tuple[ShieldParams, ...]:
+        return self._inner.param_sets
+
+    def project(
+        self, obs: ShieldObservation, command: npt.NDArray[Any], xi: int
+    ) -> tuple[F64, bool]:
+        candidate = np.array(command, dtype=np.float64, copy=True)
+        _, altered = self._inner.project(obs, candidate, xi)
+        self.would_intervene += int(altered)
+        if candidate.shape != (self._d_action,) or not bool(np.isfinite(candidate).all()):
+            candidate = np.zeros(self._d_action, dtype=np.float64)
+        return candidate, False
+
+    def backoff_command(self, obs: ShieldObservation, xi: int) -> F64:
+        return self._inner.backoff_command(obs, xi)
+
+    def summary(self, obs: ShieldObservation, xi: int) -> ShieldConstraintSummary:
+        return self._inner.summary(obs, xi)

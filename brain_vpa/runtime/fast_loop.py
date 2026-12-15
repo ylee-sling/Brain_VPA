@@ -16,6 +16,7 @@ rule that handles an anomaly keeps the cortex asleep, which is what Hypothesis 5
 
 from __future__ import annotations
 
+import time
 from collections import deque
 from dataclasses import dataclass
 from typing import Any
@@ -57,7 +58,7 @@ from ..diencephalon.thalamus.ood import OodMonitor, RoutingGate
 from ..embodiments.quadrotor import Embodiment
 from ..models import SubcorticalModels
 
-__all__ = ["DecisionReport", "FastLoop", "FastLoopConfig", "FastLoopPorts"]
+__all__ = ["DecisionReport", "DecisionTrace", "FastLoop", "FastLoopConfig", "FastLoopPorts"]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -136,6 +137,30 @@ class DecisionReport:
     flags: StepFlags
 
 
+@dataclass(frozen=True, slots=True, eq=False)
+class DecisionTrace:
+    """One decision as seen by an attached collection ring (data collection, evaluation).
+
+    Attributes:
+        obs: the sensor sample the decision used (capture time ``obs.t_cap_us``).
+        t_us: time of the decision [us].
+        z: latent ``z_t``, shape ``(d,)``, latent dtype.
+        state: ``S_t`` exactly as the models received it, shape ``(d_s,)`` float32.
+        waypoint: goal feature source of ``S_t`` (quadrotor: ``(x, y, z, yaw)`` in the odometry
+            frame), or ``None`` when the decision had no milestone.
+        report: what the decision did.
+        compute_ns: host time spent in :meth:`FastLoop.decide` [ns] (``perf_counter_ns``).
+    """
+
+    obs: Observation
+    t_us: int
+    z: npt.NDArray[Any]
+    state: npt.NDArray[np.float32]
+    waypoint: npt.NDArray[Any] | None
+    report: DecisionReport
+    compute_ns: int
+
+
 class FastLoop:
     """One instance per subcortical process; :meth:`decide` is called once per decision."""
 
@@ -165,6 +190,7 @@ class FastLoop:
         self._ood = ood if ood is not None else OodMonitor(None)
         self._rules = rules
         self._log = log
+        self._trace: SpscRing[DecisionTrace] | None = None
         self._dtype = next(models.parameters()).dtype
         self._scale = float(models.latent_scale.item())
         unit = float(np.sqrt(2.0 * spec.d_latent)) * self._scale
@@ -222,6 +248,14 @@ class FastLoop:
     @property
     def pointer(self) -> int:
         return 0 if self._fsm is None else self._fsm.m
+
+    def attach_trace(self, ring: SpscRing[DecisionTrace]) -> None:
+        """Push a :class:`DecisionTrace` of every decision into ``ring`` (``try_push``: a full
+        ring drops the trace and counts it, the decision never waits). Call before the first
+        decision; one trace per fast loop."""
+        if self._trace is not None:
+            raise RuntimeError("this fast loop already has a decision trace")
+        self._trace = ring
 
     # -- helpers --------------------------------------------------------------------
     def _new_fsm(self, goal: GoalPacket, now_us: int) -> MilestoneFSM:
@@ -302,6 +336,7 @@ class FastLoop:
             now_us: current time [us]; ``now_us - obs.t_cap_us`` is the chunk age.
             obs: sensor sample.
         """
+        started_ns = time.perf_counter_ns() if self._trace is not None else 0
         spec, cfg, ports = self._spec, self._cfg, self._ports
         settings = ports.settings.read()
         flags = StepFlags.NONE
@@ -527,7 +562,7 @@ class FastLoop:
                         retrace=summary.retrace_available,
                     )
                 )
-        return DecisionReport(
+        report = DecisionReport(
             tick=tick,
             m=self.pointer,
             u=u,
@@ -544,3 +579,7 @@ class FastLoop:
             ood=ood,
             flags=flags,
         )
+        if self._trace is not None:
+            elapsed = time.perf_counter_ns() - started_ns
+            self._trace.try_push(DecisionTrace(obs, now_us, z16, state, waypoint, report, elapsed))
+        return report

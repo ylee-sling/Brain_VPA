@@ -10,7 +10,9 @@ Two drivers run it:
 
 * ``InlineCortexLink`` for lockstep runs: the planner is called synchronously and its reply is
   delivered after a virtual latency of ``base + tokens / pass budget``, so the governor's cap
-  on cortical weight passes (Proposition 1) shows up as deliberation time.
+  on cortical weight passes (Proposition 1) shows up as deliberation time. Its
+  :class:`CortexInvocation` selects when the cortex answers (ablation A1): on every raised
+  interrupt (the full system), never after the first plan, or on a fixed clock.
 * ``ProcessCortexLink`` for real runs: the planner lives in a worker process; a bridge thread
   relays between the pipe and the buses. If the worker stops answering, keep-alives stop, the
   D-bus link expires, and the fast loop goes through ``LINK`` to its terminal safe behavior.
@@ -45,14 +47,24 @@ from ..cortex.planner import PlanError, Planner
 from ..cortex.text import TextEncoder
 from ..cortex.worker import plan_and_encode, serve
 
-__all__ = ["CortexService", "CortexStats", "InlineCortexLink", "ProcessCortexLink"]
+__all__ = [
+    "CortexInvocation",
+    "CortexService",
+    "CortexStats",
+    "InlineCortexLink",
+    "ProcessCortexLink",
+]
 
 Snapshot = LatestValue[tuple[int, npt.NDArray[Any]] | None]
 
 
 @dataclass(slots=True)
 class CortexStats:
-    """Counters of the cortex side."""
+    """Counters of the cortex side.
+
+    ``ignored`` counts interrupts that an invocation policy left unanswered (ablation A1,
+    fixed goal packet); ``unsolicited`` counts clocked re-plans that answered no interrupt.
+    """
 
     requests: int = 0
     submitted: int = 0
@@ -62,6 +74,32 @@ class CortexStats:
     nacks: int = 0
     tokens: int = 0
     retrieved: int = 0
+    ignored: int = 0
+    unsolicited: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class CortexInvocation:
+    """When the cortex answers (Table 6, ablation A1).
+
+    Attributes:
+        mode: ``"surprise"`` answers every interrupt the fast loop raises, at once: the LC-NE
+            gate and the hard causes decide (the full system). ``"fixed"`` delivers the first
+            plan and never answers an interrupt; keep-alives continue, so the fast loop's own
+            ladder ends a failed mission at L4. ``"clocked"`` plans every ``period_us``: the
+            newest pending interrupt if there is one, otherwise a re-plan from the latest
+            snapshot.
+        period_us: period of the clocked mode [us].
+    """
+
+    mode: str = "surprise"
+    period_us: int = 2_000_000
+
+    def __post_init__(self) -> None:
+        if self.mode not in ("surprise", "fixed", "clocked"):
+            raise ValueError("cortex invocation must be 'surprise', 'fixed' or 'clocked'")
+        if self.period_us <= 0:
+            raise ValueError("period_us must be positive")
 
 
 class CortexService:
@@ -96,6 +134,7 @@ class CortexService:
         self._snapshot = snapshot
         self._traces = traces
         self._k = 0
+        self._epoch = 0
         self.stats = CortexStats()
         self.feedback: deque[GoalFeedback] = deque(maxlen=64)
 
@@ -110,24 +149,51 @@ class CortexService:
             else:
                 self.stats.nacks += 1
 
+    @property
+    def epoch_seen(self) -> int:
+        """Largest interrupt epoch this service has received (0 before the first)."""
+        return self._epoch
+
     def initial_request(self) -> PlanRequest | None:
         """Request for the first plan, or ``None`` until the fast loop has published a latent."""
+        return self.snapshot_request(epoch=0)
+
+    def snapshot_request(self, epoch: int | None = None) -> PlanRequest | None:
+        """Request that answers no interrupt: plan from the latest published latent, with
+        ``ack`` = ``epoch`` (default: the newest epoch received, which epoch fencing accepts
+        while no newer interrupt is outstanding). ``None`` until a latent is published."""
         snap = self._snapshot.read()
         if snap is None:
             return None
         t_cap_us, z = snap
         self.stats.requests += 1
         return PlanRequest(
-            instruction=self.instruction, epoch=0, t_us=t_cap_us, z_snap=z, pose=self._pose.read()
+            instruction=self.instruction,
+            epoch=self._epoch if epoch is None else epoch,
+            t_us=t_cap_us,
+            z_snap=z,
+            pose=self._pose.read(),
         )
 
-    def next_request(self) -> PlanRequest | None:
-        """Request for the newest pending interrupt (older ones are superseded), if any."""
+    def pending_interrupt(self) -> InterruptPacket | None:
+        """Drain the inbox and return the newest interrupt (older ones are superseded)."""
         pending = self._inbox.drain()
         if not pending:
             return None
         self.stats.superseded += len(pending) - 1
-        interrupt: InterruptPacket = pending[-1]
+        self._epoch = max(self._epoch, *(packet.j for packet in pending))
+        return pending[-1]
+
+    def discard_interrupts(self) -> int:
+        """Drain the inbox without answering (invocation mode ``"fixed"``); returns the count."""
+        pending = self._inbox.drain()
+        if pending:
+            self._epoch = max(self._epoch, *(packet.j for packet in pending))
+            self.stats.ignored += len(pending)
+        return len(pending)
+
+    def request_for(self, interrupt: InterruptPacket) -> PlanRequest:
+        """Request that answers ``interrupt`` (``ack = j``)."""
         self.stats.requests += 1
         return PlanRequest(
             instruction=self.instruction,
@@ -137,6 +203,11 @@ class CortexService:
             interrupt=interrupt,
             pose=self._pose.read(),
         )
+
+    def next_request(self) -> PlanRequest | None:
+        """Request for the newest pending interrupt (older ones are superseded), if any."""
+        interrupt = self.pending_interrupt()
+        return None if interrupt is None else self.request_for(interrupt)
 
     def submit(self, plan: EncodedPlan, request: PlanRequest, now_us: int) -> ComposedPlan:
         """Compose ``G_k`` with ``ack = request.epoch`` and put it on the D-bus."""
@@ -173,6 +244,7 @@ class InlineCortexLink:
         settings: governor mailbox; its pass budget sets the deliberation time.
         base_latency_us: fixed part of the deliberation time [us].
         default_passes_per_s: pass rate assumed when no governor is attached.
+        invocation: when the cortex answers (default: every interrupt, at once).
     """
 
     def __init__(
@@ -184,6 +256,7 @@ class InlineCortexLink:
         settings: LatestValue[GovernorSettings] | None = None,
         base_latency_us: int = 100_000,
         default_passes_per_s: float = 20.0,
+        invocation: CortexInvocation | None = None,
     ) -> None:
         self._service = service
         self._planner = planner
@@ -191,8 +264,11 @@ class InlineCortexLink:
         self._settings = settings
         self._base_us = base_latency_us
         self._default_rate = default_passes_per_s
+        self._invocation = invocation if invocation is not None else CortexInvocation()
         self._started = False
         self._thinking: tuple[int, EncodedPlan, PlanRequest] | None = None
+        self._held: InterruptPacket | None = None
+        self._next_clock_us: int | None = None
         self.denied_ticks = 0
 
     @property
@@ -202,6 +278,10 @@ class InlineCortexLink:
     @property
     def thinking(self) -> bool:
         return self._thinking is not None
+
+    @property
+    def invocation(self) -> CortexInvocation:
+        return self._invocation
 
     def _rate(self) -> float:
         if self._settings is None:
@@ -218,6 +298,33 @@ class InlineCortexLink:
         ready = now_us + self._base_us + round(plan.response.tokens / rate * 1e6)
         self._thinking = (ready, plan, request)
 
+    def _restart(self, request: PlanRequest, now_us: int) -> None:
+        """Start on ``request``; a plan still being worked on is superseded."""
+        if self._thinking is not None:
+            self._service.stats.superseded += 1
+        self._thinking = None
+        self._begin(request, now_us)
+
+    def _clocked(self, now_us: int) -> PlanRequest | None:
+        """Request due on the clock (mode ``"clocked"``), if a period has elapsed."""
+        service = self._service
+        interrupt = service.pending_interrupt()
+        if interrupt is not None:
+            if self._held is not None:
+                service.stats.superseded += 1
+            self._held = interrupt
+        if self._next_clock_us is None or now_us < self._next_clock_us:
+            return None
+        period = self._invocation.period_us
+        self._next_clock_us += period * ((now_us - self._next_clock_us) // period + 1)
+        held, self._held = self._held, None
+        if held is not None:
+            return service.request_for(held)
+        request = service.snapshot_request()
+        if request is not None:
+            service.stats.unsolicited += 1
+        return request
+
     def __call__(self, now_us: int) -> None:
         service = self._service
         service.keep_alive(now_us)
@@ -229,13 +336,19 @@ class InlineCortexLink:
             request = service.initial_request()
             if request is not None:
                 self._started = True
+                self._next_clock_us = now_us + self._invocation.period_us
                 self._begin(request, now_us)
-        newer = service.next_request()
-        if newer is not None:  # a newer interrupt supersedes the plan being worked on
-            if self._thinking is not None:
-                service.stats.superseded += 1
-            self._thinking = None
-            self._begin(newer, now_us)
+        mode = self._invocation.mode
+        if mode == "surprise":
+            newer = service.next_request()
+            if newer is not None:  # a newer interrupt supersedes the plan being worked on
+                self._restart(newer, now_us)
+        elif mode == "fixed":
+            service.discard_interrupts()
+        else:
+            due = self._clocked(now_us)
+            if due is not None:
+                self._restart(due, now_us)
         if self._thinking is not None and now_us >= self._thinking[0]:
             _, plan, request = self._thinking
             self._thinking = None
