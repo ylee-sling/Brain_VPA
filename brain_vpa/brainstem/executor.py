@@ -10,6 +10,12 @@ with ``r`` the time-indexed reference, ``alpha`` the amygdala attenuation (Eq. 7
 ``alpha_allo = min{1, v_bar / ||r||}`` the hypothalamic speed cap, and ``Pi`` the shield, which
 is applied last and on every tick. The order of composition is the order of authority:
 shield > hypothalamic caps > amygdala attenuation > cerebellar chunk.
+
+An optional :class:`ExecutorProbe` instruments data collection and evaluation (DAgger,
+remedies K3 and K5, Section 4). It may replace or perturb the cerebellar reference ``r``,
+which sits below every stage of higher authority: attenuation, the speed cap, the stop line,
+back-off and the shield all still apply to what it returns. Without a probe the executor
+does exactly what it did before.
 """
 
 from __future__ import annotations
@@ -28,7 +34,7 @@ from ..contracts.packets import InterfaceSpec, ShieldConstraintSummary
 from ..contracts.world import F64, Shield, ShieldObservation
 from .timeindex import TimeIndexer
 
-__all__ = ["ActuatorPort", "Executor", "ExecutorOutput"]
+__all__ = ["ActuatorPort", "Executor", "ExecutorOutput", "ExecutorProbe"]
 
 
 class ActuatorPort(Protocol):
@@ -43,7 +49,8 @@ class ExecutorOutput:
 
     Attributes:
         a_exe: executed command, shape ``(d_a,)``, action units.
-        reference: time-indexed reference ``r`` before attenuation, shape ``(d_a,)``.
+        reference: time-indexed reference ``r`` before attenuation, shape ``(d_a,)`` (as
+            returned by the probe, if one is attached).
         hold: no valid chunk covered the tick (``r <- 0``).
         alpha: amygdala attenuation ``alpha(sigma_bar)``.
         alpha_allo: hypothalamic factor ``min{1, v_bar / ||r||}``.
@@ -58,6 +65,32 @@ class ExecutorOutput:
     alpha_allo: float
     brake_hold: bool
     intervened: bool
+
+
+class ExecutorProbe(Protocol):
+    """Collection-time instrument of the executor. Both calls run on the brainstem thread,
+    inside the tick, and must return without waiting (no locks, sleeps or I/O).
+
+    ``intervene`` sees the time-indexed reference before any other stage and returns the
+    reference to use (unchanged, perturbed, or replaced by an expert's command). ``record``
+    sees the outcome of the tick: the candidate handed to the shield, the tick's output, the
+    constraint summary ``b_t`` and whether the tick ran the shield-local back-off.
+    """
+
+    def intervene(self, now_us: int, obs: ShieldObservation, reference: F64, hold: bool) -> F64:
+        """Reference to use this tick, shape ``(d_a,)``, action units."""
+        ...
+
+    def record(
+        self,
+        now_us: int,
+        candidate: F64,
+        out: ExecutorOutput,
+        summary: ShieldConstraintSummary,
+        backoff: bool,
+    ) -> None:
+        """Observe one finished tick."""
+        ...
 
 
 _CLAIMED_PORTS: weakref.WeakSet[Any] = weakref.WeakSet()
@@ -103,6 +136,13 @@ class Executor:
         self.shield_summary: LatestValue[ShieldConstraintSummary | None] = LatestValue(
             None, name="shield summary", enforce_ownership=enforce_ownership
         )
+        self._probe: ExecutorProbe | None = None
+
+    def attach_probe(self, probe: ExecutorProbe) -> None:
+        """Attach a collection probe; call before the first tick. One probe per executor."""
+        if self._probe is not None:
+            raise RuntimeError("this executor already has a probe")
+        self._probe = probe
 
     def tick(
         self,
@@ -126,6 +166,9 @@ class Executor:
         """
         read = self._xbus.read(now_us)
         reference, hold = self._indexer.reference(read.window, now_us)
+        probe = self._probe
+        if probe is not None:
+            reference = np.asarray(probe.intervene(now_us, obs, reference, hold), dtype=np.float64)
         newest = read.window.newest
         sigma_bar = 0.0 if newest is None else newest.chunk.sigma_bar
         alpha, brake_hold = self._attenuation(sigma_bar)
@@ -140,5 +183,9 @@ class Executor:
         self._actuator.write(a_exe, now_us)
         self._indexer.record_executed(now_us, a_exe)
         self.efference.publish(a_exe)
-        self.shield_summary.publish(self._shield.summary(obs, shield_index))
-        return ExecutorOutput(a_exe, reference, hold, alpha, alpha_allo, brake_hold, intervened)
+        summary = self._shield.summary(obs, shield_index)
+        self.shield_summary.publish(summary)
+        out = ExecutorOutput(a_exe, reference, hold, alpha, alpha_allo, brake_hold, intervened)
+        if probe is not None:
+            probe.record(now_us, candidate, out, summary, recover)
+        return out

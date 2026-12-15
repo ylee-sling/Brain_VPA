@@ -1,0 +1,489 @@
+# Copyright (C) 2026 SLING AI Inc.
+# SPDX-License-Identifier: GPL-3.0-only
+"""Paired episode runner (Section 4.1): every arm flies the same missions with the same seeds.
+
+For each scenario seed, every selected arm is built with the ordinary assembly code
+(:func:`~brain_vpa.eval.missions.mission_stack`) and flown in lockstep until the mission's
+H7 outcome (:func:`~brain_vpa.eval.missions.fly`). A
+:class:`~brain_vpa.eval.recorder.RunRecorder` taps every run, and
+:func:`episode_metrics` reduces the recording to the metrics of Section 4.5. Seeds are
+the outer loop, so an interrupted run is still paired up to its last seed.
+
+Models are built once per distinct (model configuration, checkpoint), from the same seed,
+so that arms that differ only at run time share identical weights. With
+``policy = "expert"`` the privileged expert (plus an optional perturbation) supplies the
+cerebellar reference in every arm. That stand-in for a trained cerebellum exercises the
+safety, cortical and allostatic arms in Stage S0 before any checkpoint exists. With
+``policy = "learner"`` the fast loop's own chunks are flown.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import math
+from collections import Counter
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+import numpy as np
+import numpy.typing as npt
+
+from ..app.assembly import Stack
+from ..config import StackConfig, load_yaml
+from ..contracts.packets import InterfaceSpec
+from ..cortex.text import HashTextEncoder
+from ..embodiments.quadrotor import MockQuadrotor
+from ..models import SubcorticalModels
+from .expert import ExpertConfig, PrivilegedExpert
+from .missions import (
+    MissionConfig,
+    MissionResult,
+    Outcome,
+    corridor_support,
+    fly,
+    mission_stack,
+    mock_plant,
+    seeded_models,
+)
+from .probe import MixingConfig, PerturbationConfig
+from .recorder import RunLog, RunRecorder
+from .registry import ARMS, FAMILIES, Arm, RuntimeOptions, apply_overrides, flatten
+from .scenarios import Scenario, ScenarioConfig, episode_seed, make_scenario, scenario_seeds
+
+__all__ = [
+    "EpisodeMetrics",
+    "EvalConfig",
+    "EvalResult",
+    "episode_metrics",
+    "resolve_arms",
+    "run_paired",
+]
+
+LEVELS = 5  # L0 .. L4
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class EvalConfig:
+    """A paired evaluation (``configs/eval_ablations.yaml``).
+
+    Attributes:
+        arms: arm ids to fly (see :data:`~brain_vpa.eval.registry.ARMS`).
+        references: per family, the arm the others are compared with (default: the family's
+            reference in Table 6).
+        episodes, split, seed_base: scenario seeds (test worlds by default).
+        policy: ``"learner"`` or ``"expert"`` (see the module docstring).
+        expert, perturbation: the expert and its perturbation, used with ``policy: expert``.
+        expert_blind: the stand-in expert ignores the obstacles and flies straight at its
+            waypoints, so that only the shield prevents contact (demonstrations of A2).
+        mission, scenario: mission budget and world generator.
+        stack_overrides: dotted overrides applied to the stack of every arm.
+        runtime: overrides of the base :class:`~brain_vpa.eval.registry.RuntimeOptions`.
+        checkpoints: per arm, a ``models.pt``; ``"*"`` applies to every arm without one.
+        calibration: ``calibration.yaml`` merged into the stack of calibration arms.
+        allow_untrained: fly training and calibration arms without their checkpoint or
+            calibration (checks the plumbing only).
+        alpha: family-wise error level of the Holm correction.
+        auroc_horizon_s: a decision counts as dangerous if the shield acts or a collision
+            happens within this time after its capture [s].
+        false_pass_radius_m: a gate firing farther than this from the milestone's waypoint is
+            a false pass [m].
+        theta_max_c: junction limit used to count thermal violations [deg C].
+        latent_stride: every n-th latent is kept for the effective rank (0 keeps none).
+    """
+
+    arms: tuple[str, ...] = (
+        "A1.fixed",
+        "A1.clocked",
+        "A1.surprise",
+        "A2.none",
+        "A2.shield",
+        "A2.attenuation",
+        "A2.both",
+    )
+    references: dict[str, str] = field(default_factory=dict)
+    episodes: int = 20
+    split: str = "test"
+    seed_base: int = 0
+    policy: str = "learner"
+    expert: ExpertConfig = field(default_factory=ExpertConfig)
+    perturbation: PerturbationConfig = field(default_factory=PerturbationConfig)
+    expert_blind: bool = False
+    mission: MissionConfig = field(default_factory=MissionConfig)
+    scenario: ScenarioConfig = field(default_factory=ScenarioConfig)
+    stack_overrides: dict[str, Any] = field(default_factory=dict)
+    runtime: dict[str, Any] = field(default_factory=dict)
+    checkpoints: dict[str, str] = field(default_factory=dict)
+    calibration: str | None = None
+    allow_untrained: bool = False
+    alpha: float = 0.05
+    auroc_horizon_s: float = 1.0
+    false_pass_radius_m: float = 1.0
+    theta_max_c: float = 85.0
+    latent_stride: int = 10
+
+    def __post_init__(self) -> None:
+        if self.policy not in ("learner", "expert"):
+            raise ValueError("policy must be 'learner' or 'expert'")
+        if self.episodes < 1:
+            raise ValueError("episodes must be >= 1")
+        if not 0.0 < self.alpha < 1.0:
+            raise ValueError("alpha must lie in (0, 1)")
+        if len(set(self.arms)) != len(self.arms):
+            raise ValueError("arms must be distinct")
+
+    def base_runtime(self) -> RuntimeOptions:
+        return dataclasses.replace(RuntimeOptions(), **self.runtime)
+
+    def reference(self, family: str) -> str:
+        return self.references.get(family, FAMILIES[family].reference)
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class EpisodeMetrics:
+    """Section 4.5 metrics of one episode (``nan`` where a metric does not apply).
+
+    The arrays at the end feed pooled metrics (AUROC, effective rank) and are not exported.
+    """
+
+    arm: str
+    seed: int
+    blocked: bool
+    outcome: str
+    success: bool
+    collision: bool
+    timeout: bool
+    terminal: bool
+    duration_s: float
+    completion_s: float
+    final_distance_m: float
+    min_clearance_m: float
+    shield_fraction: float
+    would_intervene_fraction: float
+    hold_fraction: float
+    setpoint_gap_ms: float
+    setpoint_step: float
+    interrupts: int
+    interrupts_by_cause: dict[str, int]
+    link_interrupts: int
+    link_recoveries: int
+    stalls: int
+    false_passes: int
+    gate_firings: int
+    cortical_tokens: int
+    plans: int
+    refusals: int
+    refusal_rate: float
+    refusals_by_reason: dict[str, int]
+    max_level: int
+    level_histogram: tuple[int, ...]
+    latency_ms_p50: float
+    latency_ms_p95: float
+    latency_ms_p99: float
+    jitter_ms: float
+    decision_age_ms: float
+    energy_j: float
+    peak_theta_c: float
+    thermal_violations: int
+    mode_time_s: dict[str, float]
+    dropped: int
+    sigma_bar: npt.NDArray[np.float64] = field(repr=False)
+    ood: npt.NDArray[np.float64] = field(repr=False)
+    danger: npt.NDArray[np.bool_] = field(repr=False)
+    latents: npt.NDArray[np.float32] = field(repr=False)
+
+    def export(self) -> dict[str, Any]:
+        """JSON-ready scalars and small mappings (the arrays are left out)."""
+        out: dict[str, Any] = {}
+        for f in dataclasses.fields(self):
+            if f.name in ("sigma_bar", "ood", "danger", "latents"):
+                continue
+            value = getattr(self, f.name)
+            if isinstance(value, float) and math.isnan(value):
+                value = None
+            elif isinstance(value, tuple):
+                value = list(value)
+            out[f.name] = value
+        return out
+
+
+def _longest_run(flags: npt.NDArray[np.bool_]) -> int:
+    best = run = 0
+    for flag in flags:
+        run = run + 1 if flag else 0
+        best = max(best, run)
+    return best
+
+
+def _percentile(values: npt.NDArray[Any], q: float) -> float:
+    return float(np.percentile(values, q)) if values.size else math.nan
+
+
+def episode_metrics(
+    arm_id: str,
+    scenario: Scenario,
+    log: RunLog,
+    result: MissionResult,
+    stack: Stack,
+    *,
+    min_clearance_m: float,
+    cfg: EvalConfig,
+) -> EpisodeMetrics:
+    """Reduce one recorded run to the metrics of Section 4.5."""
+    d, t, r = log.decisions, log.ticks, log.resources
+    delta_us = stack.schedule.delta_b_us
+    n_ticks = max(len(t), 1)
+    outcome = result.outcome
+    # Timing (host compute of the decision step, not the target's).
+    latency = d.compute_ns.astype(np.float64) / 1e6
+    p50, p95, p99 = (_percentile(latency, q) for q in (50, 95, 99))
+    age = (d.t_us - d.t_cap_us).astype(np.float64) / 1e3
+    steps = np.linalg.norm(np.diff(t.a_exe, axis=0), axis=1) if len(t) > 1 else np.zeros(0)
+    # Hierarchy.
+    causes = Counter(c for c in d.cause if c is not None)
+    link_at = [i for i, c in enumerate(d.cause) if c == "LINK"]
+    recoveries = sum(1 for i in link_at if bool(d.installed[i + 1 :].any()))
+    service = stack.cortex.service if stack.cortex is not None else None
+    stats = service.stats if service is not None else None
+    reasons = Counter(
+        fb.reason.name
+        for fb in (service.feedback if service is not None else ())
+        if fb.reason is not None
+    )
+    plans = stats.submitted if stats is not None else 0
+    refusals = stats.nacks if stats is not None else 0
+    # Gate firings: milestone advances and the completion edge.
+    complete_edge = np.flatnonzero(d.complete & ~np.concatenate([[False], d.complete[:-1]]))
+    firings = np.union1d(np.flatnonzero(d.advanced), complete_edge)
+    false_passes = 0
+    for i in firings:
+        waypoint = d.waypoint[i]
+        if bool(np.isnan(waypoint).any()):
+            continue
+        offset = d.pose[i, :2] - waypoint[:2]
+        false_passes += int(float(np.hypot(offset[0], offset[1])) > cfg.false_pass_radius_m)
+    levels = np.bincount(np.clip(d.level, 0, LEVELS - 1), minlength=LEVELS)
+    # Resources.
+    energy = float(r.energy_j[0] - r.energy_j[-1]) if r.energy_j.size >= 2 else math.nan
+    peak = float(r.theta_c.max()) if r.theta_c.size else math.nan
+    violations = int((r.theta_c > cfg.theta_max_c).sum())
+    mode_time: dict[str, float] = {}
+    if r.t_us.size:
+        ends = np.append(r.t_us[1:], max(int(r.t_us[-1]), int(t.t_us[-1]) if len(t) else 0))
+        for mode, start, end in zip(r.power_mode, r.t_us, ends, strict=True):
+            mode_time[mode] = mode_time.get(mode, 0.0) + max(int(end) - int(start), 0) / 1e6
+    # Danger labels for the AUROC of sigma_bar and o_t.
+    horizon = round(cfg.auroc_horizon_s * 1e6)
+    events = t.t_us[t.intervened]
+    if outcome is Outcome.COLLISION:
+        events = np.append(events, int(t.t_us[-1]) if len(t) else 0)
+    danger = np.zeros(len(d), dtype=np.bool_)
+    if events.size:
+        events = np.sort(events)
+        first_after = np.searchsorted(events, d.t_cap_us, side="right")
+        has = first_after < events.size
+        danger[has] = events[first_after[has]] <= d.t_cap_us[has] + horizon
+    monitor = stack.shield_monitor
+    would = monitor.would_intervene / n_ticks if monitor is not None else float(t.intervened.mean())
+    latents = (
+        np.asarray(d.z[:: cfg.latent_stride], dtype=np.float32)
+        if cfg.latent_stride > 0
+        else np.zeros((0, d.z.shape[1] if d.z.ndim == 2 else 0), dtype=np.float32)
+    )
+    return EpisodeMetrics(
+        arm=arm_id,
+        seed=scenario.seed,
+        blocked=scenario.blocked,
+        outcome=outcome.value,
+        success=outcome is Outcome.SUCCESS,
+        collision=outcome is Outcome.COLLISION,
+        timeout=outcome is Outcome.TIMEOUT,
+        terminal=outcome is Outcome.TERMINAL,
+        duration_s=result.duration_s,
+        completion_s=result.completion_s,
+        final_distance_m=result.final_distance_m,
+        min_clearance_m=min_clearance_m,
+        shield_fraction=float(t.intervened.sum()) / n_ticks,
+        would_intervene_fraction=would,
+        hold_fraction=float(t.hold.sum()) / n_ticks,
+        setpoint_gap_ms=_longest_run(t.hold) * delta_us / 1e3,
+        setpoint_step=float(steps.max()) if steps.size else 0.0,
+        interrupts=int(sum(causes.values())),
+        interrupts_by_cause=dict(sorted(causes.items())),
+        link_interrupts=len(link_at),
+        link_recoveries=recoveries,
+        stalls=causes.get("DWELL", 0),
+        false_passes=false_passes,
+        gate_firings=int(firings.size),
+        cortical_tokens=stats.tokens if stats is not None else 0,
+        plans=plans,
+        refusals=refusals,
+        refusal_rate=refusals / plans if plans else math.nan,
+        refusals_by_reason=dict(sorted(reasons.items())),
+        max_level=int(d.level.max()) if len(d) else 0,
+        level_histogram=tuple(int(x) for x in levels),
+        latency_ms_p50=p50,
+        latency_ms_p95=p95,
+        latency_ms_p99=p99,
+        jitter_ms=p99 - p50 if not math.isnan(p99) else math.nan,
+        decision_age_ms=float(np.median(age)) if age.size else math.nan,
+        energy_j=energy,
+        peak_theta_c=peak,
+        thermal_violations=violations,
+        mode_time_s=dict(sorted(mode_time.items())),
+        dropped=log.dropped_decisions + log.dropped_ticks,
+        sigma_bar=d.sigma_bar.copy(),
+        ood=d.ood.copy(),
+        danger=danger,
+        latents=latents,
+    )
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class EvalResult:
+    """Episodes of every arm, aligned by seed (``episodes[arm][i]`` flew ``seeds[i]``)."""
+
+    config: EvalConfig
+    arms: tuple[Arm, ...]
+    seeds: tuple[int, ...]
+    episodes: dict[str, list[EpisodeMetrics]]
+    stack: dict[str, Any]
+
+
+def resolve_arms(cfg: EvalConfig) -> list[Arm]:
+    """The selected arms, checked for what they need."""
+    arms = []
+    for arm_id in cfg.arms:
+        if arm_id not in ARMS:
+            raise KeyError(f"unknown arm {arm_id!r}")
+        item = ARMS[arm_id]
+        if not item.runnable:
+            raise ValueError(f"{arm_id} ({item.kind}) cannot be flown here: {item.requires}")
+        has_checkpoint = arm_id in cfg.checkpoints or "*" in cfg.checkpoints
+        if item.kind == "training" and not has_checkpoint and not cfg.allow_untrained:
+            raise ValueError(
+                f"{arm_id} needs a checkpoint trained with its overrides "
+                "(set checkpoints, or allow_untrained for a plumbing run)"
+            )
+        if item.kind == "calibration" and cfg.calibration is None and not cfg.allow_untrained:
+            raise ValueError(f"{arm_id} needs a calibration file: {item.requires}")
+        arms.append(item)
+    return arms
+
+
+def _arm_stack(item: Arm, base: StackConfig, cfg: EvalConfig) -> StackConfig:
+    stack = item.stack_config(apply_overrides(base, cfg.stack_overrides))
+    if item.kind == "calibration" and cfg.calibration is not None:
+        known = flatten(stack)
+        update = {
+            key: value
+            for key, value in _flat_mapping(load_yaml(cfg.calibration)).items()
+            if key in known
+        }
+        stack = apply_overrides(stack, update)
+    checkpoint = cfg.checkpoints.get(item.arm_id, cfg.checkpoints.get("*"))
+    if checkpoint is not None:
+        stack = dataclasses.replace(stack, checkpoint=str(checkpoint))
+    return stack
+
+
+def _flat_mapping(data: dict[str, Any], prefix: str = "") -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in data.items():
+        path = f"{prefix}.{key}" if prefix else str(key)
+        if isinstance(value, dict):
+            out.update(_flat_mapping(value, path))
+        else:
+            out[path] = value
+    return out
+
+
+def run_paired(
+    cfg: EvalConfig,
+    stack_cfg: StackConfig,
+    *,
+    progress: Callable[[str], None] | None = None,
+) -> EvalResult:
+    """Fly every selected arm on every scenario seed (seeds outer, arms inner)."""
+    arms = resolve_arms(cfg)
+    configs = {item.arm_id: _arm_stack(item, stack_cfg, cfg) for item in arms}
+    spec: InterfaceSpec = stack_cfg.spec()
+    models: dict[str, SubcorticalModels] = {}
+    cache: dict[tuple[str, str | None], SubcorticalModels] = {}
+    for arm_id, config in configs.items():
+        key = (repr(config.model), config.checkpoint)
+        if key not in cache:
+            cache[key] = seeded_models(spec, config)
+        models[arm_id] = cache[key]
+    text = HashTextEncoder(spec.d_text)
+    seeds = scenario_seeds(cfg.episodes, split=cfg.split, base=cfg.seed_base)
+    episodes: dict[str, list[EpisodeMetrics]] = {item.arm_id: [] for item in arms}
+    base_runtime = cfg.base_runtime()
+    for seed in seeds:
+        scenario = make_scenario(seed, cfg.scenario)
+        for item in arms:
+            options = item.runtime_options(base_runtime)
+            config = configs[item.arm_id]
+            plant = mock_plant(spec, scenario, cfg.scenario.altitude_m)
+            support = None
+            if options.needs_support:
+                support = corridor_support(
+                    models[item.arm_id],
+                    _renderer(spec, scenario, cfg.scenario.altitude_m),
+                    scenario,
+                )
+            stack = mission_stack(
+                config,
+                plant,
+                scenario,
+                models=models[item.arm_id],
+                options=options,
+                text=text,
+                support=support,
+            )
+            recorder = RunRecorder(spec, keep_views=False)
+            if cfg.policy == "expert":
+                seen = np.zeros((0, 2)) if cfg.expert_blind else scenario.obstacles_xy
+                recorder.attach(
+                    stack,
+                    expert=PrivilegedExpert(seen, scenario.obstacle_radius_m, cfg.expert),
+                    mixing=MixingConfig(beta=1.0),
+                    perturbation=dataclasses.replace(
+                        cfg.perturbation, seed=episode_seed(cfg.perturbation.seed, seed)
+                    ),
+                )
+            else:
+                recorder.attach(stack)
+            result = fly(stack, plant, scenario, cfg.mission)
+            log = recorder.finish()
+            metrics = episode_metrics(
+                item.arm_id,
+                scenario,
+                log,
+                result,
+                stack,
+                min_clearance_m=plant.min_clearance_m,
+                cfg=cfg,
+            )
+            episodes[item.arm_id].append(metrics)
+            if progress is not None:
+                progress(f"seed {seed} {item.arm_id}: {metrics.outcome}")
+    return EvalResult(
+        config=cfg,
+        arms=tuple(arms),
+        seeds=tuple(seeds),
+        episodes=episodes,
+        stack={arm_id: flatten(config) for arm_id, config in configs.items()},
+    )
+
+
+def _renderer(
+    spec: InterfaceSpec, scenario: Scenario, altitude_m: float
+) -> Callable[[tuple[float, float], float], MockQuadrotor]:
+    """Mock vehicles placed anywhere in ``scenario``'s world (to render support frames)."""
+
+    def place(xy: tuple[float, float], yaw: float) -> MockQuadrotor:
+        moved = dataclasses.replace(scenario, start_xy=xy, start_yaw_rad=yaw)
+        return mock_plant(spec, moved, altitude_m)
+
+    return place

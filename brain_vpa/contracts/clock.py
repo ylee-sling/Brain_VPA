@@ -504,12 +504,16 @@ class ChunkTiming:
         knot_spacing_us: knot spacing ``Delta`` [us].
         fade_us: cross-fade window ``w`` of Eq. (35) [us]; 0 means a hard switch.
         ell_max_us: largest chunk age ``ell_max`` the sender commits to [us].
+        capture_time_indexing: knot 0 of a chunk sits at its capture time (Section 3.4.1).
+            ``False`` indexes from the arrival time instead, which ignores the chunk's age;
+            it exists for ablation A9 only.
     """
 
     horizon_knots: int
     knot_spacing_us: int
     fade_us: int
     ell_max_us: int
+    capture_time_indexing: bool = True
 
     def __post_init__(self) -> None:
         object.__setattr__(

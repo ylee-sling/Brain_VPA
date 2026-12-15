@@ -17,6 +17,7 @@ chunk:
   n_miss_required: 3        # missed decisions Proposition 8 must cover
   history_depth: 4
   latency_ticks: 2          # decision latency emulated in lockstep runs
+  capture_time_indexing: true  # knot 0 at the capture time; false only for ablation A9
 
 bus:
   kappa_stale: 0.5          # staleness threshold of Eq. (37); calibrate

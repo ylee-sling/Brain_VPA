@@ -19,7 +19,7 @@ from typing import Any
 import torch
 
 from ..amygdala.attenuation import attenuate
-from ..amygdala.shield import BarrierShield
+from ..amygdala.shield import BarrierShield, MonitorShield
 from ..association.composer import GoalComposer
 from ..association.projectors import BodyBearing, GoalProjector, LatentSupport
 from ..basal_ganglia.escalation import RuleEngine, StopLine
@@ -37,7 +37,7 @@ from ..contracts.buses import (
 from ..contracts.clock import ChunkTiming, ManualClock, SystemMonotonicClock, TierSchedule
 from ..contracts.packets import EnergyThermalState, InterfaceSpec
 from ..contracts.rules import CorticalTrace
-from ..contracts.world import ComputeConfig, GovernorSettings, Pose, StepRecord
+from ..contracts.world import ComputeConfig, GovernorSettings, Pose, Shield, StepRecord
 from ..cortex.planner import Planner
 from ..cortex.text import HashTextEncoder, TextEncoder
 from ..diencephalon.hypothalamus.barriers import ThermalBarrier
@@ -55,7 +55,7 @@ from ..platform.resources import (
     SimulatedPowerThermal,
     ThermalParams,
 )
-from ..runtime.cortex_link import CortexService, InlineCortexLink
+from ..runtime.cortex_link import CortexInvocation, CortexService, InlineCortexLink
 from ..runtime.fast_loop import FastLoop, FastLoopPorts
 from ..runtime.governor_loop import GovernorLoop
 from ..runtime.lockstep import LockstepRunner, ThreadedRunner
@@ -116,6 +116,7 @@ class Stack:
     cortex: InlineCortexLink | None = None
     hippocampus: HippocampusWriter | None = None
     background: list[Callable[[int], None]] = field(default_factory=list)
+    shield_monitor: MonitorShield | None = None
 
     def lockstep(self, **kwargs: Any) -> LockstepRunner:
         """Lockstep runner over this stack; requires a :class:`ManualClock`.
@@ -192,6 +193,8 @@ def build_stack(
     rules: RuleEngine | None = None,
     enforce_ownership: bool = True,
     log_capacity: int = 4_096,
+    shield_mode: str = "enforce",
+    attenuation: bool = True,
 ) -> Stack:
     """Assemble the online stack around ``plant``.
 
@@ -205,7 +208,17 @@ def build_stack(
         ood: thalamic out-of-distribution monitor.
         rules: consolidated recovery rules.
         enforce_ownership: keep the single-writer debug guards on.
+        shield_mode: ``"enforce"`` executes ``Pi``; ``"monitor"`` runs it without executing
+            its output (:class:`MonitorShield`, ablation A2 "no shield" only).
+        attenuation: apply the amygdala's speed attenuation and brake-and-hold of Eq. (7).
+            ``False`` is ablation A2 only; ``sigma_crit`` still drives the fast loop's
+            UNCERTAINTY cause and the LC-NE gate.
+
+    The two ablation switches are arguments, not configuration keys, so that no deployment
+    file can turn a safety layer off.
     """
+    if shield_mode not in ("enforce", "monitor"):
+        raise ValueError("shield_mode must be 'enforce' or 'monitor'")
     base_spec = cfg.spec()
     fast_models = models if models is not None else load_models(base_spec, cfg)
     # A registry version with consolidated skills has a larger vocabulary than the base spec.
@@ -231,14 +244,19 @@ def build_stack(
         enforce_ownership=enforce_ownership,
     )
     shield = BarrierShield(spec, cfg.shield, tick_us=schedule.delta_b_us)
+    monitor = MonitorShield(shield) if shield_mode == "monitor" else None
+    executed: Shield = shield if monitor is None else monitor
     attenuation_cfg = cfg.attenuation
+    attenuate_speed = bool(attenuation)
 
-    def attenuation(sigma_bar: float) -> tuple[float, bool]:
+    def amygdala(sigma_bar: float) -> tuple[float, bool]:
+        if not attenuate_speed:
+            return 1.0, False
         result = attenuate(sigma_bar, attenuation_cfg)
         return result.alpha, result.brake_hold
 
     executor = Executor(
-        spec, timing, buses.x, shield, plant, attenuation, enforce_ownership=enforce_ownership
+        spec, timing, buses.x, executed, plant, amygdala, enforce_ownership=enforce_ownership
     )
     ports = FastLoopPorts(
         settings=LatestValue(
@@ -307,6 +325,7 @@ def build_stack(
         embodiment=adapter,
         traces=SpscRing(64, name="cortical traces", enforce_ownership=enforce_ownership),
         sleep_pressure=LatestValue(0.0, name="sleep pressure", enforce_ownership=enforce_ownership),
+        shield_monitor=monitor,
     )
 
 
@@ -324,12 +343,14 @@ def attach_governor(
     e_need_j: Callable[[], float] | None = None,
     sleep_pressure: LatestValue[float] | None = None,
     idle: Callable[[], bool] | None = None,
+    policy: Callable[..., Governor] | None = None,
 ) -> GovernorLoop:
     """Build the hypothalamic governor for ``device`` and attach it to the stack.
 
     Without ``profiles`` the configuration set is filled from the roofline model
     (:func:`planning_profiles`); without ``sensor`` the battery and the junction temperature
-    are simulated with Eqs. (19)-(20).
+    are simulated with Eqs. (19)-(20). ``policy`` replaces the allostatic :class:`Governor`
+    by a class with the same constructor (the baselines of ablation A4).
     """
     thermal_params = thermal if thermal is not None else ThermalParams()
     power = actuation if actuation is not None else ActuationPower()
@@ -345,7 +366,7 @@ def attach_governor(
             n_ensemble=stack.spec.n_ensemble,
         )
     t_g_s = stack.schedule.t_g_us / 1e6
-    governor = Governor(
+    governor = (policy if policy is not None else Governor)(
         profiles,
         ThermalBarrier(thermal_params, gamma_theta, t_g_s),
         power,
@@ -401,8 +422,10 @@ def attach_cortex(
     support: LatentSupport | None = None,
     traces: SpscRing[CorticalTrace] | None = None,
     base_latency_us: int = 100_000,
+    invocation: CortexInvocation | None = None,
 ) -> InlineCortexLink:
-    """Attach an in-process cortex for lockstep runs (Stage S0)."""
+    """Attach an in-process cortex for lockstep runs (Stage S0); ``invocation`` selects when
+    it answers (ablation A1; default: every interrupt, at once)."""
     service = cortex_service(
         stack, instruction=instruction, projector=projector, support=support, traces=traces
     )
@@ -412,6 +435,7 @@ def attach_cortex(
         text if text is not None else HashTextEncoder(stack.spec.d_text),
         settings=stack.ports.settings if stack.governor is not None else None,
         base_latency_us=base_latency_us,
+        invocation=invocation,
     )
     stack.cortex = link
     stack.background.append(link)

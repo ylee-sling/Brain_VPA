@@ -123,6 +123,8 @@ class ChunkConfig:
         n_miss_required: consecutive missed decisions Eq. (36) must tolerate.
         history_depth: chunks kept in the X-bus window.
         latency_ticks: decision latency emulated by the lockstep runner [ticks].
+        capture_time_indexing: index chunks from their capture time (``False`` only for
+            ablation A9).
     """
 
     fade_us: int = 10_000
@@ -130,6 +132,7 @@ class ChunkConfig:
     n_miss_required: int = 3
     history_depth: int = 4
     latency_ticks: int = 2
+    capture_time_indexing: bool = True
 
     def build(self, spec: InterfaceSpec) -> ChunkTiming:
         return ChunkTiming(
@@ -137,6 +140,7 @@ class ChunkConfig:
             knot_spacing_us=spec.knot_spacing_us,
             fade_us=self.fade_us,
             ell_max_us=self.ell_max_us,
+            capture_time_indexing=self.capture_time_indexing,
         )
 
 

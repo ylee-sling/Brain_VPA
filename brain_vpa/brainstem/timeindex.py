@@ -73,10 +73,22 @@ class ChunkReference:
         )
 
     @classmethod
-    def from_chunk(cls, entry: StampedChunk, boundary: F64, knot_spacing_us: int) -> ChunkReference:
-        """Build the reference of an X-bus entry; ``boundary`` is the knot at ``t_cap``."""
+    def from_chunk(
+        cls,
+        entry: StampedChunk,
+        boundary: F64,
+        knot_spacing_us: int,
+        *,
+        t0_us: int | None = None,
+    ) -> ChunkReference:
+        """Build the reference of an X-bus entry; ``boundary`` is the knot at knot 0.
+
+        Knot 0 sits at the capture time unless ``t0_us`` moves it (ablation A9 indexes from
+        the arrival time); the field ``t_cap_us`` then holds that time.
+        """
         knots = np.vstack([boundary[None, :], entry.chunk.actions.astype(np.float64)])
-        return cls(entry.seq, entry.chunk.t_cap_us, entry.t_arrival_us, knot_spacing_us, knots)
+        start = entry.chunk.t_cap_us if t0_us is None else int(t0_us)
+        return cls(entry.seq, start, entry.t_arrival_us, knot_spacing_us, knots)
 
 
 def fade_weights(arrivals_us: Sequence[int], now_us: int, fade_us: int) -> list[float]:
@@ -134,6 +146,7 @@ class TimeIndexer:
         self._d_action = spec.d_action
         self._spacing = timing.knot_spacing_us
         self._fade_us = timing.fade_us
+        self._capture = timing.capture_time_indexing
         self._refs: dict[int, ChunkReference] = {}
         self._executed: deque[tuple[int, F64]] = deque(maxlen=history_ticks)
 
@@ -155,8 +168,9 @@ class TimeIndexer:
             del self._refs[seq]
         for entry in window.entries:
             if entry.seq not in self._refs:
+                t0 = entry.chunk.t_cap_us if self._capture else entry.t_arrival_us
                 self._refs[entry.seq] = ChunkReference.from_chunk(
-                    entry, self._boundary(entry.chunk.t_cap_us), self._spacing
+                    entry, self._boundary(t0), self._spacing, t0_us=t0
                 )
         ordered = [self._refs[entry.seq] for entry in window.entries]
         return blend(ordered, now_us, self._fade_us, self._d_action)

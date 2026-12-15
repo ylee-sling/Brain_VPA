@@ -6,8 +6,10 @@
 
 Prints parameter counts (Table 3), weight traffic and bandwidth floors (Eq. 1, Proposition 1),
 the memory plans of the two target boards, the timing contract of the default configuration
-(Proposition 8) and the two source scans. Exit status 0 means every check passed. All
-traffic and latency figures are analytic floors, not measurements.
+(Proposition 8), the two source scans, and two checks of the evaluation harness: its statistics
+reproduce the paper's own numbers, and its ablation registry covers Table 6. Exit status 0
+means every check passed. All traffic and latency figures are analytic floors, not
+measurements.
 """
 
 from __future__ import annotations
@@ -17,6 +19,8 @@ import sys
 from typing import Any
 
 from ..config import StackConfig
+from ..eval.registry import ARMS, FAMILIES
+from ..eval.stats import two_proportion_sample_size, wilson_interval
 from ..models import SubcorticalModels
 from ..platform.jetson import (
     ORIN_NANO_SUPER_8GB,
@@ -58,6 +62,14 @@ def build_report() -> tuple[dict[str, Any], bool]:
         "regions do not import each other": cross_region_imports() == {},
         "chunk tolerates the required missed decisions (Prop. 8)": (
             timing.missed_decision_tolerance(schedule.t_d_us) >= cfg.chunk.n_miss_required
+        ),
+        "statistics reproduce Section 4.1 (167 per arm; Wilson 45.0-59.4%)": (
+            two_proportion_sample_size(0.522, 0.672) == 167
+            and _rounded(wilson_interval(94, 180)) == (0.450, 0.594)
+        ),
+        "ablation registry covers A1-A10 with their reference arms": (
+            sorted(FAMILIES, key=lambda f: int(f[1:])) == [f"A{i}" for i in range(1, 11)]
+            and all(f.reference in ARMS for f in FAMILIES.values())
         ),
     }
     boards: dict[str, Any] = {}
@@ -108,6 +120,10 @@ def build_report() -> tuple[dict[str, Any], bool]:
         "checks": checks,
     }
     return report, all(checks.values())
+
+
+def _rounded(interval: Any) -> tuple[float, float]:
+    return round(interval.lower, 3), round(interval.upper, 3)
 
 
 def main() -> int:
