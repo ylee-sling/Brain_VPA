@@ -28,8 +28,9 @@ Mount a directory of such files and pass it as ``--data``.
 from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import numpy.typing as npt
@@ -50,6 +51,20 @@ __all__ = [
 
 REQUIRED = ("views", "state", "action", "u", "c_text", "milestone")
 OPTIONAL = ("expert_action", "shield_active", "geometry", "task_state")
+# Canonical dtype of every array; loaders cast to it (a shard written with float64 geometry
+# would otherwise reach the float32 losses).
+DTYPES: dict[str, np.dtype[Any]] = {
+    "views": np.dtype(np.uint8),
+    "state": np.dtype(np.float32),
+    "action": np.dtype(np.float32),
+    "u": np.dtype(np.int64),
+    "c_text": np.dtype(np.float32),
+    "milestone": np.dtype(np.int64),
+    "expert_action": np.dtype(np.float32),
+    "shield_active": np.dtype(np.bool_),
+    "geometry": np.dtype(np.float32),
+    "task_state": np.dtype(np.float32),
+}
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -107,20 +122,22 @@ class Episode:
 
     @staticmethod
     def load(path: str | Path) -> Episode:
+        """Read one shard. Every array but ``views`` is cast to its canonical dtype
+        (:data:`DTYPES`); ``views`` keeps its own, so that :meth:`check` refuses frames that
+        are not ``uint8`` instead of wrapping them."""
         with np.load(path) as data:
             missing = [name for name in REQUIRED if name not in data.files]
             if missing:
                 raise ValueError(f"{path}: missing arrays {missing}")
-            optional = {n: data[n] for n in OPTIONAL if n in data.files}
-            return Episode(
-                views=data["views"],
-                state=data["state"].astype(np.float32),
-                action=data["action"].astype(np.float32),
-                u=data["u"].astype(np.int64),
-                c_text=data["c_text"].astype(np.float32),
-                milestone=data["milestone"].astype(np.int64),
-                **optional,
-            )
+            present = [n for n in (*REQUIRED, *OPTIONAL) if n in data.files]
+            arrays = {
+                n: data[n] if n == "views" else data[n].astype(DTYPES[n], copy=False)
+                for n in present
+            }
+        return Episode(**arrays)
+
+
+VIEW_FIELDS = ("views", "views_next", "views_goal")
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -129,9 +146,12 @@ class Batch:
 
     Attributes:
         views, views_next, views_goal: ``(B, B_v, C, H, W)`` in ``[0, 1]`` at ``t``, ``t + nu``
-            and at the milestone frame.
+            and at the milestone frame. In transport form (``EpisodeSet.batch(...,
+            raw_views=True)``, what the data loader moves between processes) they are the
+            ``uint8`` frames, a quarter of the bytes; :meth:`to` normalises them on the
+            target device.
         state: ``(B, d_s)``; a_bar: ``(B, d_a)`` command executed at ``t``.
-        chunk: ``(B, H, d_a)`` target chunk (expert commands when available).
+        chunk: ``(B, H, d_a)`` target chunk (expert commands where available, K3).
         executed: ``(B, H, d_a)`` commands actually executed after ``t``.
         u: ``(B,)`` int64; c_text: ``(B, d_c)``.
         shield: ``(B,)`` bool; geometry: ``(B, 3 + n_sec)`` or ``None``;
@@ -151,12 +171,40 @@ class Batch:
     geometry: Tensor | None
     task_state: Tensor | None
 
+    def _map(self, function: Any) -> Batch:
+        values: dict[str, Any] = {}
+        for item in fields(self):
+            value = getattr(self, item.name)
+            values[item.name] = None if value is None else function(item.name, value)
+        return Batch(**values)
+
+    def to(self, device: torch.device, *, non_blocking: bool = False) -> Batch:
+        """The batch on ``device``, with ``uint8`` views converted to ``[0, 1]`` there.
+
+        The conversion is the one :meth:`EpisodeSet.batch` applies on the host
+        (``float()`` then ``/ 255``), so both forms give the same values.
+        """
+
+        def move(name: str, value: Tensor) -> Tensor:
+            moved = value.to(device, non_blocking=non_blocking)
+            if name in VIEW_FIELDS and moved.dtype == torch.uint8:
+                return moved.float().div_(255.0)
+            return moved
+
+        return self._map(move)
+
+    def pin_memory(self) -> Batch:
+        """Page-locked copy, so that ``to(cuda, non_blocking=True)`` overlaps with compute.
+        Called by ``torch.utils.data.DataLoader`` when ``pin_memory=True``."""
+        return self._map(lambda _, value: value.pin_memory())
+
 
 class EpisodeSet:
-    """Episodes held in memory with uniform sampling of usable steps.
+    """Episodes with uniform sampling of usable steps.
 
     A step ``t`` is usable if ``t + max(nu, H) < T`` (the later frame and the whole chunk
-    exist). For large mounted datasets, load a subset per epoch: the set is a plain list.
+    exist). The episodes may hold their arrays in RAM or as views into memory maps
+    (:mod:`brain_vpa.training.shards`); sampling reads only the frames it draws.
     """
 
     def __init__(self, episodes: Sequence[Episode], spec: InterfaceSpec, *, nu: int) -> None:
@@ -166,56 +214,70 @@ class EpisodeSet:
         self.nu = nu
         self._episodes = list(episodes)
         reach = max(nu, spec.horizon_knots)
-        index: list[tuple[int, int]] = []
-        for i, episode in enumerate(self._episodes):
+        for episode in self._episodes:
             episode.check(spec)
-            index.extend((i, t) for t in range(len(episode) - reach))
-        if not index:
+        # Usable steps, episode-major and in time order within an episode.
+        counts = np.array([max(len(e) - reach, 0) for e in self._episodes], dtype=np.int64)
+        total = int(counts.sum())
+        if total == 0:
             raise ValueError(f"every episode is shorter than {reach + 1} decisions")
-        self._index = np.array(index, dtype=np.int64)
+        starts = np.cumsum(counts) - counts
+        episode_index = np.repeat(np.arange(len(self._episodes), dtype=np.int64), counts)
+        step_index = np.arange(total, dtype=np.int64) - np.repeat(starts, counts)
+        self._index = np.stack([episode_index, step_index], axis=1)
         self.has_geometry = all(e.geometry is not None for e in self._episodes)
         self.has_task_state = all(e.task_state is not None for e in self._episodes)
 
     def __len__(self) -> int:
         return int(self._index.shape[0])
 
-    def _frames(self, pairs: npt.NDArray[np.int64], offset: int = 0) -> Tensor:
-        frames = np.stack([self._episodes[i].views[t + offset] for i, t in pairs])
-        return torch.from_numpy(frames).float().div_(255.0)
+    @property
+    def episodes(self) -> list[Episode]:
+        return list(self._episodes)
 
-    def batch(self, picks: npt.NDArray[np.int64]) -> Batch:
-        """Assemble the samples with indices ``picks`` into the usable-step index."""
+    def _frames(self, pairs: npt.NDArray[np.int64], offset: int, *, raw: bool) -> Tensor:
+        frames = torch.from_numpy(np.stack([self._episodes[i].views[t + offset] for i, t in pairs]))
+        return frames if raw else frames.float().div_(255.0)
+
+    def batch(self, picks: npt.NDArray[np.int64], *, raw_views: bool = False) -> Batch:
+        """Assemble the samples with indices ``picks`` into the usable-step index.
+
+        ``raw_views`` keeps the frames as ``uint8`` (the transport form of :class:`Batch`).
+        """
         pairs = self._index[picks]
         horizon = self.spec.horizon_knots
         episodes = [self._episodes[i] for i, _ in pairs]
         steps = [int(t) for _, t in pairs]
+        samples = list(zip(episodes, steps, strict=True))
 
         def rows(name: str) -> Tensor:
-            values = [getattr(e, name)[t] for e, t in zip(episodes, steps, strict=True)]
-            return torch.from_numpy(np.stack(values))
+            return torch.from_numpy(np.stack([getattr(e, name)[t] for e, t in samples]))
 
         def later(name: str) -> Tensor:
-            values = [
-                getattr(e, name)[t + 1 : t + 1 + horizon]
-                for e, t in zip(episodes, steps, strict=True)
-            ]
-            return torch.from_numpy(np.stack(values))
+            return torch.from_numpy(
+                np.stack([getattr(e, name)[t + 1 : t + 1 + horizon] for e, t in samples])
+            )
 
-        expert = all(e.expert_action is not None for e in episodes)
-        shield = [
-            bool(e.shield_active[t]) if e.shield_active is not None else False
-            for e, t in zip(episodes, steps, strict=True)
-        ]
-        goal = np.stack(
-            [e.views[int(e.milestone[t])] for e, t in zip(episodes, steps, strict=True)]
+        # K3: the expert's commands wherever the episode carries them, else the executed ones.
+        targets = np.stack(
+            [
+                (e.expert_action if e.expert_action is not None else e.action)[
+                    t + 1 : t + 1 + horizon
+                ]
+                for e, t in samples
+            ]
         )
+        shield = [
+            bool(e.shield_active[t]) if e.shield_active is not None else False for e, t in samples
+        ]
+        goal = torch.from_numpy(np.stack([e.views[int(e.milestone[t])] for e, t in samples]))
         return Batch(
-            views=self._frames(pairs),
-            views_next=self._frames(pairs, self.nu),
-            views_goal=torch.from_numpy(goal).float().div_(255.0),
+            views=self._frames(pairs, 0, raw=raw_views),
+            views_next=self._frames(pairs, self.nu, raw=raw_views),
+            views_goal=goal if raw_views else goal.float().div_(255.0),
             state=rows("state"),
             a_bar=rows("action"),
-            chunk=later("expert_action" if expert else "action"),
+            chunk=torch.from_numpy(targets),
             executed=later("action"),
             u=rows("u"),
             c_text=torch.from_numpy(np.stack([e.c_text for e in episodes])),
