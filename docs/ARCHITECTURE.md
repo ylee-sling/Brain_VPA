@@ -135,10 +135,13 @@ of the D-bus.
 1. Thalamus encodes the views to `z_t` and scores novelty `o_t`.
 2. A pending goal packet is validated and swapped in, or refused with a reason.
 3. The milestone gate (Eq. 28) advances the pointer; progress resets the ladder.
-4. The selector picks `u_t` under the mask; `P_omega` predicts `z_hat` and its dispersion; the
-   solver integrates `K` Euler steps to a chunk; the chunk goes on the X-bus.
+4. The selector picks `u_t` under the mask; `P_omega` predicts `z_hat` and its dispersion,
+   which the filter of Eq. (5) turns into `sigma_bar` (the statistic `sigma_lo` and
+   `sigma_crit` are calibrated on); the solver integrates `K` Euler steps to a chunk (absolute
+   commands; innovations on `a_bar` only in the K2 ablation); the chunk goes on the X-bus.
 5. The LC-NE gate prices surprise against the wake threshold; the ladder escalates stalls and
-   hard causes; an interrupt is raised if the cortex is needed.
+   hard causes, a lasting condition (UNCERTAINTY, NOVEL) once per episode; an interrupt is
+   raised if the cortex is needed.
 6. The step is logged if the routing gate admits it.
 
 Every brainstem tick, independently: time-index the chunks, cross-fade, attenuate, cap speed,

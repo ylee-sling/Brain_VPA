@@ -5,9 +5,10 @@ verified pre-training state. M7, the PX4 SITL plant adapter, is implemented and 
 a fake PX4; it has not yet run against a PX4 binary. M8, the evaluation harness and the DAgger
 collector, is implemented and tested in Stage S0 (mock plant, PX4 loopback); no ablation has
 been run with trained weights. M9 hardens the training infrastructure for GPU runs (resume,
-validation, a bounded-memory data path, one meaning of `--calibration`, device safety); it has
-not yet run on a GPU. Gate labels (P1-P10, L1, C1, V1-V5) follow the paper and its
-verification script.
+validation, a bounded-memory data path, one meaning of `--calibration`, device safety). The
+one-day NCP pilot ran it on a GPU: both stages converged, and the learner flew 0-2 % of 50
+test missions. M10 fixes what the pilot's diagnostic found (`docs/DECISIONS.md`, N1-N7).
+Gate labels (P1-P10, L1, C1, V1-V5) follow the paper and its verification script.
 
 ## Completed
 
@@ -22,11 +23,19 @@ verification script.
 | M7 PX4 SITL plant adapter | `embodiments/px4/`, `drivers/`, `app/run_px4_sitl.py` | frames, MAVLink codec, offboard bring-up and refusals, one setpoint per executor command, hover and land on stale commands or telemetry, operator take-over, PX4 offboard-loss control, envelope keeps the shield's constraints, full stack with cortex loss (LINK, L4, land), UDP in both connection modes, launcher | 35 |
 | M8 Evaluation harness and DAgger collector | `eval/`, `app/collect_dagger.py`, `app/run_eval.py` | Wilson intervals of Section 1 and the 167-per-arm size of Section 4.1 reproduced; exact and asymptotic McNemar, Holm, sign test against closed forms; Table 6 registry coverage and override isolation; collection probe and decision trace leave the flight bit-identical; hot paths never wait on a stalled consumer; K3 perturbation, beta mixture, K5 tags, hindsight goals; shards from the mock and through the PX4 adapter train Stage 1 and Stage 2; paired runner determinism; A1 cortex modes, A2 monitor shield and attenuation switch, A4 baselines, A9 indexing switch | 26 |
 | M9 Training infrastructure hardening | `training/shards.py`, `training/loader.py`, `training/common.py`, `app/calibration.py` | resume bit-identical to the uninterrupted run through the command line (both stages, VICReg queue, two workers, in-place log trimming, foreign states refused); validation without side effects (a run with it trains bit-identically to one without) and `best.pt` at the best step; identical batches in RAM, through the cache, in forked and in spawned workers; anonymous memory flat against the in-RAM loader (0.1 vs 60 MiB); a non-finite loss never overwrites a state; one calibration for run, eval and collect (fresh OOD monitor per mission, A5 `tau*` arms, A10 support bank); losses of both stages on fake tensors of a non-CPU device, with two mixing controls; host reads through `.cpu()` | 17 |
+| M10 NCP pilot fixes | `models.py`, `training/`, `runtime/fast_loop.py`, `cerebellum/forward.py`, `eval/runner.py`, `eval/registry.py` | closed loop from collected expert demonstrations: Stage 2 reaches every goal with alignment above 0.7, and under K2 (negative control) fails with the output copying `a_bar` one for one (swap test of H4); routing switches recorded in checkpoints and a mismatch refused at every load path; `sigma_lo` and `sigma_crit` as quantiles of the replayed Eq. (5) statistic, with a raw-quantile control; a non-positive `tau` left out with a warning; NOVEL and UNCERTAINTY escalate once per episode across progress resets and re-arm; Eq. (30) in M3 units is scale-free and satisfied by an isometry at the VICReg spread that raw units penalise; goal-alignment metric | 13 |
 
-Total: 366 tests (four of them check that the YAML files state the defaults), strict `mypy` on 117 source files, `ruff` clean, readiness report 12/12.
+Total: 379 tests (four of them check that the YAML files state the defaults), strict `mypy` on 117 source files, `ruff` clean, readiness report 12/12.
 
 ## Next: from pre-training to Stage S1
 
+0. **Repeat the pilot** with the M10 defaults (K2 off, filtered-statistic calibration, M3
+   units) and the goal-alignment metric. Open points it will show: `P_down` is untrained, so
+   at run time the selector's `z_goal` is the snapshot latent while Stage 2 trains it on the
+   hindsight milestone frame (the quadrotor selector also gets the goal feature `g_t`, which is
+   Aero-VPA's goal in Table 3); NOVEL still fires about 0.5 times per in-distribution mission
+   at the bank's 95 % quantile with a 5-decision sustain (CPU, unseen development worlds), and
+   each interrupt costs a cortical round trip, which `MockCortex` answers with a 1.5 m detour.
 1. **Data.** Collect expert and on-policy episodes with `brain-vpa-collect` (M8): iteration 0
    with the expert driving, then DAgger iterations with trained checkpoints. In PX4 SITL this
    needs the collector attached to the threaded `brain-vpa-sitl` run (the recorder already
