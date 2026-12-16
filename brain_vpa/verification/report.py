@@ -6,7 +6,7 @@
 
 Prints parameter counts (Table 3), weight traffic and bandwidth floors (Eq. 1, Proposition 1),
 the memory plans of the two target boards, the timing contract of the default configuration
-(Proposition 8), the two source scans, and two checks of the evaluation harness: its statistics
+(Proposition 8), the three source scans, and two checks of the evaluation harness: its statistics
 reproduce the paper's own numbers, and its ablation registry covers Table 6. Exit status 0
 means every check passed. All traffic and latency figures are analytic floors, not
 measurements.
@@ -30,7 +30,7 @@ from ..platform.jetson import (
     online_memory_plan,
 )
 from ..platform.traffic import GB, MB, cortical_pass_budget, latency_floor_s, weight_traffic_bytes
-from .source_scan import cross_region_imports, scan_fast_path
+from .source_scan import cross_region_imports, scan_device_path, scan_fast_path
 
 __all__ = ["build_report", "main"]
 
@@ -60,6 +60,7 @@ def build_report() -> tuple[dict[str, Any], bool]:
         "fast loop within 18-30M parameters": 18.0e6 <= total <= 30.0e6,
         "fast path free of locks, waits and sleeps": scan_fast_path() == {},
         "regions do not import each other": cross_region_imports() == {},
+        "training code reads device tensors through .cpu()": scan_device_path() == {},
         "chunk tolerates the required missed decisions (Prop. 8)": (
             timing.missed_decision_tolerance(schedule.t_d_us) >= cfg.chunk.n_miss_required
         ),

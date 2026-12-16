@@ -7,6 +7,9 @@
   the governor" is enforced at the level of the code.
 * :func:`cross_region_imports` finds imports from one brain region into another. Regions
   exchange contract payloads and are wired together only by composition modules.
+* :func:`host_reads_without_cpu` finds ``.numpy()`` calls on chains that never pass through
+  ``.cpu()``. The training package runs on CUDA, where such a call raises; the runtime is
+  CPU-only by design and is not scanned.
 """
 
 from __future__ import annotations
@@ -15,14 +18,20 @@ import ast
 from pathlib import Path
 
 __all__ = [
+    "DEVICE_PATH",
     "FAST_PATH",
     "REGIONS",
     "blocking_constructs",
     "cross_region_imports",
     "fast_path_files",
+    "host_reads_without_cpu",
     "package_root",
+    "scan_device_path",
     "scan_fast_path",
 ]
+
+#: Packages whose tensors may live on a GPU.
+DEVICE_PATH: tuple[str, ...] = ("training",)
 
 _BANNED_MODULES = frozenset(
     {
@@ -175,4 +184,43 @@ def cross_region_imports(root: Path | None = None) -> dict[str, list[str]]:
             }
             if others:
                 report[str(relative)] = sorted(others)
+    return report
+
+
+def host_reads_without_cpu(source: str) -> list[int]:
+    """Lines of ``source`` where ``.numpy()`` is called on a chain without ``.cpu()``: on a
+    CUDA tensor that call raises, so device code must read results as ``.detach().cpu()``."""
+    lines: list[int] = []
+    for node in ast.walk(ast.parse(source)):
+        if not (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "numpy"
+        ):
+            continue
+        chain: ast.AST = node.func.value
+        moved = False
+        while isinstance(chain, (ast.Call, ast.Attribute, ast.Subscript)):
+            if (
+                isinstance(chain, ast.Call)
+                and isinstance(chain.func, ast.Attribute)
+                and chain.func.attr == "cpu"
+            ):
+                moved = True
+                break
+            chain = chain.func if isinstance(chain, ast.Call) else chain.value
+        if not moved:
+            lines.append(node.lineno)
+    return lines
+
+
+def scan_device_path(root: Path | None = None) -> dict[str, list[int]]:
+    """:func:`host_reads_without_cpu` per file of :data:`DEVICE_PATH`; empty means clean."""
+    base = root if root is not None else package_root()
+    report: dict[str, list[int]] = {}
+    for entry in DEVICE_PATH:
+        for path in sorted((base / entry).rglob("*.py")):
+            found = host_reads_without_cpu(path.read_text(encoding="utf-8"))
+            if found:
+                report[str(path.relative_to(base))] = found
     return report
