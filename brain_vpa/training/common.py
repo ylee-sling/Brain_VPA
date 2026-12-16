@@ -199,6 +199,13 @@ class Stage1Config:
         lambda_pred: weight of the latent prediction loss.
         lambda_reg, mu0, l0, nuisance_scale: bi-Lipschitz regulariser of Eq. (30); used only
             when the data carries simulator task states.
+        bilipschitz_units: units of ``mu0`` and ``l0``. ``"scaled"`` (default): the M3 ratio
+            ``sqrt(2 d) gamma_bar / r_y``, with the running latent scale ``gamma_bar`` and
+            the task-state spread ``r_y`` of the training data (``sqrt(2 tr Cov(y))``), so the
+            targets follow the spread VICReg gives the latents instead of fighting it; the
+            term is reported in units of ``(sqrt(2 d) gamma_bar)^2``. ``"raw"``: the units of
+            ``z`` and ``y``, as before (the fixed ``l0 = 4`` then conflicts with ``v(Z) = 0``
+            whenever ``4 r_y < sqrt(2 d) gamma``).
         lambda_aux: weight of the K4 auxiliary heads; used only when the data carries shield
             geometry.
     """
@@ -217,7 +224,14 @@ class Stage1Config:
     mu0: float = 0.5
     l0: float = 4.0
     nuisance_scale: float = 0.05
+    bilipschitz_units: str = "scaled"
     lambda_aux: float = 0.5
+
+    def __post_init__(self) -> None:
+        if self.bilipschitz_units not in ("scaled", "raw"):
+            raise ValueError("bilipschitz_units must be 'scaled' or 'raw'")
+        if not 0.0 <= self.mu0 <= self.l0:
+            raise ValueError("need 0 <= mu0 <= l0")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -484,6 +498,8 @@ class TrainerCore:
     """
 
     kind: str = ""
+    #: The stage trains the solver, so a continuation must keep its routing (K1, K2).
+    trains_solver: bool = False
     cfg: Any
     models: SubcorticalModels
     parameters: list[nn.Parameter]
@@ -567,7 +583,7 @@ class TrainerCore:
             raise ValueError(f"not a {self.kind} training state: kind {state.get('kind')!r}")
         if state.get("version") != STATE_VERSION:
             raise ValueError(f"unsupported training-state version {state.get('version')!r}")
-        self.models.load_checkpoint(state["models"])
+        self.models.load_checkpoint(state["models"], check_routing=self.trains_solver)
         self.optimiser.load_state_dict(state["optimiser"])
         self.step_index = int(state["step"])
         self._load_rng_state(state["rng"])

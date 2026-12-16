@@ -45,6 +45,11 @@ class OodMonitor:
     def novel(self) -> bool:
         return self._run >= self._sustain
 
+    @property
+    def elevated(self) -> bool:
+        """The last score was above 1 (a novel run is in progress, sustained or not)."""
+        return self._run > 0
+
 
 class RoutingGate:
     """Decides which decisions are written to the episodic store.

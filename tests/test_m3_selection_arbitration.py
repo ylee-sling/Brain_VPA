@@ -9,6 +9,7 @@ lockstep on the mock quadrotor.
 
 from __future__ import annotations
 
+import dataclasses
 import math
 from typing import Any
 
@@ -665,7 +666,10 @@ def test_rule_step_timeout_escalates_at_once(tiny_cfg: ModelConfig, spec: Interf
     failing = RuleEngine(
         [_rule(spec, z0 + 100.0, 60_000)]
     )  # the rule's own milestone is unreachable
-    stack = _stack(tiny_cfg, rules=failing)
+    # The LC-NE gate is out of the way: its dwell term sees the rule step's 60 ms timeout too and
+    # may wake the cortex (cause DWELL) a decision before ELSE ESCALATE, depending on the random
+    # model's trajectory. This test is about ELSE ESCALATE.
+    stack = _stack(tiny_cfg, rules=failing, lcne=LcNeConfig(theta0=1e9))
     stack.buses.d.submit(_goal(stack.spec, (z0 + 100.0)[None]), 0)
     summary = stack.lockstep().run(120, keep_reports=True)
     switch = next(i for i, r in enumerate(summary.reports) if r.flags & StepFlags.SUBGOAL_SWITCH)
@@ -698,9 +702,13 @@ def test_link_loss_finishes_held_milestones_then_goes_terminal(tiny_cfg: ModelCo
 def test_lockstep_runs_are_reproducible_and_the_shield_keeps_clearance(
     tiny_cfg: ModelConfig,
 ) -> None:
+    # A wandering random policy: under K2 the random solver's innovations integrate, which
+    # takes the vehicle into the trees and exercises the shield (not a deployed setting).
+    wanderer = dataclasses.replace(tiny_cfg, k2=True)
+
     def fly() -> tuple[np.ndarray, float, int]:
         torch.manual_seed(1)
-        stack = _stack(tiny_cfg, ladder=LadderConfig(t_det_us=600_000_000))
+        stack = _stack(wanderer, ladder=LadderConfig(t_det_us=600_000_000))
         far = _z_now(stack) + 100.0
         stack.buses.d.submit(_goal(stack.spec, far[None]), 0)
         runner = stack.lockstep()

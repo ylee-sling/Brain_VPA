@@ -57,6 +57,7 @@ __all__ = [
     "EvalConfig",
     "EvalResult",
     "episode_metrics",
+    "goal_alignment",
     "resolve_arms",
     "run_paired",
 ]
@@ -162,6 +163,7 @@ class EpisodeMetrics:
     duration_s: float
     completion_s: float
     final_distance_m: float
+    goal_alignment: float
     min_clearance_m: float
     shield_fraction: float
     would_intervene_fraction: float
@@ -210,6 +212,41 @@ class EpisodeMetrics:
                 value = list(value)
             out[f.name] = value
         return out
+
+
+def goal_alignment(
+    log: RunLog,
+    spec: InterfaceSpec,
+    *,
+    min_speed_mps: float = 0.1,
+    min_distance_m: float = 0.3,
+) -> float:
+    """Mean cosine between the executed horizontal velocity and the direction from the
+    vehicle to the waypoint of its current milestone: +1 is straight at it, 0 across, -1 away.
+
+    Ticks count when the commanded horizontal speed exceeds ``min_speed_mps`` and the vehicle
+    is farther than ``min_distance_m`` from a waypoint; the pose and waypoint are those of the
+    latest decision. ``NaN`` without such ticks, or for an interface whose actions are not
+    body-frame velocities (``action_frame``, ``speed_channels``).
+    """
+    d, t = log.decisions, log.ticks
+    channels = spec.speed_channels
+    if spec.action_frame != "body" or len(channels) < 2 or len(d) == 0 or len(t) == 0:
+        return math.nan
+    latest = np.clip(np.searchsorted(d.t_us, t.t_us, side="right") - 1, 0, len(d) - 1)
+    yaw = d.pose[latest, 3]
+    cos, sin = np.cos(yaw), np.sin(yaw)
+    body_x, body_y = t.a_exe[:, channels[0]], t.a_exe[:, channels[1]]
+    velocity = np.column_stack([cos * body_x - sin * body_y, sin * body_x + cos * body_y])
+    to_goal = d.waypoint[latest, :2] - d.pose[latest, :2]
+    speed = np.linalg.norm(velocity, axis=1)
+    distance = np.linalg.norm(to_goal, axis=1)
+    with np.errstate(invalid="ignore"):
+        counted = (speed > min_speed_mps) & (distance > min_distance_m)
+    if not bool(counted.any()):
+        return math.nan
+    dot = np.sum(velocity[counted] * to_goal[counted], axis=1)
+    return float(np.mean(dot / (speed[counted] * distance[counted])))
 
 
 def _longest_run(flags: npt.NDArray[np.bool_]) -> int:
@@ -307,6 +344,7 @@ def episode_metrics(
         duration_s=result.duration_s,
         completion_s=result.completion_s,
         final_distance_m=result.final_distance_m,
+        goal_alignment=goal_alignment(log, stack.spec),
         min_clearance_m=min_clearance_m,
         shield_fraction=float(t.intervened.sum()) / n_ticks,
         would_intervene_fraction=would,

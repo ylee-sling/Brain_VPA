@@ -3,7 +3,7 @@ embodiment: quadrotor_px4_sitl
 model:
   encoder: reference
   k1: true
-  k2: true
+  k2: false                 # K2 (innovation targets) is the A7 ablation arm: docs/DECISIONS.md N1
   nu: 5
 optim:
   lr: 3.0e-4

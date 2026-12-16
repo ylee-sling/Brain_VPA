@@ -9,8 +9,12 @@ auxiliary heads in the first stage (``train_stage1_jepa``).
 
 from __future__ import annotations
 
+import math
+from collections.abc import Sequence
 from typing import Any
 
+import numpy as np
+import numpy.typing as npt
 import torch
 from torch import Tensor
 
@@ -27,6 +31,7 @@ __all__ = [
     "perturb_command",
     "swap_loss",
     "tail_start_knot",
+    "task_distance_scale",
 ]
 
 
@@ -38,26 +43,69 @@ def bilipschitz_loss(
     l0: float,
     nuisance_scale: float,
     generator: torch.Generator,
+    z_scale: float | Tensor = 1.0,
+    y_scale: float | Tensor = 1.0,
 ) -> Tensor:
     """Eq. (30) on random pairs of the batch.
 
     ``E[(mu0 ||y - y'|| - ||z - z'||)_+^2 + (||z - z'|| - L0 ||y - y'||)_+^2]`` with the first
     term applied only to pairs whose task states differ by more than ``nuisance_scale``.
 
+    Distances are measured in units of ``z_scale`` and ``y_scale``. That is Eq. (30) with the
+    targets ``mu0 z_scale / y_scale`` and ``l0 z_scale / y_scale``, divided by ``z_scale^2``;
+    with both scales at one it is Eq. (30) in the units of ``z`` and ``y``. The first stage
+    passes the M3 units (``sqrt(2 d) gamma_bar`` and the task-state spread ``r_y``), so that
+    the targets follow the spread VICReg gives the latents.
+
     Args:
         z: latents ``(B, d)``.
         y: privileged task states from the simulator ``(B, d_y)``.
         mu0, l0: lower and upper Lipschitz targets, ``mu0 <= l0``.
+        nuisance_scale: task-state distance below which a pair is nuisance, in the units of
+            ``y`` (not of ``y_scale``).
+        z_scale, y_scale: units of the latent and task-state distances (positive; a tensor
+            unit is used as is, without a host check).
     """
     if mu0 > l0:
         raise ValueError("need mu0 <= l0")
+    for unit in (z_scale, y_scale):  # a tensor unit stays on its device, unchecked
+        if not isinstance(unit, Tensor) and not unit > 0.0:
+            raise ValueError("the distance units must be positive")
     partner = torch.randperm(z.shape[0], generator=generator, device="cpu").to(z.device)
-    dz = torch.linalg.vector_norm(z - z[partner], dim=-1)
-    dy = torch.linalg.vector_norm(y - y[partner], dim=-1)
-    lower = torch.relu(mu0 * dy - dz) ** 2 * (dy > nuisance_scale)
+    dz = torch.linalg.vector_norm(z - z[partner], dim=-1) / z_scale
+    dy_raw = torch.linalg.vector_norm(y - y[partner], dim=-1)
+    dy = dy_raw / y_scale
+    lower = torch.relu(mu0 * dy - dz) ** 2 * (dy_raw > nuisance_scale)
     upper = torch.relu(dz - l0 * dy) ** 2
     loss: Tensor = (lower + upper).mean()
     return loss
+
+
+def task_distance_scale(task_states: Sequence[npt.ArrayLike]) -> float:
+    """M3 unit of the task-state distance: the root-mean-square distance between two
+    independent draws of the task state, ``r_y = sqrt(2 tr Cov(y))``, over the rows of all
+    ``task_states`` arrays (one per episode). Exact; reads no frames.
+    """
+    count = 0
+    total: npt.NDArray[np.float64] | None = None
+    squares: npt.NDArray[np.float64] | None = None
+    for rows in task_states:
+        values = np.asarray(rows, dtype=np.float64)
+        values = values.reshape(values.shape[0], -1)
+        if values.shape[0] == 0:
+            continue
+        sums, sq = values.sum(axis=0), np.square(values).sum(axis=0)
+        total = sums if total is None else total + sums
+        squares = sq if squares is None else squares + sq
+        count += int(values.shape[0])
+    if count < 2 or total is None or squares is None:
+        raise ValueError("need at least two task states")
+    mean = total / count
+    variance = np.maximum(squares / count - np.square(mean), 0.0)
+    scale = math.sqrt(2.0 * float(variance.sum()))
+    if not scale > 0.0:
+        raise ValueError("the task states do not vary: Eq. (30) has no unit")
+    return scale
 
 
 def innovation_scale(chunk: Tensor, a_bar: Tensor, *, floor: float = 1e-3) -> Tensor:

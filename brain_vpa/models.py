@@ -10,6 +10,8 @@ of 1073; K1 narrows it slightly), selector 0.79M.
 
 from __future__ import annotations
 
+import dataclasses
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -30,7 +32,16 @@ from .diencephalon.thalamus.encoder import (
     load_backbone_weights,
 )
 
-__all__ = ["TINY_MODEL", "ActOutput", "ModelConfig", "SubcorticalModels", "count_parameters"]
+__all__ = [
+    "LEGACY_ROUTING",
+    "ROUTING_KEYS",
+    "TINY_MODEL",
+    "ActOutput",
+    "ModelConfig",
+    "SubcorticalModels",
+    "checkpoint_routing",
+    "count_parameters",
+]
 
 
 def count_parameters(module: nn.Module, *, trainable_only: bool = False) -> int:
@@ -51,7 +62,12 @@ class ModelConfig:
         selector_hidden: hidden width of the selector.
         lora_rank: rank of skill-gated adapters.
         k1: route the efference copy and measured velocity to ``P_omega`` only (Section 3.3.3).
-        k2: train and run the solver on innovation-normalised targets.
+        k2: train and run the solver on innovation-normalised targets (remedy K2). Off by
+            default, kept as the A7 ablation arm: the decode ``A = 1 a_bar^T + s_Delta Delta``
+            passes the previous command to the output with unit gain, and under K1 the solver
+            sees ``a_bar`` only through ``z_hat``. Where ``z_hat`` does not reveal ``a_bar``,
+            the closed loop integrates the predicted innovations and the swap sensitivity of
+            Hypothesis 4 stays at one by construction (``docs/DECISIONS.md``, N1).
         nu: prediction stride of ``P_omega`` in decisions (5 decisions are 0.1 s at 50 Hz).
     """
 
@@ -68,7 +84,7 @@ class ModelConfig:
     selector_hidden: int = 512
     lora_rank: int = 8
     k1: bool = True
-    k2: bool = True
+    k2: bool = False
     nu: int = 5
 
     def __post_init__(self) -> None:
@@ -80,6 +96,11 @@ class ModelConfig:
         if self.encoder_depth is not None:
             return self.encoder_depth
         return 6 if self.encoder == "reference" else 12
+
+    def with_routing(self, routing: Mapping[str, bool]) -> ModelConfig:
+        """This configuration with the routing switches of a checkpoint
+        (:func:`checkpoint_routing`)."""
+        return dataclasses.replace(self, k1=bool(routing["k1"]), k2=bool(routing["k2"]))
 
 
 #: Overrides that shrink the model to a few tens of thousands of parameters, for smoke tests
@@ -93,6 +114,23 @@ TINY_MODEL: dict[str, Any] = {
     "solver_depth": 1,
     "selector_hidden": 32,
 }
+
+#: Solver routing switches that change what a checkpoint's weights mean without changing
+#: their shapes (K2), or that change the conditioning width (K1).
+ROUTING_KEYS: tuple[str, ...] = ("k1", "k2")
+#: Routing of checkpoints written before they carried a record: the defaults of that time.
+LEGACY_ROUTING: dict[str, bool] = {"k1": True, "k2": True}
+
+
+def checkpoint_routing(payload: Mapping[str, Any]) -> dict[str, bool]:
+    """The routing switches (``k1``, ``k2``) a checkpoint was trained with.
+
+    A checkpoint without a record predates it and was trained with :data:`LEGACY_ROUTING`.
+    """
+    record = payload.get("routing")
+    if record is None:
+        return dict(LEGACY_ROUTING)
+    return {key: bool(record[key]) for key in ROUTING_KEYS}
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -266,16 +304,39 @@ class SubcorticalModels(nn.Module):
         return ActOutput(u, logits[0], z_hat[0], sigma, chunk[0])
 
     # -- checkpoints -----------------------------------------------------------
+    @property
+    def routing(self) -> dict[str, bool]:
+        """The routing switches these models are built with (see :data:`ROUTING_KEYS`)."""
+        return {key: bool(getattr(self.cfg, key)) for key in ROUTING_KEYS}
+
     def checkpoint(self) -> dict[str, Any]:
         return {
             "state": self.state_dict(),
             "n_primitives": self.n_primitives,
             "n_base": self.n_base,
             "spec_name": self.spec.name,
+            "routing": self.routing,
         }
 
-    def load_checkpoint(self, payload: dict[str, Any]) -> None:
-        """Restore weights, growing the vocabulary first if the checkpoint has more primitives."""
+    def load_checkpoint(self, payload: dict[str, Any], *, check_routing: bool = True) -> None:
+        """Restore weights, growing the vocabulary first if the checkpoint has more primitives.
+
+        Args:
+            payload: a dictionary written by :meth:`checkpoint`.
+            check_routing: refuse a checkpoint trained with other routing switches. Under K2
+                the solver's output is an innovation and under no K2 a chunk, with the same
+                shapes, so a mismatch would load and run without error and act wrongly. Only a
+                caller that retrains the solver (Stage 2 from a Stage 1 checkpoint) skips it.
+        """
+        if check_routing:
+            trained, built = checkpoint_routing(payload), self.routing
+            if trained != built:
+                wanted = ", ".join(f"model.{k}: {str(v).lower()}" for k, v in trained.items())
+                have = ", ".join(f"model.{k}: {str(v).lower()}" for k, v in built.items())
+                raise ValueError(
+                    f"the checkpoint was trained with {wanted}, but these models are built with "
+                    f"{have}; build them with the checkpoint's switches"
+                )
         while self.n_primitives < int(payload["n_primitives"]):
             self.add_primitive()
         self.load_state_dict(payload["state"])

@@ -12,6 +12,9 @@ raised when the ladder starts a cortical replan (level L3), when the D-bus asks 
 one after a stale or expired plan (J4), or when the cortical link expires. A stall first tries
 shield-local recovery (L1) and basal-ganglia re-selection or a consolidated rule (L2), so a
 rule that handles an anomaly keeps the cortex asleep, which is what Hypothesis 5 measures.
+A lasting condition (UNCERTAINTY, NOVEL) escalates once per contiguous episode, whether it
+arrives as a hard cause or as the dominant term of an LC-NE wake; a stall that outlasts it
+still escalates through the dwell and stall budgets (Proposition 10).
 """
 
 from __future__ import annotations
@@ -34,6 +37,7 @@ from ..basal_ganglia.escalation import (
 )
 from ..basal_ganglia.milestone_fsm import MilestoneFSM, ProgressTracker, default_threshold
 from ..brainstem.lc_ne import LcNeConfig, SolverNoise, surprise
+from ..cerebellum.forward import filter_step
 from ..contracts.buses import BusSet, LatestValue, RaiseStatus, Resolution, SpscRing
 from ..contracts.packets import (
     EnergyThermalState,
@@ -59,6 +63,11 @@ from ..embodiments.quadrotor import Embodiment
 from ..models import SubcorticalModels
 
 __all__ = ["DecisionReport", "DecisionTrace", "FastLoop", "FastLoopConfig", "FastLoopPorts"]
+
+#: Causes that describe a lasting condition (filtered dispersion above ``sigma_crit``, a novel
+#: observation). One escalation per contiguous episode of the condition: the cause re-arms
+#: when the condition clears (``sigma_bar < sigma_crit``, ``o_t <= 1``).
+_EPISODIC_CAUSES = frozenset({InterruptCause.UNCERTAINTY, InterruptCause.NOVEL})
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -223,6 +232,9 @@ class FastLoop:
         self._pending_cause: InterruptCause | None = None
         self._stalled_u: int | None = None
         self._backoffs = 0
+        # Conditions that have escalated the ladder and have not cleared since (see
+        # ``_EPISODIC_CAUSES``).
+        self._reported: set[InterruptCause] = set()
         self._empty_summary = ShieldConstraintSummary(
             barrier_points_body_m=np.zeros((0, 3), dtype=np.float32),
             free_range_m=np.zeros(spec.n_sectors, dtype=np.float32),
@@ -434,9 +446,7 @@ class FastLoop:
                 forced_u=forced,
             )
             u = out.u
-            self._sigma_bar = max(
-                out.sigma, (1.0 - cfg.alpha_sigma) * self._sigma_bar + cfg.alpha_sigma * out.sigma
-            )
+            self._sigma_bar = filter_step(self._sigma_bar, out.sigma, cfg.alpha_sigma)
             chunk = np.clip(np.nan_to_num(out.chunk.double().numpy()), -1.0e4, 1.0e4)
         self._sigma_hist.append(self._sigma_bar)
         self._buses.x.publish(
@@ -452,9 +462,20 @@ class FastLoop:
 
         # Lines 15-18: surprise, causes, escalation, interrupts.
         self._sigma_run = self._sigma_run + 1 if self._sigma_bar >= cfg.sigma_crit else 0
-        if hard is None and self._sigma_run >= cfg.sustain:
+        # A condition that has escalated the ladder stays reported until it clears, so that a
+        # persistent condition wakes the cortex once and not again after every progress event.
+        if self._sigma_run == 0:
+            self._reported.discard(InterruptCause.UNCERTAINTY)
+        if not self._ood.elevated:
+            self._reported.discard(InterruptCause.NOVEL)
+        reported = self._reported
+        if (
+            hard is None
+            and self._sigma_run >= cfg.sustain
+            and InterruptCause.UNCERTAINTY not in reported
+        ):
             hard = InterruptCause.UNCERTAINTY
-        if hard is None and self._ood.novel:
+        if hard is None and self._ood.novel and InterruptCause.NOVEL not in reported:
             hard = InterruptCause.NOVEL
         if hard is None and settings.budget_infeasible:
             hard = InterruptCause.BUDGET
@@ -471,9 +492,12 @@ class FastLoop:
         )
         raised: InterruptCause | None = None
         if fsm is not None and active:
-            cause = hard if hard is not None else (score.dominant if score.wake else None)
+            woken = score.wake and score.dominant not in reported
+            cause = hard if hard is not None else (score.dominant if woken else None)
             if cause is not None and self._ladder.level < Level.L3:
                 self._cause = cause
+                if cause in _EPISODIC_CAUSES:
+                    reported.add(cause)
                 if at_least is None:
                     rule_ready = (
                         self._rules is not None

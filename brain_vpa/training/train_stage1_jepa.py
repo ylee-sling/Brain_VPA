@@ -5,12 +5,16 @@
 Objective per batch:
 
     L = lambda_pred * L_pred + lambda_v * v(Z) + lambda_c * c_x(Z)
-        + lambda_reg * L_reg (Eq. 30, if task states are present)
+        + lambda_reg * L_reg (Eq. 30, if task states are present; targets in M3 units)
         + lambda_aux * L_K4  (shield-geometry heads, if geometry is present)
 
 ``L_pred`` regresses every forward head on the stop-gradient latent of the momentum target
 encoder at ``t + nu``. The covariance term is the unbiased split-batch estimator by default
-(Propositions 6-7); ``vicreg.mode`` selects the queue or the grouped variant.
+(Propositions 6-7); ``vicreg.mode`` selects the queue or the grouped variant. The targets
+``mu0 <= L0`` of Eq. (30) are given in the units of M3, ``sqrt(2 d) gamma_bar / r_y`` (running
+latent scale over the task-state spread of the data), so that the regulariser shapes the
+ratio of latent to task distances without opposing the scale VICReg sets
+(``bilipschitz_units: raw`` restores the units of ``z`` and ``y``).
 
 Launch (after mounting episodes in the format of ``brain_vpa.training.data``)::
 
@@ -25,6 +29,7 @@ checkpoint Stage 2 and the runtime load) and, with held-out episodes, ``best.pt`
 from __future__ import annotations
 
 import copy
+import math
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -49,7 +54,7 @@ from .common import (
     resume,
 )
 from .data import Batch, EpisodeSet
-from .losses import bilipschitz_loss
+from .losses import bilipschitz_loss, task_distance_scale
 from .vicreg import LatentQueue, effective_rank, regulariser
 
 __all__ = ["GeometryHead", "Stage1Terms", "Stage1Trainer", "main"]
@@ -118,10 +123,45 @@ class Stage1Trainer(TrainerCore):
         # Running latent scale gamma_bar (sets tau*); float64 on the device, so that updating
         # it never waits for the GPU.
         self._scale: Tensor | None = None
+        # Task-state spread r_y of the training data (M3 unit of Eq. 30), set by
+        # prepare_bilipschitz; a continuation keeps its own.
+        self._task_scale: float | None = None
 
     @property
     def scale_ema(self) -> float | None:
         return None if self._scale is None else float(self._scale)
+
+    @property
+    def task_scale(self) -> float | None:
+        """``r_y``, the unit of the task-state distance in Eq. (30) (``"scaled"`` units)."""
+        return self._task_scale
+
+    def prepare_bilipschitz(self, data: EpisodeSet) -> float | None:
+        """M3: measure the task-state spread ``r_y`` on the training episodes, once (a resumed
+        run keeps the value it started with). ``None`` if Eq. (30) is not in use or its
+        targets are in raw units."""
+        cfg = self.cfg
+        if cfg.bilipschitz_units != "scaled" or cfg.lambda_reg <= 0.0 or not data.has_task_state:
+            return None
+        if self._task_scale is None:
+            states = [e.task_state for e in data.episodes if e.task_state is not None]
+            self._task_scale = task_distance_scale(states)
+        return self._task_scale
+
+    def _bilipschitz_units(self, z: Tensor, y: Tensor) -> tuple[Tensor | float, Tensor | float]:
+        """``(z_scale, y_scale)`` of :func:`bilipschitz_loss`: ``sqrt(2 d) gamma_bar`` and
+        ``r_y`` in scaled units. Before the first step ``gamma_bar`` is the batch's own scale;
+        before :meth:`prepare_bilipschitz` has run, ``r_y`` is the batch's own spread."""
+        if self.cfg.bilipschitz_units == "raw":
+            return 1.0, 1.0
+        latent = z.detach()
+        gamma = latent.std(dim=0).mean() if self._scale is None else self._scale.to(latent)
+        z_scale = math.sqrt(2.0 * latent.shape[-1]) * gamma.clamp_min(1e-6)
+        if self._task_scale is not None:
+            return z_scale, self._task_scale
+        rows = y.detach()
+        spread = rows.var(dim=0, unbiased=False).sum().mul(2.0).sqrt().clamp_min(1e-6)
+        return z_scale, spread  # stays on the device: no host sync inside the step
 
     def losses(
         self,
@@ -162,6 +202,7 @@ class Stage1Trainer(TrainerCore):
             + cfg.vicreg.lambda_c * out["covariance"]
         )
         if batch.task_state is not None and cfg.lambda_reg > 0.0:
+            z_scale, y_scale = self._bilipschitz_units(z, batch.task_state)
             out["bilipschitz"] = bilipschitz_loss(
                 z,
                 batch.task_state,
@@ -169,6 +210,8 @@ class Stage1Trainer(TrainerCore):
                 l0=cfg.l0,
                 nuisance_scale=cfg.nuisance_scale,
                 generator=stream,
+                z_scale=z_scale,
+                y_scale=y_scale,
             )
             total = total + cfg.lambda_reg * out["bilipschitz"]
         if batch.geometry is not None and cfg.lambda_aux > 0.0:
@@ -250,6 +293,7 @@ class Stage1Trainer(TrainerCore):
             "geometry_head": self.geometry.state_dict(),
             "queue": None if self.queue is None else self.queue.state_dict(),
             "scale_ema": self.scale_ema,
+            "task_scale": self._task_scale,
         }
 
     def _load_extra_state(self, state: dict[str, Any]) -> None:
@@ -265,6 +309,8 @@ class Stage1Trainer(TrainerCore):
             if scale is None
             else torch.tensor(float(scale), dtype=torch.float64, device=self.device)
         )
+        task_scale = state.get("task_scale")  # absent in states written before M3 units
+        self._task_scale = None if task_scale is None else float(task_scale)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -288,12 +334,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     state = resolve_resume(args.resume, args.out, trainer.kind)
     if state is not None:
         resume(trainer, state, args.out)
+    task_scale = trainer.prepare_bilipschitz(data.train.episode_set)
     dump_config(cfg, args.out / "config.json")
     floor_note = "split-batch estimator" if cfg.vicreg.mode == "split" else cfg.vicreg.mode
     print(
         f"stage 1: batch {cfg.optim.batch_size}, d = {spec.d_latent}, covariance term: "
         f"{floor_note}, device {device}"
     )
+    if task_scale is not None:
+        print(
+            f"bi-Lipschitz targets in M3 units: mu0 {cfg.mu0}, L0 {cfg.l0} times "
+            f"sqrt(2 d) gamma_bar / r_y, r_y = {task_scale:.4g}"
+        )
     for line in data.lines:
         print(line)
     fit(

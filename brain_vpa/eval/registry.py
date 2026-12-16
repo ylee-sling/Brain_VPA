@@ -295,10 +295,9 @@ FAMILIES: dict[str, Family] = {
     )
 }
 
-_REMEDIES_OFF: dict[str, Any] = {
-    "model.k1": False,
-    "model.k2": False,
-}
+#: Model switches of the remedies that are switches (K1, K2). Every A7 arm sets both
+#: explicitly, so that an arm means the same whatever the defaults are.
+_REMEDY_SWITCHES: tuple[str, ...] = ("k1", "k2")
 _TRAIN_OFF: dict[str, Any] = {
     "stage1.lambda_aux": 0.0,
     "stage2.lambda_swap": 0.0,
@@ -310,7 +309,7 @@ _K3_COLLECTION_OFF: dict[str, Any] = {"perturbation.bound": []}
 def _a7(name: str, label: str, keep: Iterable[str]) -> Arm:
     """A7 arm that keeps the remedies in ``keep`` and switches the others off."""
     kept = set(keep)
-    stack = {k: v for k, v in _REMEDIES_OFF.items() if k.split(".")[1].upper() not in kept}
+    stack: dict[str, Any] = {f"model.{k}": k.upper() in kept for k in _REMEDY_SWITCHES}
     training = {}
     if "K3" not in kept:
         training["stage2.lambda_swap"] = 0.0

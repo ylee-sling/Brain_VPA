@@ -34,7 +34,7 @@ and read data sets larger than host RAM. `brain-vpa-eval` runs the paired ablati
 | | State |
 |---|---|
 | Code for all eight parts, three buses, training, calibration, consolidation, runtime | complete, no stubs |
-| Tests | 366 passing (`pytest`), strict `mypy`, `ruff` |
+| Tests | 379 passing (`pytest`), strict `mypy`, `ruff` |
 | Trained weights | **none**: nothing has been trained beyond one-step smoke runs on synthetic data |
 | Closed-loop results, latency, power, memory on a Jetson | **not measured**: budget figures below are analytic or planning values |
 | Plant | kinematic mock quadrotor (Stage S0); PX4 SITL adapter (MAVLink offboard), tested against a built-in fake PX4, not yet against a PX4 binary; the C++ reflex tier is Stage S1 work |
@@ -131,7 +131,7 @@ python -m pip install -e ".[px4]"          # optional: PX4 SITL adapter (pymavli
 ## Verification
 
 ```bash
-pytest                                     # 366 tests: gates P1-P10, L1, C1, V1-V5, PX4 adapter, eval and DAgger, training infrastructure, smoke runs
+pytest                                     # 379 tests: gates P1-P10, L1, C1, V1-V5, PX4 adapter, eval and DAgger, training infrastructure, closed loop, smoke runs
 mypy                                       # strict typing of brain_vpa/
 ruff check brain_vpa tests && ruff format --check brain_vpa tests
 python -m brain_vpa.verification.report    # parameter counts, traffic, memory plans, source scans, harness checks
@@ -279,7 +279,8 @@ brain-vpa-train-stage1 --config configs/train_stage1.yaml \
     --data /data/brain_vpa/stage1 --out runs/stage1 --device cuda
 
 # Stage 2: selector and flow-matching solver on the frozen first stage
-#   K1 routing, K2 innovation targets, K3 L_swap (Eq. 33), K5 L_FEL (Eq. 34)
+#   K1 routing, K3 L_swap (Eq. 33), K5 L_FEL (Eq. 34); K2 innovation targets is the
+#   A7 ablation (model.k2: true), off by default (docs/DECISIONS.md N1)
 brain-vpa-train-stage2 --config configs/train_stage2.yaml \
     --stage1 runs/stage1/best.pt --data /data/brain_vpa/stage2 --out runs/stage2 --device cuda
 
