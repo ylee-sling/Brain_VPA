@@ -70,3 +70,4 @@ stack_overrides:
 runtime:
   preconditions: true
   precondition_radius_m: 0.5
+calibration: null           # brain-vpa-calibrate output dir (or its YAML), as brain-vpa-run applies it

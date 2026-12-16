@@ -45,6 +45,7 @@ from ..cortex.planner import MockCortex, Planner
 from ..cortex.text import HashTextEncoder, TextEncoder
 from ..diencephalon.hypothalamus.governor import Governor
 from ..diencephalon.hypothalamus.profiles import planning_profiles
+from ..diencephalon.thalamus.ood import OodMonitor
 from ..embodiments.quadrotor import MockQuadConfig, MockQuadrotor, Plant, QuadrotorEmbodiment
 from ..models import SubcorticalModels
 from ..numerics import KnnScore
@@ -247,12 +248,15 @@ def mission_stack(
     clock: ManualClock | None = None,
     text: TextEncoder | None = None,
     support: LatentSupport | None = None,
+    ood: OodMonitor | None = None,
     device: DeviceProfile = ORIN_NANO_SUPER_8GB,
     base_latency_us: int = 100_000,
 ) -> Stack:
     """Assemble the stack of one mission with an arm's runtime options.
 
-    ``support`` is required when the options use the latent support (A10).
+    ``support`` is required when the options use the latent support (A10). ``ood`` is the
+    thalamic OOD monitor (G2) of the mission, a fresh one per mission (it counts
+    consecutive novel decisions); without it the OOD score is 0.
     """
     opts = options if options is not None else RuntimeOptions()
     if opts.needs_support and support is None:
@@ -262,6 +266,7 @@ def mission_stack(
         plant,
         clock=clock,
         models=models,
+        ood=ood,
         admissibility=support if opts.admissibility else None,
         shield_mode=opts.shield,
         attenuation=opts.attenuation,

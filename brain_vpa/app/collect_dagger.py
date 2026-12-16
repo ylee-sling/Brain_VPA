@@ -9,7 +9,7 @@ Iteration 0, random weights, the expert drives (``beta = 1``)::
 Later iterations with a trained checkpoint, the learner drives (``beta = 0``), the expert labels::
 
     brain-vpa-collect --out data/dagger --episodes 64 --tag it1 --beta 0 \\
-        --checkpoint runs/stage2/models.pt --no-bootstrap
+        --checkpoint runs/stage2/best.pt --calibration runs/calibration --no-bootstrap
 
 The shards land next to the earlier ones, so the training set aggregates across iterations.
 Pass the directory to ``brain-vpa-train-stage1`` and ``brain-vpa-train-stage2`` as ``--data``.
@@ -52,6 +52,12 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--seed-base", type=int, help="override the first scenario seed")
     parser.add_argument("--plant", choices=("mock", "px4_loopback"), help="override plant")
     parser.add_argument("--checkpoint", type=Path, help="fast-loop models.pt")
+    parser.add_argument(
+        "--calibration",
+        type=Path,
+        help="directory written by brain-vpa-calibrate (or its calibration.yaml), as for "
+        "brain-vpa-run",
+    )
     parser.add_argument("--tiny", action="store_true", help="tiny random models (smoke runs)")
     parser.add_argument(
         "--bootstrap",
@@ -73,6 +79,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         changes["seed_base"] = args.seed_base
     if args.beta is not None:
         changes["mixing"] = dataclasses.replace(cfg.mixing, beta=args.beta)
+    if args.calibration is not None:
+        changes["calibration"] = str(args.calibration)
     if args.bootstrap is True:
         changes["stack_overrides"] = {**cfg.stack_overrides, **BOOTSTRAP_STACK}
         changes["runtime"] = {**cfg.runtime, **BOOTSTRAP_RUNTIME}

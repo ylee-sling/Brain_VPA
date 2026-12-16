@@ -238,6 +238,7 @@ def build_report(result: EvalResult, *, confidence: float = 0.95) -> dict[str, A
             "episodes": [e.export() for item in result.arms for e in result.episodes[item.arm_id]],
             "stack_overrides": cfg.stack_overrides,
             "runtime": cfg.runtime,
+            "calibration": result.calibration,
         }
     )
     return report
