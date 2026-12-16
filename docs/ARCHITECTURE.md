@@ -34,9 +34,12 @@ brain_vpa/
   runtime/              L3  reflex_loop.py, fast_loop.py, governor_loop.py, cortex_link.py,
                             lockstep.py
   drivers/              L3  mavlink_udp.py (I/O thread of the PX4 link), fake_px4_udp.py
-  training/             L3  vicreg.py, losses.py, data.py, common.py, train_stage1_jepa.py,
-                            train_stage2_flow.py, calibrate.py
-  app/                  L4  assembly.py (composition root), run_brain_vpa.py, run_px4_sitl.py,
+  training/             L3  vicreg.py, losses.py, data.py, shards.py (memory-mapped episode
+                            cache), loader.py (split, step-indexed batches, prefetching
+                            loader), common.py (configs, resume, fit loop),
+                            train_stage1_jepa.py, train_stage2_flow.py, calibrate.py
+  app/                  L4  assembly.py (composition root), calibration.py (one meaning of
+                            --calibration), run_brain_vpa.py, run_px4_sitl.py,
                             consolidate.py, collect_dagger.py, run_eval.py
   eval/                 L4  stats.py, scenarios.py, registry.py (Table 6), missions.py,
                             runner.py, report.py, recorder.py, dagger.py, baselines.py;

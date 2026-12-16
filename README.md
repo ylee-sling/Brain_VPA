@@ -26,14 +26,15 @@ every equation and bound; the code cites them by number.
 
 ## Status
 
-The repository is **pre-training ready**. Milestones M1-M8 are implemented, typed and tested.
+The repository is **pre-training ready**. Milestones M1-M9 are implemented, typed and tested.
 `brain-vpa-collect` writes DAgger episodes in the training format, and the training commands
-below launch as written on them. `brain-vpa-eval` runs the paired ablations of Table 6.
+below launch as written on them, resume after an interruption, validate on held-out episodes
+and read data sets larger than host RAM. `brain-vpa-eval` runs the paired ablations of Table 6.
 
 | | State |
 |---|---|
 | Code for all eight parts, three buses, training, calibration, consolidation, runtime | complete, no stubs |
-| Tests | 349 passing (`pytest`), strict `mypy`, `ruff` |
+| Tests | 366 passing (`pytest`), strict `mypy`, `ruff` |
 | Trained weights | **none**: nothing has been trained beyond one-step smoke runs on synthetic data |
 | Closed-loop results, latency, power, memory on a Jetson | **not measured**: budget figures below are analytic or planning values |
 | Plant | kinematic mock quadrotor (Stage S0); PX4 SITL adapter (MAVLink offboard), tested against a built-in fake PX4, not yet against a PX4 binary; the C++ reflex tier is Stage S1 work |
@@ -130,7 +131,7 @@ python -m pip install -e ".[px4]"          # optional: PX4 SITL adapter (pymavli
 ## Verification
 
 ```bash
-pytest                                     # 349 tests: gates P1-P10, L1, C1, V1-V5, PX4 adapter, eval and DAgger, smoke runs
+pytest                                     # 366 tests: gates P1-P10, L1, C1, V1-V5, PX4 adapter, eval and DAgger, training infrastructure, smoke runs
 mypy                                       # strict typing of brain_vpa/
 ruff check brain_vpa tests && ruff format --check brain_vpa tests
 python -m brain_vpa.verification.report    # parameter counts, traffic, memory plans, source scans, harness checks
@@ -148,9 +149,10 @@ What the tests cover, by milestone:
 | `tests/test_m6_training_app.py` | 15 | Props. 6-7, Eq. 30, K1-K5, delay identification, one-step Stage 1, Stage 2, calibration, runtime and consolidation |
 | `tests/test_px4_adapter.py` | 35 | PX4 adapter: frames, MAVLink codec, offboard bring-up, one setpoint per executor command, hover and land fallbacks, take-over, envelope keeps the shield's constraints, full stack with cortex loss, UDP, launcher |
 | `tests/test_m8_eval_dagger.py` | 26 | Wilson, McNemar, Holm, sign test and sample size against closed forms and the paper's own numbers; Table 6 coverage and override isolation; probe transparency; hot paths never wait on a stalled recorder; DAgger shards on the mock and through the PX4 adapter, then one step of Stage 1 and Stage 2; paired runner determinism; report |
+| `tests/test_m9_training_hardening.py` | 17 | Resume bit-identical to the uninterrupted run (both stages, VICReg queue, workers, log trimming, foreign states refused); validation without side effects and `best.pt`; identical batches in RAM, through the memory-mapped cache and in forked and spawned workers; anonymous memory flat against the in-RAM loader; NaN guard; one calibration for run, eval and collect; losses on fake CUDA tensors; host reads through `.cpu()` |
 
-The source scan asserts that the reflex and fast paths contain no lock, wait or sleep and that no
-brain region imports another. The paper's own script can be run next to the test suite:
+The source scan asserts that the reflex and fast paths contain no lock, wait or sleep, that no
+brain region imports another, and that training code reads device tensors only through `.cpu()`. The paper's own script can be run next to the test suite:
 `python verify_brain_vpa.py` (from the arXiv ancillary files).
 
 A dry run of the whole closed loop on the mock plant needs no weights:
@@ -195,7 +197,7 @@ shield's geometry is kept (K4).
 brain-vpa-collect --config configs/dagger.yaml --out /data/brain_vpa/dagger --episodes 64 --tag it0
 # Iteration k: trained weights, the learner drives, the expert labels
 brain-vpa-collect --out /data/brain_vpa/dagger --episodes 64 --tag it1 --beta 0 \
-    --checkpoint runs/stage2/models.pt --no-bootstrap
+    --checkpoint runs/stage2/best.pt --calibration runs/calibration --no-bootstrap
 # The same through the PX4 adapter and link, against the built-in fake PX4 (lockstep)
 brain-vpa-collect --out /data/brain_vpa/dagger-px4 --episodes 8 --plant px4_loopback --tiny
 ```
@@ -217,7 +219,7 @@ the exact sign test for continuous metrics, and Holm's correction over the prima
 ```bash
 brain-vpa-eval --list                                         # all arms of A1-A10, what each needs
 brain-vpa-eval --out runs/eval --arms A2.none,A2.shield,A2.attenuation,A2.both \
-    --episodes 180 --checkpoint runs/stage2/models.pt
+    --episodes 180 --checkpoint runs/stage2/best.pt --calibration runs/calibration --no-bootstrap
 brain-vpa-eval --out runs/eval-s0 --tiny --policy expert --bootstrap --episodes 10   # S0 dry run
 ```
 
@@ -227,6 +229,13 @@ calibration, the sleep-cycle protocol, the target hardware, or a switch this rel
 have are declared as such. The runner refuses them with the reason instead of faking them.
 With random weights, `--policy expert` lets the privileged expert stand in for a trained
 cerebellum, so that the safety, cortical and allostatic arms can be dry-run in Stage S0.
+
+`--calibration` means the same to `brain-vpa-run`, `brain-vpa-eval` and `brain-vpa-collect`: the
+directory written by `brain-vpa-calibrate` (or its `calibration.yaml`). Its thresholds override
+the stack of every arm or mission; its OOD bank gives each mission a fresh thalamic monitor;
+its support bank serves the arms that use a latent support (A10). A5's `tau*` arms keep the
+variance-scaled threshold by definition, and `stack_overrides` (the bootstrap among them) still
+apply after the calibration, so pass `--no-bootstrap` with trained weights.
 
 ## Training
 
@@ -250,6 +259,17 @@ One episode is one `.npz` file. Frames are consecutive decisions at the decision
 Optional arrays switch the corresponding loss on. `brain_vpa/training/data.py` documents and
 validates the format; `write_synthetic_dataset` writes a random data set in the same layout.
 
+The trainers never decompress the whole directory into RAM. On first use they write a
+memory-mapped cache of it (`DATA/.brain_vpa_cache`, or `--cache-dir` on a local NVMe disk). The
+cache holds one raw file per array, about 80 KB of disk per frame, and frames are read from it
+on demand. Shards added later, such as a new DAgger iteration, are appended on the next launch;
+a changed or removed shard rebuilds the cache. Data-loader workers assemble batches from it,
+`--num-workers` of them (default 0 on the CPU, up to 8 on CUDA), with pinned memory on CUDA.
+They start from a fork server, so they never inherit the trainer's threads or CUDA context.
+A script that trains through the Python API with workers therefore needs the usual
+`if __name__ == "__main__":` guard (workers re-import the main module); the console scripts
+have it, and `loader.start_method: fork` is the escape hatch.
+
 ### 2. Launch
 
 ```bash
@@ -261,17 +281,17 @@ brain-vpa-train-stage1 --config configs/train_stage1.yaml \
 # Stage 2: selector and flow-matching solver on the frozen first stage
 #   K1 routing, K2 innovation targets, K3 L_swap (Eq. 33), K5 L_FEL (Eq. 34)
 brain-vpa-train-stage2 --config configs/train_stage2.yaml \
-    --stage1 runs/stage1/models.pt --data /data/brain_vpa/stage2 --out runs/stage2 --device cuda
+    --stage1 runs/stage1/best.pt --data /data/brain_vpa/stage2 --out runs/stage2 --device cuda
 
 # Calibration on held-out data from the domain the stack will run in
 #   conformal gate threshold (Lemma 1), dispersion thresholds, k-NN banks,
 #   plant delays T_dead and T_lag from a logged step response, latency profile
-brain-vpa-calibrate --checkpoint runs/stage2/models.pt --data /data/brain_vpa/val \
+brain-vpa-calibrate --checkpoint runs/stage2/best.pt --data /data/brain_vpa/cal \
     --out runs/calibration --delay-log logs/step_response.npz --profile-latency 200
 
 # Closed loop with the trained weights and a local planner on the loopback interface
 brain-vpa-run --config configs/quadrotor_px4_sitl.yaml \
-    --checkpoint runs/stage2/models.pt --calibration runs/calibration \
+    --checkpoint runs/stage2/best.pt --calibration runs/calibration \
     --cortex server --cortex-url http://127.0.0.1:8080 \
     --store runs/episodes --registry runs/registry
 
@@ -280,9 +300,28 @@ brain-vpa-consolidate --config configs/quadrotor_px4_sitl.yaml --consolidation c
     --store runs/episodes --registry runs/registry --checkpoint runs/stage2/models.pt
 ```
 
-Each training command writes `models.pt` (the checkpoint the next stage and the runtime load),
-its training state, `config.json` and `train.jsonl`. To check a machine before committing GPU
-time, add `--synthetic --tiny --max-steps 1`.
+Each training command writes into `--out`:
+
+| File | Content |
+|---|---|
+| `models.pt` | deployable weights of the latest save (the next stage and the runtime load it) |
+| `best.pt`, `best.json` | deployable weights at the best `validation.metric` so far (default `total`; `rank` and `selector_acc` are maximised) |
+| `stage1.pt` / `stage2.pt` | complete training state of the latest save: weights, optimiser, step, every random stream, EMA target, VICReg queue, latent-scale EMA |
+| `checkpoints/stageN-*.pt` | the training state at every `save_every`, the last `keep_checkpoints` (3) kept |
+| `train.jsonl`, `config.json` | one line per logged step and per validation pass (`val_*`), the resolved configuration |
+
+`--resume auto` continues from `OUT/stageN.pt` if it exists and starts fresh otherwise, so one
+command line serves as both start and restart. `--resume FILE` continues from any state, such as
+an earlier `checkpoints/` entry after a divergence. On the CPU the continuation is bit-identical
+to an uninterrupted run; on CUDA it is exact up to the nondeterminism of the kernels. A
+non-finite loss stops the run before it overwrites a state.
+
+5 % of the episodes, chosen by a hash of the file name, are held out for validation, or
+`--val-data DIR` names them. Validation runs every 1000 steps and at the end, with fixed batches
+and noise, and changes nothing in the run. Stage 1 also reports the effective rank and the
+per-dimension scale of the held-out latents. Keep the calibration set separate from both.
+
+To check a machine before committing GPU time, add `--synthetic --tiny --max-steps 1`.
 
 Covariance-term variants for Stage 1 are selected with `vicreg.mode` in the YAML: `split`
 (default, unbiased for any batch size of at least four), `queue` (MoCo-style latent queue,
