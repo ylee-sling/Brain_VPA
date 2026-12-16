@@ -39,7 +39,8 @@ from ..cerebellum.forward import dispersion
 from ..models import TINY_MODEL, ModelConfig, SubcorticalModels
 from ..numerics import KnnScore
 from .common import resolve_spec
-from .data import EpisodeSet, load_episodes, synthetic_episodes
+from .data import EpisodeSet, synthetic_episodes
+from .shards import cached_episodes
 
 __all__ = [
     "DelayModel",
@@ -112,6 +113,12 @@ def identify_delay(
     return DelayModel(t_dead_us=n * dt_us, t_lag_us=t_lag_us, residual=residual)
 
 
+def _host(value: torch.Tensor) -> npt.NDArray[Any]:
+    """``value`` as a host array, from any device."""
+    out: npt.NDArray[Any] = value.detach().cpu().numpy()
+    return out
+
+
 @torch.no_grad()
 def gate_scores(
     models: SubcorticalModels,
@@ -127,16 +134,17 @@ def gate_scores(
     latents and the class tokens."""
     scores, sigmas, latents, tokens = [], [], [], []
     scale = float(models.latent_scale.item())
+    device = models.latent_scale.device
     stream = data.batches(batch_size, rng)
     for _ in range(batches):
-        batch = next(stream)
+        batch = next(stream).to(device)
         z, cls = models.encode(batch.views)
         z_goal, _ = models.encode(batch.views_goal)
         heads = models.predict(z, batch.u, batch.a_bar)
-        sigmas.append(dispersion(heads, scale).double().numpy())
-        latents.append(z.double().numpy())
-        tokens.append(cls.float().numpy())
-        scores.append(torch.linalg.vector_norm(z - z_goal, dim=-1).double().numpy())
+        sigmas.append(_host(dispersion(heads, scale).double()))
+        latents.append(_host(z.double()))
+        tokens.append(_host(cls.float()))
+        scores.append(_host(torch.linalg.vector_norm(z - z_goal, dim=-1).double()))
     return (
         np.concatenate(scores),
         np.concatenate(sigmas),
@@ -150,26 +158,36 @@ def profile_latency(models: SubcorticalModels, *, repeats: int, seed: int = 0) -
     for each ``(K, n_e)``: median and 99th percentile [us]. Run it on the target board in the
     power mode of interest; the numbers of a workstation say nothing about a Jetson."""
     spec = models.spec
-    generator = torch.Generator().manual_seed(seed)
-    views = torch.rand((1, spec.n_views, *spec.obs_shape), generator=generator)
-    state = torch.zeros(1, spec.d_state)
-    a_bar = torch.zeros(1, spec.d_action)
-    c_text = torch.zeros(1, spec.d_text)
-    noise = torch.randn((1, spec.horizon_knots, spec.d_action), generator=generator)
-    goal_feature = torch.zeros(1, spec.d_goal_feature) if spec.d_goal_feature else None
-    enabled = torch.ones(models.n_primitives, dtype=torch.bool)
+    device = models.latent_scale.device
+    generator = torch.Generator().manual_seed(seed)  # CPU stream: the same inputs on any device
+    views = torch.rand((1, spec.n_views, *spec.obs_shape), generator=generator).to(device)
+    state = torch.zeros(1, spec.d_state, device=device)
+    a_bar = torch.zeros(1, spec.d_action, device=device)
+    c_text = torch.zeros(1, spec.d_text, device=device)
+    noise = torch.randn((1, spec.horizon_knots, spec.d_action), generator=generator).to(device)
+    goal_feature = (
+        torch.zeros(1, spec.d_goal_feature, device=device) if spec.d_goal_feature else None
+    )
+    enabled = torch.ones(models.n_primitives, dtype=torch.bool, device=device)
+
+    def settle() -> None:  # CUDA launches are asynchronous: wait before reading the clock
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+
     out: dict[str, Any] = {}
     with torch.no_grad():
         for k in (1, 2):
             for n_e in sorted({min(3, spec.n_ensemble), spec.n_ensemble}):
                 samples = []
                 for _ in range(repeats):
+                    settle()
                     start = time.perf_counter_ns()
                     z, _ = models.encode(views)
                     models.act(
                         z, z, c_text, state, a_bar, noise,
                         enabled=enabled, goal_feature=goal_feature, euler_steps=k, n_active=n_e,
                     )  # fmt: skip
+                    settle()
                     samples.append((time.perf_counter_ns() - start) / 1_000.0)
                 out[f"K{k}_ne{n_e}"] = {
                     "median_us": round(float(np.median(samples))),
@@ -240,6 +258,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--delay-log", type=Path, help=".npz with t_us, command, response")
     parser.add_argument("--profile-latency", type=int, default=0, metavar="N")
     parser.add_argument("--embodiment", default="quadrotor_px4_sitl")
+    parser.add_argument("--device", default="cpu", help="torch device of the models")
+    parser.add_argument(
+        "--cache-dir",
+        type=Path,
+        help="memory-mapped cache of --data (default DATA/.brain_vpa_cache)",
+    )
     args = parser.parse_args(argv)
     args.out.mkdir(parents=True, exist_ok=True)
     spec = resolve_spec(args.embodiment)
@@ -248,7 +272,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.checkpoint is not None:
         payload: dict[str, Any] = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
         models.load_checkpoint(payload)
-    models.eval()
+    models.to(torch.device(args.device)).eval()
     summary: dict[str, Any] = {}
     if args.delay_log is not None:
         with np.load(args.delay_log) as log:
@@ -262,7 +286,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         episodes = (
             synthetic_episodes(spec, n_episodes=4, length=48, seed=1)
             if args.synthetic
-            else load_episodes(args.data)
+            else cached_episodes(args.data, spec, cache_dir=args.cache_dir, progress=print)
         )
         data = EpisodeSet(episodes, spec, nu=cfg.nu)
         overrides, arrays = calibrate_from_episodes(models, data, eps=args.eps)

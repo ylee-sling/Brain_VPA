@@ -57,7 +57,7 @@ scenario:
 stack_overrides: {}         # dotted StackConfig overrides for every arm
 runtime: {}                 # base RuntimeOptions for every arm (arms override fields)
 checkpoints: {}             # arm id -> models.pt; "*" for every arm without its own
-calibration: null           # calibration.yaml for calibration arms (A5.conformal)
+calibration: null           # brain-vpa-calibrate output dir (or its YAML), as brain-vpa-run applies it
 allow_untrained: false      # fly training / calibration arms without them (plumbing only)
 
 alpha: 0.05                 # family-wise error of the Holm-corrected primary family

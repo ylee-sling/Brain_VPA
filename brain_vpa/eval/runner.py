@@ -30,7 +30,8 @@ import numpy as np
 import numpy.typing as npt
 
 from ..app.assembly import Stack
-from ..config import StackConfig, load_yaml
+from ..app.calibration import load_calibration
+from ..config import StackConfig
 from ..contracts.packets import InterfaceSpec
 from ..cortex.text import HashTextEncoder
 from ..embodiments.quadrotor import MockQuadrotor
@@ -80,7 +81,11 @@ class EvalConfig:
         stack_overrides: dotted overrides applied to the stack of every arm.
         runtime: overrides of the base :class:`~brain_vpa.eval.registry.RuntimeOptions`.
         checkpoints: per arm, a ``models.pt``; ``"*"`` applies to every arm without one.
-        calibration: ``calibration.yaml`` merged into the stack of calibration arms.
+        calibration: directory written by ``brain-vpa-calibrate`` (or its
+            ``calibration.yaml``), applied as ``brain-vpa-run`` applies it: the thresholds
+            override the stack of every arm (A5's tau* arms pin ``fast.gate_threshold`` back
+            to ``None``), the OOD bank feeds every mission's thalamic monitor, and the support
+            bank replaces the corridor stand-in for arms that use a latent support (A10).
         allow_untrained: fly training and calibration arms without their checkpoint or
             calibration (checks the plumbing only).
         alpha: family-wise error level of the Holm correction.
@@ -348,6 +353,7 @@ class EvalResult:
     seeds: tuple[int, ...]
     episodes: dict[str, list[EpisodeMetrics]]
     stack: dict[str, Any]
+    calibration: dict[str, Any] | None = None
 
 
 def resolve_arms(cfg: EvalConfig) -> list[Arm]:
@@ -372,30 +378,13 @@ def resolve_arms(cfg: EvalConfig) -> list[Arm]:
 
 
 def _arm_stack(item: Arm, base: StackConfig, cfg: EvalConfig) -> StackConfig:
+    """Layers, last wins: ``base`` (already calibrated), the run's ``stack_overrides``
+    (bootstrap included), the arm's own overrides, and its checkpoint."""
     stack = item.stack_config(apply_overrides(base, cfg.stack_overrides))
-    if item.kind == "calibration" and cfg.calibration is not None:
-        known = flatten(stack)
-        update = {
-            key: value
-            for key, value in _flat_mapping(load_yaml(cfg.calibration)).items()
-            if key in known
-        }
-        stack = apply_overrides(stack, update)
     checkpoint = cfg.checkpoints.get(item.arm_id, cfg.checkpoints.get("*"))
     if checkpoint is not None:
         stack = dataclasses.replace(stack, checkpoint=str(checkpoint))
     return stack
-
-
-def _flat_mapping(data: dict[str, Any], prefix: str = "") -> dict[str, Any]:
-    out: dict[str, Any] = {}
-    for key, value in data.items():
-        path = f"{prefix}.{key}" if prefix else str(key)
-        if isinstance(value, dict):
-            out.update(_flat_mapping(value, path))
-        else:
-            out[path] = value
-    return out
 
 
 def run_paired(
@@ -406,7 +395,9 @@ def run_paired(
 ) -> EvalResult:
     """Fly every selected arm on every scenario seed (seeds outer, arms inner)."""
     arms = resolve_arms(cfg)
-    configs = {item.arm_id: _arm_stack(item, stack_cfg, cfg) for item in arms}
+    calibration = load_calibration(cfg.calibration) if cfg.calibration is not None else None
+    base = stack_cfg if calibration is None else calibration.apply(stack_cfg)
+    configs = {item.arm_id: _arm_stack(item, base, cfg) for item in arms}
     spec: InterfaceSpec = stack_cfg.spec()
     models: dict[str, SubcorticalModels] = {}
     cache: dict[tuple[str, str | None], SubcorticalModels] = {}
@@ -427,10 +418,14 @@ def run_paired(
             plant = mock_plant(spec, scenario, cfg.scenario.altitude_m)
             support = None
             if options.needs_support:
-                support = corridor_support(
-                    models[item.arm_id],
-                    _renderer(spec, scenario, cfg.scenario.altitude_m),
-                    scenario,
+                support = (
+                    calibration.support()
+                    if calibration is not None and calibration.has_banks
+                    else corridor_support(
+                        models[item.arm_id],
+                        _renderer(spec, scenario, cfg.scenario.altitude_m),
+                        scenario,
+                    )
                 )
             stack = mission_stack(
                 config,
@@ -440,6 +435,7 @@ def run_paired(
                 options=options,
                 text=text,
                 support=support,
+                ood=None if calibration is None else calibration.ood_monitor(),
             )
             recorder = RunRecorder(spec, keep_views=False)
             if cfg.policy == "expert":
@@ -474,6 +470,7 @@ def run_paired(
         seeds=tuple(seeds),
         episodes=episodes,
         stack={arm_id: flatten(config) for arm_id, config in configs.items()},
+        calibration=None if calibration is None else calibration.summary(),
     )
 
 

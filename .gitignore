@@ -17,6 +17,7 @@ data/
 *.gguf
 *.npz
 *.bin
+.brain_vpa_cache/
 !tests/**/*.npz
 
 # Editors and operating systems

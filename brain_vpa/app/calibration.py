@@ -1,0 +1,124 @@
+# Copyright (C) 2026 SLING AI Inc.
+# SPDX-License-Identifier: GPL-3.0-only
+"""The output of ``brain-vpa-calibrate``, as every launcher applies it.
+
+``brain-vpa-run``, ``brain-vpa-eval`` and ``brain-vpa-collect`` take ``--calibration`` with
+one meaning: the directory written by ``brain-vpa-calibrate`` (or the ``calibration.yaml``
+in it). The thresholds of ``calibration.yaml`` (the conformal gate threshold ``tau`` of
+Lemma 1, the dispersion thresholds ``sigma_lo`` and ``sigma_crit``) override the stack
+configuration section by section, and the k-NN banks of ``calibration.npz``, when present,
+become the latent support test (G1) and the thalamic OOD monitor (G2).
+
+The k-NN scores are immutable and shared; :meth:`Calibration.ood_monitor` returns a fresh
+monitor on every call, because a monitor counts consecutive novel decisions and must not
+carry that count from one mission into the next.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import yaml
+
+from ..association.projectors import LatentSupport
+from ..config import StackConfig, from_mapping, to_mapping
+from ..diencephalon.thalamus.ood import OodMonitor
+from ..numerics import KnnScore
+
+__all__ = ["CALIBRATION_BANKS", "CALIBRATION_YAML", "Calibration", "load_calibration"]
+
+CALIBRATION_YAML = "calibration.yaml"
+CALIBRATION_BANKS = "calibration.npz"
+MAX_NEIGHBOURS = 5
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class Calibration:
+    """Calibrated thresholds and banks.
+
+    Attributes:
+        source: the ``calibration.yaml`` that was read.
+        overrides: ``section -> field -> value`` overrides of :class:`StackConfig`.
+        support_knn, ood_knn: k-NN scores over the support and OOD banks (``None`` without
+            ``calibration.npz``).
+        banks: shapes, ``k`` and scales of the banks, for reports.
+    """
+
+    source: Path
+    overrides: dict[str, dict[str, Any]]
+    support_knn: KnnScore | None = None
+    ood_knn: KnnScore | None = None
+    banks: dict[str, Any] | None = None
+
+    @property
+    def has_banks(self) -> bool:
+        return self.support_knn is not None
+
+    def merge_into(self, data: dict[str, Any]) -> dict[str, Any]:
+        """A stack mapping (as read from YAML) with the calibrated values merged into its
+        sections; other keys of a section are kept."""
+        merged = dict(data)
+        for section, values in self.overrides.items():
+            merged[section] = {**dict(merged.get(section, {})), **values}
+        return merged
+
+    def apply(self, cfg: StackConfig) -> StackConfig:
+        """``cfg`` with the calibrated values (an unknown key is a ``KeyError``)."""
+        result: StackConfig = from_mapping(StackConfig, self.merge_into(to_mapping(cfg)))
+        return result
+
+    def flat(self) -> dict[str, Any]:
+        """The overrides as dotted paths, e.g. ``{"fast.gate_threshold": 0.31}``."""
+        return {
+            f"{section}.{key}": value
+            for section, values in self.overrides.items()
+            for key, value in values.items()
+        }
+
+    def support(self) -> LatentSupport | None:
+        """The latent support test (G1) over the calibrated bank."""
+        return None if self.support_knn is None else LatentSupport(self.support_knn)
+
+    def ood_monitor(self) -> OodMonitor | None:
+        """A fresh thalamic OOD monitor (G2) over the calibrated bank."""
+        return None if self.ood_knn is None else OodMonitor(self.ood_knn)
+
+    def summary(self) -> dict[str, Any]:
+        """What a report records about the calibration that was applied."""
+        out: dict[str, Any] = {"source": str(self.source), "overrides": self.flat()}
+        if self.banks is not None:
+            out["banks"] = dict(self.banks)
+        return out
+
+
+def load_calibration(path: str | Path) -> Calibration:
+    """Read a directory written by ``brain-vpa-calibrate``, or a ``calibration.yaml`` (its
+    banks are then looked up next to it). The banks are optional; the YAML is not."""
+    given = Path(path)
+    yaml_path = given / CALIBRATION_YAML if given.is_dir() else given
+    if not yaml_path.is_file():
+        raise FileNotFoundError(f"no {CALIBRATION_YAML} at {yaml_path}")
+    raw = yaml.safe_load(yaml_path.read_text(encoding="utf-8")) or {}
+    if not isinstance(raw, dict) or not all(isinstance(v, dict) for v in raw.values()):
+        raise ValueError(f"{yaml_path}: expected a mapping of configuration sections")
+    overrides = {str(section): dict(values) for section, values in raw.items()}
+    banks_path = yaml_path.with_name(CALIBRATION_BANKS)
+    if not banks_path.is_file():
+        return Calibration(yaml_path, overrides)
+    with np.load(banks_path) as banks:
+        # As brain-vpa-run has always built them: one k for both banks.
+        k = min(MAX_NEIGHBOURS, int(banks["support_bank"].shape[0]) - 1)
+        support = KnnScore(banks["support_bank"], k=k, scale=float(banks["support_scale"]))
+        ood = KnnScore(banks["ood_bank"], k=k, scale=float(banks["ood_scale"]))
+        info = {
+            "path": str(banks_path),
+            "k": k,
+            "support": list(banks["support_bank"].shape),
+            "support_scale": support.scale,
+            "ood": list(banks["ood_bank"].shape),
+            "ood_scale": ood.scale,
+        }
+    return Calibration(yaml_path, overrides, support, ood, info)

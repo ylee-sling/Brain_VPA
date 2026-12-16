@@ -18,54 +18,67 @@ K5  ``L_FEL`` (Eq. 34): on steps where the shield altered the command, the execu
 
 Launch::
 
-    brain-vpa-train-stage2 --config configs/train_stage2.yaml --stage1 runs/stage1/models.pt \\
+    brain-vpa-train-stage2 --config configs/train_stage2.yaml --stage1 runs/stage1/best.pt \\
         --data /data/brain_vpa/stage2 --out runs/stage2 --device cuda
+
+``--resume auto`` continues an interrupted run from ``runs/stage2/stage2.pt`` (the frozen
+first stage and the K2 scale come from the state; ``--stage1`` is then not needed).
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-from ..config import to_mapping
 from ..contracts.packets import InterfaceSpec
 from ..models import SubcorticalModels
-from ..torch_utils import backward
 from .common import (
     Stage2Config,
+    TrainerCore,
     base_parser,
-    cosine_lr,
     dump_config,
-    grad_norm_clip,
+    fit,
     load_config,
-    make_dataset,
+    open_training_data,
+    require_metric,
+    resolve_resume,
     resolve_spec,
-    save_models,
-    seed_everything,
-    to_device,
-    write_log,
+    resume,
 )
 from .data import Batch, EpisodeSet
+from .loader import SCALE_STREAM
 from .losses import fel_loss, flow_matching_loss, innovation_scale, swap_loss, tail_start_knot
 
-__all__ = ["Stage2Trainer", "main"]
+__all__ = ["Stage2Terms", "Stage2Trainer", "main"]
 
 
-class Stage2Trainer:
+@dataclass(frozen=True, slots=True)
+class Stage2Terms:
+    """Loss terms of one batch and the selector logits ``(B, N_u)``."""
+
+    losses: dict[str, Tensor]
+    logits: Tensor
+
+
+class Stage2Trainer(TrainerCore):
     """One optimisation state of the second stage.
 
     Args:
         spec: interface specification.
         cfg: stage configuration.
         device: torch device.
-        stage1: path of the Stage-1 ``models.pt``; ``None`` starts from random weights, which
-            is only meaningful for smoke tests.
+        stage1: path of the Stage-1 ``models.pt`` (or ``best.pt``); ``None`` starts from
+            random weights, which is meaningful only for smoke tests or before a resume.
     """
+
+    kind = "stage2"
 
     def __init__(
         self,
@@ -74,17 +87,14 @@ class Stage2Trainer:
         device: torch.device,
         stage1: Path | None = None,
     ) -> None:
-        self.spec, self.cfg, self.device = spec, cfg, device
-        self.rng, self.generator = seed_everything(cfg.optim.seed)
+        self.spec, self.cfg = spec, cfg
+        self._init_core(cfg.optim, device)
         self.models = SubcorticalModels(spec, cfg.model)
         if stage1 is not None:
             payload: dict[str, Any] = torch.load(stage1, map_location="cpu", weights_only=True)
             self.models.load_checkpoint(payload)
         self.models.to(device)
-        # Frozen first-stage parts stay in evaluation mode for the whole run.
-        self.models.train()
-        self.models.encoder.eval()
-        self.models.predictor.eval()
+        self._modes(training=True)
         for module in (self.models.encoder, self.models.predictor):
             for parameter in module.parameters():
                 parameter.requires_grad_(False)
@@ -99,14 +109,23 @@ class Stage2Trainer:
         self.tail_start = tail_start_knot(cfg.fade_us, spec.knot_spacing_us, cfg.ell_max_us)
         if not 0 <= self.tail_start < spec.horizon_knots:
             raise ValueError("the cross-fade window covers the whole chunk: no tail to penalise")
-        self.step_index = 0
+        self.stage1_source = None if stage1 is None else str(stage1)
+
+    def _modes(self, *, training: bool) -> None:
+        """Trained parts in ``training`` mode; the frozen first stage always in eval mode."""
+        self.models.train(training)
+        self.models.encoder.eval()
+        self.models.predictor.eval()
 
     def calibrate_innovation_scale(self, data: EpisodeSet) -> Tensor:
-        """K2: estimate ``s_Delta`` on ``scale_batches`` batches and store it in the codec."""
+        """K2: estimate ``s_Delta`` on ``scale_batches`` batches and store it in the codec.
+        The batches come from their own stream (``SCALE_STREAM``) and do not touch the
+        training streams."""
         chunks, commands = [], []
-        stream = data.batches(self.cfg.optim.batch_size, self.rng)
-        for _ in range(self.cfg.scale_batches):
-            batch = next(stream)
+        size = self.cfg.optim.batch_size
+        for j in range(self.cfg.scale_batches):
+            rng = np.random.default_rng([self.cfg.optim.seed, SCALE_STREAM, j])
+            batch = data.batch(rng.integers(0, len(data), size=size), raw_views=True)
             chunks.append(batch.chunk)
             commands.append(batch.a_bar)
         scale = innovation_scale(torch.cat(chunks), torch.cat(commands))
@@ -118,8 +137,10 @@ class Stage2Trainer:
             return None
         return state[:, list(self.spec.goal_state_idx)]
 
-    def losses(self, batch: Batch) -> dict[str, Tensor]:
+    def losses(self, batch: Batch, *, generator: torch.Generator | None = None) -> Stage2Terms:
+        """The objective on one batch (already on the device), with no side effects."""
         cfg, models = self.cfg, self.models
+        stream = self.generator if generator is None else generator
         with torch.no_grad():
             z, _ = models.encode(batch.views)
             z_goal, _ = models.encode(batch.views_goal)
@@ -130,7 +151,7 @@ class Stage2Trainer:
             "a_bar": batch.a_bar,
             "state": batch.state,
             "c_text": batch.c_text,
-            "generator": self.generator,
+            "generator": stream,
         }
         out = {
             "selector": F.cross_entropy(logits, batch.u),
@@ -153,63 +174,103 @@ class Stage2Trainer:
             )
             total = total + cfg.lambda_fel * out["fel"]
         out["total"] = total
+        return Stage2Terms(out, logits)
+
+    def step(self, batch: Batch) -> dict[str, Tensor]:
+        """One gradient step. Returns the loss terms and the gradient norm as detached
+        scalars on the training device; reading them (``float``) synchronises."""
+        self._set_lr()
+        terms = self.losses(batch.to(self.device, non_blocking=True))
+        norm = self._optimise(terms.losses["total"])
+        self.step_index += 1
+        return {**{k: v.detach() for k, v in terms.losses.items()}, "grad_norm": norm}
+
+    def validation_metrics(self, data: EpisodeSet) -> set[str]:
+        """Names :meth:`validate` reports."""
+        del data
+        names = {"total", "flow", "selector", "selector_acc"}
+        if self.cfg.lambda_swap > 0.0:
+            names.add("swap")
+        if self.cfg.lambda_fel > 0.0:
+            names.add("fel")
+        return names
+
+    @torch.no_grad()
+    def validate(self, batches: Iterable[Batch]) -> dict[str, float]:
+        """Mean loss terms on held-out batches with fixed noise, and the selector's top-1
+        accuracy; no state of the run changes."""
+        generator = self.validation_generator()
+        self._modes(training=False)
+        sums: dict[str, float] = {}
+        hits = samples = count = 0
+        try:
+            for batch in batches:
+                moved = batch.to(self.device)
+                terms = self.losses(moved, generator=generator)
+                for key, value in terms.losses.items():
+                    sums[key] = sums.get(key, 0.0) + float(value)
+                hits += int((terms.logits.argmax(dim=-1) == moved.u).sum())
+                samples += int(moved.u.shape[0])
+                count += 1
+        finally:
+            self._modes(training=True)
+        out = {k: v / max(count, 1) for k, v in sums.items()}
+        out["selector_acc"] = hits / max(samples, 1)
         return out
 
-    def step(self, batch: Batch) -> dict[str, float]:
-        """One gradient step; returns the scalar losses and the gradient norm."""
-        for group in self.optimiser.param_groups:
-            group["lr"] = cosine_lr(self.step_index, self.cfg.optim)
-        losses = self.losses(to_device(batch, self.device))
-        self.optimiser.zero_grad(set_to_none=True)
-        backward(losses["total"])
-        norm = grad_norm_clip(self.parameters, self.cfg.optim.grad_clip)
-        self.optimiser.step()
-        self.step_index += 1
-        return {**{k: float(v.item()) for k, v in losses.items()}, "grad_norm": norm}
+    def _extra_state(self) -> dict[str, Any]:
+        return {"stage1_source": self.stage1_source}
 
-    def save(self, out: Path) -> None:
-        out.mkdir(parents=True, exist_ok=True)
-        for parameter in self.models.parameters():
-            parameter.requires_grad_(True)
-        save_models(self.models, out / "models.pt")
-        for module in (self.models.encoder, self.models.predictor):
-            for parameter in module.parameters():
-                parameter.requires_grad_(False)
-        state: dict[str, Any] = {
-            "step": self.step_index,
-            "optimiser": self.optimiser.state_dict(),
-            "config": to_mapping(self.cfg),
-        }
-        torch.save(state, out / "stage2.pt")
+    def _load_extra_state(self, state: dict[str, Any]) -> None:
+        self.stage1_source = state.get("stage1_source")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = base_parser("Brain-VPA stage 2: selector and flow-matching solver")
-    parser.add_argument("--stage1", type=Path, help="models.pt written by stage 1")
+    parser.add_argument("--stage1", type=Path, help="models.pt (or best.pt) written by stage 1")
     args = parser.parse_args(argv)
     cfg: Stage2Config = load_config(Stage2Config, args)
     spec = resolve_spec(cfg.embodiment)
     device = torch.device(args.device)
-    if args.stage1 is None and not args.synthetic:
-        raise SystemExit("pass --stage1 runs/stage1/models.pt (or --synthetic for a smoke run)")
-    trainer = Stage2Trainer(spec, cfg, device, args.stage1)
-    data = make_dataset(spec, args, cfg.synthetic, nu=cfg.model.nu, seed=cfg.optim.seed)
     args.out.mkdir(parents=True, exist_ok=True)
-    dump_config(cfg, args.out / "config.json")
-    scale = trainer.calibrate_innovation_scale(data)
-    print(
-        f"stage 2: {len(data)} usable steps, K1 {'on' if cfg.model.k1 else 'off'}, "
-        f"K2 scale {[round(float(v), 4) for v in scale]}, tail from knot {trainer.tail_start}"
+    state = resolve_resume(args.resume, args.out, Stage2Trainer.kind)
+    if state is None and args.stage1 is None and not args.synthetic:
+        raise SystemExit("pass --stage1 runs/stage1/models.pt (or --synthetic for a smoke run)")
+    data = open_training_data(
+        spec,
+        args,
+        nu=cfg.model.nu,
+        optim=cfg.optim,
+        synthetic=cfg.synthetic,
+        loader=cfg.loader,
+        validation=cfg.validation,
     )
-    stream = data.batches(cfg.optim.batch_size, trainer.rng)
-    for step in range(cfg.optim.max_steps):
-        metrics = trainer.step(next(stream))
-        if step % cfg.optim.log_every == 0 or step == cfg.optim.max_steps - 1:
-            write_log(args.out / "train.jsonl", {"step": step, **metrics})
-            print(f"step {step}: " + ", ".join(f"{k} {v:.4f}" for k, v in metrics.items()))
-        if (step + 1) % cfg.optim.save_every == 0:
-            trainer.save(args.out)
-    trainer.save(args.out)
+    if state is not None and args.stage1 is not None:
+        print("resuming: E_psi, P_omega and s_Delta come from the training state; --stage1 ignored")
+    trainer = Stage2Trainer(spec, cfg, device, None if state is not None else args.stage1)
+    if data.val is not None:
+        require_metric(cfg.validation.metric, trainer.validation_metrics(data.val.episode_set))
+    if state is not None:
+        resume(trainer, state, args.out)
+        scale = trainer.models.codec.scale.cpu()
+    else:
+        scale = trainer.calibrate_innovation_scale(data.train.episode_set)
+    dump_config(cfg, args.out / "config.json")
+    print(
+        f"stage 2: K1 {'on' if cfg.model.k1 else 'off'}, "
+        f"K2 scale {[round(float(v), 4) for v in scale]}, tail from knot {trainer.tail_start}, "
+        f"device {device}"
+    )
+    for line in data.lines:
+        print(line)
+    fit(
+        trainer,
+        data,
+        out=args.out,
+        optim=cfg.optim,
+        validation=cfg.validation,
+        loader=cfg.loader,
+    )
     print(f"wrote {args.out / 'models.pt'}")
     return 0
 

@@ -4,7 +4,9 @@ Reference: arXiv:2612.16461v1. Milestones M1 to M6 are complete; the repository 
 verified pre-training state. M7, the PX4 SITL plant adapter, is implemented and tested against
 a fake PX4; it has not yet run against a PX4 binary. M8, the evaluation harness and the DAgger
 collector, is implemented and tested in Stage S0 (mock plant, PX4 loopback); no ablation has
-been run with trained weights. Gate labels (P1-P10, L1, C1, V1-V5) follow the paper and its
+been run with trained weights. M9 hardens the training infrastructure for GPU runs (resume,
+validation, a bounded-memory data path, one meaning of `--calibration`, device safety); it has
+not yet run on a GPU. Gate labels (P1-P10, L1, C1, V1-V5) follow the paper and its
 verification script.
 
 ## Completed
@@ -19,8 +21,9 @@ verification script.
 | M6 Training, app, verification | `training/`, `app/`, `verification/` | P6 rows a-d, P7 rows a-g, Eq. (30), K1-K5, delay identification, one-step Stage 1, Stage 2, calibration, runtime and consolidation | 15 |
 | M7 PX4 SITL plant adapter | `embodiments/px4/`, `drivers/`, `app/run_px4_sitl.py` | frames, MAVLink codec, offboard bring-up and refusals, one setpoint per executor command, hover and land on stale commands or telemetry, operator take-over, PX4 offboard-loss control, envelope keeps the shield's constraints, full stack with cortex loss (LINK, L4, land), UDP in both connection modes, launcher | 35 |
 | M8 Evaluation harness and DAgger collector | `eval/`, `app/collect_dagger.py`, `app/run_eval.py` | Wilson intervals of Section 1 and the 167-per-arm size of Section 4.1 reproduced; exact and asymptotic McNemar, Holm, sign test against closed forms; Table 6 registry coverage and override isolation; collection probe and decision trace leave the flight bit-identical; hot paths never wait on a stalled consumer; K3 perturbation, beta mixture, K5 tags, hindsight goals; shards from the mock and through the PX4 adapter train Stage 1 and Stage 2; paired runner determinism; A1 cortex modes, A2 monitor shield and attenuation switch, A4 baselines, A9 indexing switch | 26 |
+| M9 Training infrastructure hardening | `training/shards.py`, `training/loader.py`, `training/common.py`, `app/calibration.py` | resume bit-identical to the uninterrupted run through the command line (both stages, VICReg queue, two workers, in-place log trimming, foreign states refused); validation without side effects (a run with it trains bit-identically to one without) and `best.pt` at the best step; identical batches in RAM, through the cache, in forked and in spawned workers; anonymous memory flat against the in-RAM loader (0.1 vs 60 MiB); a non-finite loss never overwrites a state; one calibration for run, eval and collect (fresh OOD monitor per mission, A5 `tau*` arms, A10 support bank); losses of both stages on fake tensors of a non-CPU device, with two mixing controls; host reads through `.cpu()` | 17 |
 
-Total: 349 tests (four of them check that the YAML files state the defaults), strict `mypy` on 114 source files, `ruff` clean, readiness report 11/11.
+Total: 366 tests (four of them check that the YAML files state the defaults), strict `mypy` on 117 source files, `ruff` clean, readiness report 12/12.
 
 ## Next: from pre-training to Stage S1
 
@@ -29,8 +32,11 @@ Total: 349 tests (four of them check that the YAML files state the defaults), st
    needs the collector attached to the threaded `brain-vpa-sitl` run (the recorder already
    drains on the slow thread; the launcher has no `--record` option yet) and a world whose
    obstacles the expert knows.
-2. **Stage 1 and Stage 2 training** with the commands in the README. Monitor representation
-   health on at least `10 d` held-out latents (effective rank, per-dimension scale).
+2. **Stage 1 and Stage 2 training** with the commands in the README. Validation reports
+   representation health on `40 x 64 = 2560 >= 10 d` held-out latents (effective rank,
+   per-dimension scale) in `train.jsonl`. Before full-scale runs, smoke-test both stages on
+   CUDA and compare the first seeded losses with the CPU (fake-tensor tests check device
+   placement, not numerics; `L_FEL`'s shielded-row branch runs only on a real device).
 3. **Probes** for the two copycat hypotheses of Section 3.3.3 (clearance and expert innovation
    from frozen latents) before choosing between objective and representation remedies.
 4. **Calibration** on held-out data of the target domain: conformal `tau`, dispersion

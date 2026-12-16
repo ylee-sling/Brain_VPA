@@ -29,7 +29,6 @@ from typing import Any
 
 import numpy as np
 import torch
-import yaml
 
 from ..association.projectors import LatentSupport
 from ..basal_ganglia.escalation import RuleEngine
@@ -42,7 +41,6 @@ from ..diencephalon.thalamus.ood import OodMonitor
 from ..embodiments.quadrotor import MockQuadrotor
 from ..hippocampus.swr.registry import Registry
 from ..models import TINY_MODEL, SubcorticalModels
-from ..numerics import KnnScore
 from ..platform.jetson import CortexFootprint, device_profile, online_memory_plan
 from ..platform.traffic import GB
 from .assembly import (
@@ -53,6 +51,7 @@ from .assembly import (
     build_stack,
     load_models,
 )
+from .calibration import load_calibration
 
 __all__ = ["StackInputs", "build_runtime", "load_stack_inputs", "main", "parse_waypoints"]
 
@@ -74,7 +73,9 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Brain-VPA closed-loop runtime (Stage S0)")
     parser.add_argument("--config", type=Path, help="stack YAML (configs/*.yaml)")
     parser.add_argument("--checkpoint", type=Path, help="fast-loop models.pt")
-    parser.add_argument("--calibration", type=Path, help="directory written by brain-vpa-calibrate")
+    parser.add_argument(
+        "--calibration", type=Path, help="directory written by brain-vpa-calibrate (or its YAML)"
+    )
     parser.add_argument("--registry", type=Path, help="registry of consolidated skills and rules")
     parser.add_argument("--store", type=Path, help="episodic store directory")
     parser.add_argument("--duration", type=float, default=20.0, help="virtual seconds to run")
@@ -132,10 +133,9 @@ def load_stack_inputs(args: argparse.Namespace) -> StackInputs:
     ``--seed``: the stack configuration, the fast-loop models with consolidated skills, the
     recovery rules, and the calibrated support and OOD banks."""
     data: dict[str, Any] = load_yaml(args.config) if args.config is not None else {}
-    if args.calibration is not None:
-        overrides = yaml.safe_load((args.calibration / "calibration.yaml").read_text("utf-8"))
-        for section, values in (overrides or {}).items():
-            data[section] = {**dict(data.get(section, {})), **values}
+    calibration = load_calibration(args.calibration) if args.calibration is not None else None
+    if calibration is not None:
+        data = calibration.merge_into(data)
     if args.tiny:
         data["model"] = {**dict(data.get("model", {})), **TINY_MODEL}
     if args.checkpoint is not None:
@@ -150,15 +150,8 @@ def load_stack_inputs(args: argparse.Namespace) -> StackInputs:
         registry = Registry(args.registry)
         registry.load_into(models)
         rules = RuleEngine(registry.rules())
-    support: LatentSupport | None = None
-    ood: OodMonitor | None = None
-    if args.calibration is not None and (args.calibration / "calibration.npz").exists():
-        with np.load(args.calibration / "calibration.npz") as banks:
-            k = min(5, banks["support_bank"].shape[0] - 1)
-            support = LatentSupport(
-                KnnScore(banks["support_bank"], k=k, scale=float(banks["support_scale"]))
-            )
-            ood = OodMonitor(KnnScore(banks["ood_bank"], k=k, scale=float(banks["ood_scale"])))
+    support = None if calibration is None else calibration.support()
+    ood = None if calibration is None else calibration.ood_monitor()
     return StackInputs(cfg, models, rules, support, ood)
 
 

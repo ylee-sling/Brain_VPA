@@ -49,6 +49,7 @@ from typing import Any
 import numpy as np
 import numpy.typing as npt
 
+from ..app.calibration import load_calibration
 from ..config import StackConfig, to_mapping
 from ..contracts.clock import ManualClock
 from ..contracts.packets import InterfaceSpec
@@ -107,6 +108,10 @@ class DaggerConfig:
         min_decisions: shorter episodes are not written.
         stack_overrides: dotted overrides of the stack configuration.
         runtime: overrides of :class:`~brain_vpa.eval.registry.RuntimeOptions`.
+        calibration: directory written by ``brain-vpa-calibrate`` (or its
+            ``calibration.yaml``), applied as ``brain-vpa-run`` applies it: thresholds under
+            ``stack_overrides``, a fresh OOD monitor per mission, and the support bank for
+            runtime options that use a latent support.
     """
 
     episodes: int = 8
@@ -126,6 +131,7 @@ class DaggerConfig:
     min_decisions: int = 32
     stack_overrides: dict[str, Any] = field(default_factory=lambda: dict(BOOTSTRAP_STACK))
     runtime: dict[str, Any] = field(default_factory=lambda: dict(BOOTSTRAP_RUNTIME))
+    calibration: str | None = None
 
     def __post_init__(self) -> None:
         if self.episodes < 0 or self.min_decisions < 1 or self.shield_tolerance < 0.0:
@@ -375,11 +381,18 @@ def collect(
     """Fly ``cfg.episodes`` scenarios and write one shard per episode under ``out_dir``."""
     root = Path(out_dir)
     root.mkdir(parents=True, exist_ok=True)
-    stack_config = apply_overrides(stack_cfg, cfg.stack_overrides)
+    calibration = load_calibration(cfg.calibration) if cfg.calibration is not None else None
+    base = stack_cfg if calibration is None else calibration.apply(stack_cfg)
+    stack_config = apply_overrides(base, cfg.stack_overrides)
     spec = stack_config.spec()
     fast_models = models if models is not None else seeded_models(spec, stack_config)
     encoder = text if text is not None else HashTextEncoder(spec.d_text)
     options = cfg.runtime_options()
+    support = None
+    if options.needs_support:
+        if calibration is None or not calibration.has_banks:
+            raise ValueError("runtime options that use a latent support need calibration banks")
+        support = calibration.support()
     written: list[Path] = []
     skipped: list[int] = []
     outcomes: dict[str, int] = {}
@@ -400,6 +413,8 @@ def collect(
             options=options,
             clock=clock,
             text=encoder,
+            support=support,
+            ood=None if calibration is None else calibration.ood_monitor(),
         )
         expert = PrivilegedExpert(scenario.obstacles_xy, scenario.obstacle_radius_m, cfg.expert)
         recorder = RunRecorder(spec)
@@ -454,6 +469,7 @@ def collect(
                 "outcomes": outcomes,
                 "dagger": to_mapping(cfg),
                 "stack": to_mapping(stack_config),
+                "calibration": None if calibration is None else calibration.summary(),
             },
             indent=2,
             sort_keys=True,

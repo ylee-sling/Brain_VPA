@@ -422,20 +422,21 @@ def _build() -> dict[str, Arm]:
             arm_id="A5.latent",
             family="A5",
             label="latent gate",
-            stack=_o({"fast.n_dw": 1}),
+            stack=_o({"fast.n_dw": 1, "fast.gate_threshold": None}),
             runtime=_o({"preconditions": False}),
         ),
         Arm(
             arm_id="A5.precondition",
             family="A5",
             label="latent gate with symbolic precondition",
-            stack=_o({"fast.n_dw": 1}),
+            stack=_o({"fast.n_dw": 1, "fast.gate_threshold": None}),
             runtime=_o({"preconditions": True}),
         ),
         Arm(
             arm_id="A5.dwell",
             family="A5",
             label="with precondition and dwell (variance-scaled tau*)",
+            stack=_o({"fast.gate_threshold": None}),
             runtime=_o({"preconditions": True}),
         ),
         Arm(

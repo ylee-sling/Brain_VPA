@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 from torch import Tensor
@@ -113,15 +114,31 @@ class LatentQueue:
     The queue holds detached latents of the momentum target encoder. The covariance is formed
     over the queue and the current batch; gradients flow through the current batch only. Full
     rank needs ``Q >= ceil((d + 1) / B)``, which is 5 at ``B = 64``, ``d = 256``.
+
+    The buffer lives on ``device`` (the training device), so pushing and reading it never
+    copies between the GPU and the host.
     """
 
-    def __init__(self, q_batches: int, batch: int, d: int) -> None:
+    def __init__(
+        self, q_batches: int, batch: int, d: int, *, device: torch.device | str | None = None
+    ) -> None:
         if q_batches < 1 or batch < 2:
             raise ValueError("need q_batches >= 1 and batch >= 2")
         self.capacity = q_batches * batch
-        self._data = torch.zeros(self.capacity, d)
+        self._data = torch.zeros(self.capacity, d, device=device)
         self._size = 0
         self._head = 0
+
+    def state_dict(self) -> dict[str, Any]:
+        """Contents and ring position, for an exact resume."""
+        return {"data": self._data.cpu(), "size": self._size, "head": self._head}
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        data = state["data"]
+        if tuple(data.shape) != tuple(self._data.shape):
+            raise ValueError(f"queue shape {tuple(data.shape)} != {tuple(self._data.shape)}")
+        self._data.copy_(data)
+        self._size, self._head = int(state["size"]), int(state["head"])
 
     @staticmethod
     def min_batches(batch: int, d: int) -> int:

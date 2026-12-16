@@ -17,44 +17,42 @@ Launch (after mounting episodes in the format of ``brain_vpa.training.data``)::
     brain-vpa-train-stage1 --config configs/train_stage1.yaml --data /data/brain_vpa/stage1 \\
         --out runs/stage1 --device cuda
 
-It writes ``stage1.pt`` (training state) and ``models.pt`` (the checkpoint Stage 2 and the
-runtime load).
+It writes ``stage1.pt`` (the complete training state, for ``--resume``), ``models.pt`` (the
+checkpoint Stage 2 and the runtime load) and, with held-out episodes, ``best.pt``; see
+``brain_vpa.training.common`` for the files of a run directory.
 """
 
 from __future__ import annotations
 
 import copy
-from collections.abc import Sequence
-from pathlib import Path
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-from ..config import to_mapping
 from ..contracts.packets import InterfaceSpec
 from ..models import SubcorticalModels
-from ..torch_utils import backward
 from .common import (
     Stage1Config,
+    TrainerCore,
     base_parser,
-    cosine_lr,
     dump_config,
-    grad_norm_clip,
+    fit,
     load_config,
-    make_dataset,
+    open_training_data,
+    require_metric,
+    resolve_resume,
     resolve_spec,
-    save_models,
-    seed_everything,
-    to_device,
-    write_log,
+    resume,
 )
-from .data import Batch
+from .data import Batch, EpisodeSet
 from .losses import bilipschitz_loss
-from .vicreg import LatentQueue, regulariser
+from .vicreg import LatentQueue, effective_rank, regulariser
 
-__all__ = ["GeometryHead", "Stage1Trainer", "main"]
+__all__ = ["GeometryHead", "Stage1Terms", "Stage1Trainer", "main"]
 
 
 class GeometryHead(nn.Module):
@@ -73,19 +71,37 @@ class GeometryHead(nn.Module):
         return out
 
 
-class Stage1Trainer:
+@dataclass(frozen=True, slots=True)
+class Stage1Terms:
+    """Loss terms of one batch, with the latents the step updates its running state from.
+
+    Attributes:
+        losses: scalar terms, ``total`` included.
+        z: online latents ``(B, d)``; z_target: momentum-target latents at ``t`` ``(B, d)``.
+    """
+
+    losses: dict[str, Tensor]
+    z: Tensor
+    z_target: Tensor
+
+
+class Stage1Trainer(TrainerCore):
     """One optimisation state of the first stage."""
 
+    kind = "stage1"
+
     def __init__(self, spec: InterfaceSpec, cfg: Stage1Config, device: torch.device) -> None:
-        self.spec, self.cfg, self.device = spec, cfg, device
-        self.rng, self.generator = seed_everything(cfg.optim.seed)
+        self.spec, self.cfg = spec, cfg
+        self._init_core(cfg.optim, device)
         self.models = SubcorticalModels(spec, cfg.model).to(device).train()
         self.target = copy.deepcopy(self.models.encoder).eval()
         for parameter in self.target.parameters():
             parameter.requires_grad_(False)
         self.geometry = GeometryHead(spec.d_latent, spec.n_sectors).to(device)
         self.queue = (
-            LatentQueue(cfg.vicreg.queue_batches, cfg.optim.batch_size, spec.d_latent)
+            LatentQueue(
+                cfg.vicreg.queue_batches, cfg.optim.batch_size, spec.d_latent, device=device
+            )
             if cfg.vicreg.mode == "queue"
             else None
         )
@@ -99,26 +115,47 @@ class Stage1Trainer:
         self.optimiser = torch.optim.AdamW(
             self.parameters, lr=cfg.optim.lr, weight_decay=cfg.optim.weight_decay
         )
-        self.step_index = 0
-        self.scale_ema: float | None = None
+        # Running latent scale gamma_bar (sets tau*); float64 on the device, so that updating
+        # it never waits for the GPU.
+        self._scale: Tensor | None = None
 
-    def losses(self, batch: Batch) -> dict[str, Tensor]:
+    @property
+    def scale_ema(self) -> float | None:
+        return None if self._scale is None else float(self._scale)
+
+    def losses(
+        self,
+        batch: Batch,
+        *,
+        generator: torch.Generator | None = None,
+        sample_heads: bool = True,
+    ) -> Stage1Terms:
+        """The objective on one batch (already on the device), with no side effects.
+
+        Args:
+            generator: random stream of the head mask and the regularisers (default: the
+                training stream).
+            sample_heads: draw the bootstrap mask of the forward heads (training); with
+                ``False`` every head is scored (validation).
+        """
         cfg = self.cfg
+        stream = self.generator if generator is None else generator
         z, _ = self.models.encode(batch.views)
         with torch.no_grad():
             z_now_target, _ = self.target(batch.views)
             z_next_target, _ = self.target(batch.views_next)
         heads = self.models.predict(z, batch.u, batch.a_bar)
-        keep = torch.rand(heads.shape[:2], generator=self.generator) < cfg.head_keep
-        keep[:, 0] |= ~keep.any(dim=1)  # every sample trains at least one head
-        mask = keep.to(heads)
         error = (heads - z_next_target[:, None, :]).pow(2).mean(dim=-1)
-        out = {"pred": (error * mask).sum() / mask.sum()}
+        if sample_heads:
+            keep = torch.rand(heads.shape[:2], generator=stream) < cfg.head_keep
+            keep[:, 0] |= ~keep.any(dim=1)  # every sample trains at least one head
+            mask = keep.to(heads)
+            out = {"pred": (error * mask).sum() / mask.sum()}
+        else:
+            out = {"pred": error.mean()}
         out["variance"], out["covariance"] = regulariser(
-            z, cfg.vicreg, queue=self.queue, generator=self.generator
+            z, cfg.vicreg, queue=self.queue, generator=stream
         )
-        if self.queue is not None:
-            self.queue.push(z_now_target)
         total = (
             cfg.lambda_pred * out["pred"]
             + cfg.vicreg.lambda_v * out["variance"]
@@ -131,16 +168,14 @@ class Stage1Trainer:
                 mu0=cfg.mu0,
                 l0=cfg.l0,
                 nuisance_scale=cfg.nuisance_scale,
-                generator=self.generator,
+                generator=stream,
             )
             total = total + cfg.lambda_reg * out["bilipschitz"]
         if batch.geometry is not None and cfg.lambda_aux > 0.0:
             out["geometry"] = F.smooth_l1_loss(self.geometry(z), batch.geometry)
             total = total + cfg.lambda_aux * out["geometry"]
         out["total"] = total
-        scale = float(z.detach().std(dim=0).mean().item())
-        self.scale_ema = scale if self.scale_ema is None else 0.99 * self.scale_ema + 0.01 * scale
-        return out
+        return Stage1Terms(out, z, z_now_target)
 
     @torch.no_grad()
     def _update_target(self) -> None:
@@ -149,33 +184,87 @@ class Stage1Trainer:
         for name, parameter in self.target.named_parameters():
             parameter.mul_(momentum).add_(online[name].detach(), alpha=1.0 - momentum)
 
-    def step(self, batch: Batch) -> dict[str, float]:
-        """One gradient step; returns the scalar losses and the gradient norm."""
-        for group in self.optimiser.param_groups:
-            group["lr"] = cosine_lr(self.step_index, self.cfg.optim)
-        losses = self.losses(to_device(batch, self.device))
-        self.optimiser.zero_grad(set_to_none=True)
-        backward(losses["total"])
-        norm = grad_norm_clip(self.parameters, self.cfg.optim.grad_clip)
-        self.optimiser.step()
-        self._update_target()
-        self.step_index += 1
-        return {**{k: float(v.item()) for k, v in losses.items()}, "grad_norm": norm}
+    @torch.no_grad()
+    def _update_scale(self, z: Tensor) -> None:
+        scale = z.detach().std(dim=0).mean().double()
+        self._scale = scale if self._scale is None else 0.99 * self._scale + 0.01 * scale
 
-    def save(self, out: Path) -> None:
-        """Write the training state and the deployable checkpoint."""
-        out.mkdir(parents=True, exist_ok=True)
-        if self.scale_ema is not None:  # the running latent scale gamma_bar sets tau*
-            self.models.latent_scale.fill_(self.scale_ema)
-        save_models(self.models, out / "models.pt")
-        state: dict[str, Any] = {
-            "step": self.step_index,
+    def step(self, batch: Batch) -> dict[str, Tensor]:
+        """One gradient step. Returns the loss terms and the gradient norm as detached
+        scalars on the training device; reading them (``float``) synchronises."""
+        self._set_lr()
+        terms = self.losses(batch.to(self.device, non_blocking=True))
+        norm = self._optimise(terms.losses["total"])
+        self._update_target()
+        if self.queue is not None:
+            self.queue.push(terms.z_target)
+        self._update_scale(terms.z)
+        self.step_index += 1
+        return {**{k: v.detach() for k, v in terms.losses.items()}, "grad_norm": norm}
+
+    def validation_metrics(self, data: EpisodeSet) -> set[str]:
+        """Names :meth:`validate` reports on ``data``."""
+        names = {"total", "pred", "variance", "covariance", "rank", "scale_mean", "scale_min"}
+        if data.has_task_state and self.cfg.lambda_reg > 0.0:
+            names.add("bilipschitz")
+        if data.has_geometry and self.cfg.lambda_aux > 0.0:
+            names.add("geometry")
+        return names
+
+    @torch.no_grad()
+    def validate(self, batches: Iterable[Batch]) -> dict[str, float]:
+        """Mean loss terms on held-out batches (every head scored, fixed noise, no update of
+        the queue, the EMA target or the latent scale), plus the effective rank and the
+        per-dimension scale of the held-out latents (ROADMAP step 2)."""
+        generator = self.validation_generator()
+        self.models.eval()
+        self.geometry.eval()
+        sums: dict[str, float] = {}
+        latents: list[Tensor] = []
+        count = 0
+        try:
+            for batch in batches:
+                terms = self.losses(batch.to(self.device), generator=generator, sample_heads=False)
+                for key, value in terms.losses.items():
+                    sums[key] = sums.get(key, 0.0) + float(value)
+                latents.append(terms.z.float())
+                count += 1
+        finally:
+            self.models.train()
+            self.geometry.train()
+        out = {k: v / max(count, 1) for k, v in sums.items()}
+        z = torch.cat(latents)
+        spread = z.std(dim=0)
+        out["rank"] = effective_rank(z)
+        out["scale_mean"], out["scale_min"] = float(spread.mean()), float(spread.min())
+        return out
+
+    def deployable(self) -> SubcorticalModels:
+        if self._scale is not None:  # the running latent scale gamma_bar sets tau*
+            self.models.latent_scale.fill_(float(self._scale))
+        return self.models
+
+    def _extra_state(self) -> dict[str, Any]:
+        return {
             "target_encoder": self.target.state_dict(),
             "geometry_head": self.geometry.state_dict(),
-            "optimiser": self.optimiser.state_dict(),
-            "config": to_mapping(self.cfg),
+            "queue": None if self.queue is None else self.queue.state_dict(),
+            "scale_ema": self.scale_ema,
         }
-        torch.save(state, out / "stage1.pt")
+
+    def _load_extra_state(self, state: dict[str, Any]) -> None:
+        self.target.load_state_dict(state["target_encoder"])
+        self.geometry.load_state_dict(state["geometry_head"])
+        if (state["queue"] is None) != (self.queue is None):
+            raise ValueError("the state and this configuration disagree on vicreg.mode 'queue'")
+        if self.queue is not None:
+            self.queue.load_state_dict(state["queue"])
+        scale = state["scale_ema"]
+        self._scale = (
+            None
+            if scale is None
+            else torch.tensor(float(scale), dtype=torch.float64, device=self.device)
+        )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -183,24 +272,38 @@ def main(argv: Sequence[str] | None = None) -> int:
     cfg: Stage1Config = load_config(Stage1Config, args)
     spec = resolve_spec(cfg.embodiment)
     device = torch.device(args.device)
+    data = open_training_data(
+        spec,
+        args,
+        nu=cfg.model.nu,
+        optim=cfg.optim,
+        synthetic=cfg.synthetic,
+        loader=cfg.loader,
+        validation=cfg.validation,
+    )
     trainer = Stage1Trainer(spec, cfg, device)
-    data = make_dataset(spec, args, cfg.synthetic, nu=cfg.model.nu, seed=cfg.optim.seed)
+    if data.val is not None:
+        require_metric(cfg.validation.metric, trainer.validation_metrics(data.val.episode_set))
     args.out.mkdir(parents=True, exist_ok=True)
+    state = resolve_resume(args.resume, args.out, trainer.kind)
+    if state is not None:
+        resume(trainer, state, args.out)
     dump_config(cfg, args.out / "config.json")
     floor_note = "split-batch estimator" if cfg.vicreg.mode == "split" else cfg.vicreg.mode
     print(
-        f"stage 1: {len(data)} usable steps, batch {cfg.optim.batch_size}, "
-        f"d = {spec.d_latent}, covariance term: {floor_note}, device {device}"
+        f"stage 1: batch {cfg.optim.batch_size}, d = {spec.d_latent}, covariance term: "
+        f"{floor_note}, device {device}"
     )
-    stream = data.batches(cfg.optim.batch_size, trainer.rng)
-    for step in range(cfg.optim.max_steps):
-        metrics = trainer.step(next(stream))
-        if step % cfg.optim.log_every == 0 or step == cfg.optim.max_steps - 1:
-            write_log(args.out / "train.jsonl", {"step": step, **metrics})
-            print(f"step {step}: " + ", ".join(f"{k} {v:.4f}" for k, v in metrics.items()))
-        if (step + 1) % cfg.optim.save_every == 0:
-            trainer.save(args.out)
-    trainer.save(args.out)
+    for line in data.lines:
+        print(line)
+    fit(
+        trainer,
+        data,
+        out=args.out,
+        optim=cfg.optim,
+        validation=cfg.validation,
+        loader=cfg.loader,
+    )
     print(f"wrote {args.out / 'models.pt'}")
     return 0
 

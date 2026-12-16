@@ -64,7 +64,12 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--episodes", type=int, help="override episodes (paired missions)")
     parser.add_argument("--policy", choices=("learner", "expert"), help="override policy")
     parser.add_argument("--checkpoint", type=Path, help="models.pt for every arm without one")
-    parser.add_argument("--calibration", type=Path, help="calibration.yaml for calibration arms")
+    parser.add_argument(
+        "--calibration",
+        type=Path,
+        help="directory written by brain-vpa-calibrate (or its calibration.yaml), as for "
+        "brain-vpa-run: thresholds and OOD bank for every arm, support bank for A10",
+    )
     parser.add_argument("--allow-untrained", action="store_true", help="plumbing runs only")
     parser.add_argument("--tiny", action="store_true", help="tiny random models (smoke runs)")
     parser.add_argument(

@@ -12,7 +12,19 @@ optim:
   grad_clip: 1.0
   log_every: 50
   save_every: 5000
+  keep_checkpoints: 3       # training states kept under checkpoints/ (0: all)
   seed: 0
+loader:
+  num_workers: null         # null: 0 on the CPU, min(8, cores - 1) on CUDA
+  prefetch_factor: 4        # batches in flight per worker
+  pin_memory: null          # null: on CUDA only
+  cache_dir: null           # memory-mapped cache of --data; null: DATA/.brain_vpa_cache
+  start_method: forkserver  # workers never inherit the trainer's threads or CUDA context
+validation:
+  fraction: 0.05            # episodes held out by a hash of the file name; 0 disables
+  every: 1000               # steps between validation passes (and the last step)
+  batches: 40               # 40 x 64 = 2560 >= 10 d held-out latents
+  metric: total             # selects best.pt (rank and selector_acc: higher is better)
 vicreg:
   mode: split               # split (V-a) | queue (V-b) | grouped (V-c) | plain (ablation)
   gamma: 1.0
