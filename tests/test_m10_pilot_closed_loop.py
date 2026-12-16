@@ -5,6 +5,7 @@
 * Checkpoints record their routing switches (K1, K2) and a mismatched load is refused.
 * ``sigma_lo`` / ``sigma_crit`` are quantiles of the filtered runtime statistic (Eq. 5).
 * A non-positive conformal ``tau`` is left out of the calibration, with a warning.
+* Lasting conditions (NOVEL, UNCERTAINTY) escalate once per contiguous episode.
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ from __future__ import annotations
 import dataclasses
 import json
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -19,13 +21,22 @@ import torch
 from conftest import rng_for
 
 from brain_vpa.amygdala.attenuation import AttenuationConfig
-from brain_vpa.app.assembly import load_models
+from brain_vpa.app.assembly import build_stack, load_models
 from brain_vpa.app.calibration import load_calibration
+from brain_vpa.basal_ganglia.escalation import LadderConfig, Level
 from brain_vpa.cerebellum.forward import DispersionFilter, filter_dispersion, filter_step
-from brain_vpa.config import StackConfig
-from brain_vpa.contracts import InterfaceSpec
+from brain_vpa.config import BusConfig, ChunkConfig, StackConfig
+from brain_vpa.contracts import (
+    AllostaticEnvelope,
+    GoalPacket,
+    InterfaceSpec,
+    SymbolicPrecondition,
+)
+from brain_vpa.diencephalon.thalamus.ood import OodMonitor
+from brain_vpa.embodiments.quadrotor import MockQuadrotor
 from brain_vpa.eval.registry import ARMS
 from brain_vpa.models import LEGACY_ROUTING, ModelConfig, SubcorticalModels, checkpoint_routing
+from brain_vpa.runtime.fast_loop import FastLoopConfig
 from brain_vpa.training import calibrate
 from brain_vpa.training.common import Stage1Config, Stage2Config, save_models
 from brain_vpa.training.data import Episode, EpisodeSet, synthetic_episodes
@@ -198,3 +209,97 @@ def test_non_positive_tau_is_left_out_with_a_warning(
     assert summary["warnings"] and "fast" not in summary["thresholds"]
     applied = load_calibration(out)
     assert "gate_threshold" not in applied.overrides.get("fast", {})
+
+
+# ===========================================================================
+# Lasting conditions escalate once per episode
+# ===========================================================================
+class _Novelty:
+    """A k-NN stand-in whose OOD score is 2 on the decisions in ``windows`` and 0 elsewhere."""
+
+    def __init__(self, windows: tuple[tuple[int, int], ...]) -> None:
+        self.windows, self.calls = windows, 0
+
+    def score(self, token: Any) -> float:
+        del token
+        self.calls += 1
+        return 2.0 if any(a <= self.calls < b for a, b in self.windows) else 0.0
+
+
+def _always_advancing(spec: InterfaceSpec, tiny_cfg: ModelConfig, **overrides: Any) -> Any:
+    """A stack whose eight milestones all gate open, so the FSM advances every ``n_dw = 5``
+    decisions (about 40 decisions in all) and every advance is a progress event that returns
+    the ladder to L0. No cortex answers; the ladder leaves L3 through progress alone."""
+    fields: dict[str, Any] = {
+        "model": tiny_cfg,
+        "ladder": LadderConfig(t_det_us=600_000_000),  # no stall escalation
+        "fast": FastLoopConfig(cortex_link_required=False, gate_threshold=1.0e9, n_dw=5),
+        "bus": BusConfig(refractory_us=100_000),
+        "chunk": ChunkConfig(latency_ticks=2),
+    }
+    ood = overrides.pop("ood", None)
+    fields.update(overrides)
+    cfg = StackConfig(**fields)
+    stack = build_stack(cfg, MockQuadrotor(cfg.spec(), np.zeros((0, 2))), ood=ood)
+    m = spec.max_milestones
+    goal = GoalPacket(
+        k=1,
+        ack=0,
+        t_snap_us=0,
+        z_snap=np.zeros(spec.d_latent, dtype=np.float16),
+        c_text=np.zeros(spec.d_text, dtype=np.float16),
+        z_goals=np.zeros((m, spec.d_latent), dtype=np.float16),
+        preconditions=tuple(SymbolicPrecondition.always(spec.d_state) for _ in range(m)),
+        mask=np.ones(spec.n_primitives, dtype=np.bool_),
+        dwell_timeouts_us=np.full(m, 60_000_000, dtype=np.int64),
+        shield_param_index=0,
+        envelope=AllostaticEnvelope(
+            energy_budget_j=2e4, theta_max_c=85.0, v_ref_mps=2.0, time_budget_us=60_000_000
+        ),
+        ttl_us=600_000_000,
+    )
+    stack.buses.d.submit(goal, 0)
+    return stack
+
+
+def _escalations(reports: list[Any]) -> list[int]:
+    """Decisions at which the ladder entered L3 from below (it starts at L0)."""
+    levels = [Level.L0, *(r.level for r in reports)]
+    return [
+        i for i in range(len(reports)) if levels[i + 1] is Level.L3 and levels[i] is not Level.L3
+    ]
+
+
+def test_a_lasting_novelty_escalates_once_and_re_arms_when_it_clears(
+    spec: InterfaceSpec, tiny_cfg: ModelConfig
+) -> None:
+    # Two novel stretches (decisions 2-20 and 25-38: the score of decision i is call i + 1);
+    # between and after them the scene is familiar. Dispersion plays no part.
+    novelty = _Novelty(((3, 22), (26, 40)))
+    stack = _always_advancing(
+        spec,
+        tiny_cfg,
+        ood=OodMonitor(novelty),  # type: ignore[arg-type]
+        attenuation=AttenuationConfig(sigma_lo=1e8, sigma_crit=1e9),
+    )
+    reports = stack.lockstep().run(200, keep_reports=True).reports
+    up = _escalations(reports)
+    resets = [i for i, r in enumerate(reports) if r.progress and 3 <= i < 21]
+    # The ladder came back to L0 several times inside the first stretch (progress events),
+    # yet each stretch escalated once: neither the hard cause nor the LC-NE wake (o_t = 2
+    # alone reaches theta_0) fires again until the score has dropped back to normal.
+    assert len(resets) >= 2, resets
+    assert len([i for i in up if i < 23]) == 1, up
+    assert len([i for i in up if 23 <= i < 41]) == 1, up  # re-armed after the clear spell
+    assert len(up) == 2, up
+
+
+def test_a_lasting_uncertainty_escalates_once(spec: InterfaceSpec, tiny_cfg: ModelConfig) -> None:
+    # sigma_bar is above a vanishing sigma_crit at every decision: one lasting condition.
+    stack = _always_advancing(
+        spec, tiny_cfg, attenuation=AttenuationConfig(sigma_lo=0.0, sigma_crit=1e-9)
+    )
+    reports = stack.lockstep().run(160, keep_reports=True).reports
+    progress = [i for i, r in enumerate(reports) if r.progress]
+    assert len(progress) >= 3  # the ladder went back to L0 several times
+    assert len(_escalations(reports)) == 1, _escalations(reports)
