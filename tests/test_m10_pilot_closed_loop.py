@@ -6,19 +6,21 @@
 * ``sigma_lo`` / ``sigma_crit`` are quantiles of the filtered runtime statistic (Eq. 5).
 * A non-positive conformal ``tau`` is left out of the calibration, with a warning.
 * Lasting conditions (NOVEL, UNCERTAINTY) escalate once per contiguous episode.
+* Eq. (30) in the units of M3 does not oppose the latent spread VICReg sets.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import json
+import math
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pytest
 import torch
-from conftest import rng_for
+from conftest import SEED, rng_for
 
 from brain_vpa.amygdala.attenuation import AttenuationConfig
 from brain_vpa.app.assembly import build_stack, load_models
@@ -40,6 +42,7 @@ from brain_vpa.runtime.fast_loop import FastLoopConfig
 from brain_vpa.training import calibrate
 from brain_vpa.training.common import Stage1Config, Stage2Config, save_models
 from brain_vpa.training.data import Episode, EpisodeSet, synthetic_episodes
+from brain_vpa.training.losses import bilipschitz_loss, task_distance_scale
 from brain_vpa.training.train_stage1_jepa import Stage1Trainer
 from brain_vpa.training.train_stage2_flow import Stage2Trainer
 
@@ -303,3 +306,69 @@ def test_a_lasting_uncertainty_escalates_once(spec: InterfaceSpec, tiny_cfg: Mod
     progress = [i for i, r in enumerate(reports) if r.progress]
     assert len(progress) >= 3  # the ladder went back to L0 several times
     assert len(_escalations(reports)) == 1, _escalations(reports)
+
+
+# ===========================================================================
+# Eq. (30) in the units of M3
+# ===========================================================================
+def test_m3_units_make_eq30_scale_free_and_compatible_with_the_vicreg_spread() -> None:
+    generator = torch.Generator().manual_seed(SEED)
+    d, gamma = 256, 1.0
+    y = torch.randn(64, 5, generator=generator) * torch.tensor([2.0, 2.0, 0.1, 1.0, 1.0])
+    r_y = task_distance_scale([y.numpy()])
+    # sqrt(2 tr Cov(y)) is the root-mean-square distance of two independent draws.
+    pairs = torch.cdist(y.double(), y.double()).pow(2).sum() / (64 * 63)
+    assert r_y == pytest.approx(math.sqrt(float(pairs)), rel=0.05)
+    # An embedding with the total spread VICReg asks for (E||z - z'||^2 = 2 d gamma^2) that is
+    # bi-Lipschitz with one constant: z = lambda* Q y, lambda* = sqrt(2 d) gamma / r_y.
+    q, _ = torch.linalg.qr(torch.randn(d, 5, generator=generator))
+    unit = math.sqrt(2.0 * d) * gamma
+    z = (unit / r_y) * y @ q.T
+
+    def loss(z_: torch.Tensor, y_: torch.Tensor, **units: Any) -> float:
+        return float(
+            bilipschitz_loss(
+                z_,
+                y_,
+                mu0=0.5,
+                l0=4.0,
+                nuisance_scale=0.0,
+                generator=torch.Generator().manual_seed(1),
+                **units,
+            )
+        )
+
+    raw = loss(z, y)  # Eq. (30) in the units of z and y with L0 = 4 < lambda*
+    scaled = loss(z, y, z_scale=unit, y_scale=r_y)
+    assert raw > 10.0 and scaled == 0.0  # the conflict, and its removal
+    # Scale-free: the same value for any latent scale and task-state unit.
+    assert loss(3.0 * z, y, z_scale=3.0 * unit, y_scale=r_y) == pytest.approx(scaled)
+    noisy = z + torch.randn(z.shape, generator=generator)
+    base = loss(noisy, y, z_scale=unit, y_scale=r_y)
+    assert loss(3.0 * noisy, y, z_scale=3.0 * unit, y_scale=r_y) == pytest.approx(base, rel=1e-4)
+    assert loss(noisy, 2.0 * y, z_scale=unit, y_scale=2.0 * r_y) == pytest.approx(base, rel=1e-4)
+    # Negative control: in raw units the value moves with the latent scale.
+    assert loss(3.0 * noisy, y) != pytest.approx(loss(noisy, y))
+    with pytest.raises(ValueError):
+        loss(z, y, z_scale=0.0)
+
+
+def test_stage1_measures_r_y_once_and_keeps_it_across_a_resume(
+    spec: InterfaceSpec, tiny_cfg: ModelConfig
+) -> None:
+    device = torch.device("cpu")
+    data = EpisodeSet(_episodes(spec), spec, nu=tiny_cfg.nu)
+    trainer = Stage1Trainer(spec, Stage1Config(model=tiny_cfg), device)
+    r_y = trainer.prepare_bilipschitz(data)
+    states = [e.task_state for e in data.episodes]
+    assert r_y is not None and r_y == pytest.approx(task_distance_scale(states))
+    batch = data.batch(rng_for(102).integers(0, len(data), size=16))
+    trainer.step(batch)
+    continued = Stage1Trainer(spec, Stage1Config(model=tiny_cfg), device)
+    continued.load_training_state(trainer.training_state())
+    assert continued.task_scale == r_y
+    assert continued.prepare_bilipschitz(data) == r_y  # measured once
+    raw = Stage1Trainer(spec, Stage1Config(model=tiny_cfg, bilipschitz_units="raw"), device)
+    assert raw.prepare_bilipschitz(data) is None
+    with pytest.raises(ValueError, match="bilipschitz_units"):
+        Stage1Config(bilipschitz_units="metres")
