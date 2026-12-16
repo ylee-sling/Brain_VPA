@@ -36,7 +36,7 @@ import yaml
 
 from ..basal_ganglia.milestone_fsm import conformal_threshold
 from ..cerebellum.forward import dispersion
-from ..models import TINY_MODEL, ModelConfig, SubcorticalModels
+from ..models import TINY_MODEL, ModelConfig, SubcorticalModels, checkpoint_routing
 from ..numerics import KnnScore
 from .common import resolve_spec
 from .data import EpisodeSet, synthetic_episodes
@@ -268,9 +268,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     args.out.mkdir(parents=True, exist_ok=True)
     spec = resolve_spec(args.embodiment)
     cfg = ModelConfig(**TINY_MODEL) if args.tiny else ModelConfig()
-    models = SubcorticalModels(spec, cfg)
+    payload: dict[str, Any] | None = None
     if args.checkpoint is not None:
-        payload: dict[str, Any] = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
+        payload = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
+        # The checkpoint decides how its solver output is decoded (K1, K2).
+        cfg = cfg.with_routing(checkpoint_routing(payload))
+    models = SubcorticalModels(spec, cfg)
+    if payload is not None:
         models.load_checkpoint(payload)
     models.to(torch.device(args.device)).eval()
     summary: dict[str, Any] = {}

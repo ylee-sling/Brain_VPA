@@ -172,6 +172,18 @@ measurements and must be identified on the target before any Stage S1 claim.
 | E19 | Shards keep `x_`-prefixed extras (ignored by the loader), a JSON sidecar per episode, and a manifest per iteration; names are `dagger-<tag>-<seed>.npz`, so iterations aggregate in one directory. | Provenance without touching the training format. |
 | E20 | In A2 without the shield, the governor's safe-speed cap (Proposition 4) still slows the vehicle before obstacles. Tests isolate the shield with `governor: none`. | Two independent layers; A2 removes only the amygdala's. |
 
+## NCP pilot fixes (Milestone 10)
+
+The one-day NCP pilot (it0, it1) converged in both stages and flew 0-2 % of 50 test missions,
+all timeouts, no collision. A diagnostic on the pilot's checkpoint and its reproduction on the
+CPU at tiny scale traced the timeouts to the decisions below. Numbers marked CPU come from
+that reproduction (60 expert episodes, tiny models, 2,000 steps per stage).
+
+| # | Decision | Reason |
+|---|---|---|
+| N1 | K2 is off by default (`model.k2: false` in `ModelConfig`, `configs/train_stage2.yaml` and the stack YAML) and remains the A7 ablation arm. | Under K1 the solver sees `a_bar` only through `z_hat`, and the decode `A = 1 a_bar^T + s_Delta Delta` passes the previous command to the output with unit gain. Where `z_hat` does not reveal `a_bar` (featureless frames), the closed loop integrates the predicted innovations: the pilot's learner flew away from the goal at 1.93 m/s, the shield's cap. CPU, same data, Stage 1 and steps: K2 on 0/6, goal alignment +0.20; K2 off 6/6, +0.90; K1 off with K2 on 3/6, +0.72. Swap test of H4: a swapped `a_bar` moves the output by 0.380 m/s (the mean `abs(a_bar - a_bar')` is 0.381) against 0.019 for a swapped image; without K2, 0.003 against 0.077. Under K2, `L_swap` (T4) acts on innovations, so it asks the decoded tail to follow `a_bar` one for one. The paper treats K1-K5 as hypotheses (Section 3.3.3, H4). |
+| N2 | Checkpoints record `routing = {k1, k2}`, and `load_checkpoint` refuses a mismatch; a payload without a record was trained with `k1 = k2 = true`, the defaults then. Stage 2 skips the check when it starts from a Stage 1 checkpoint (no solver is trained yet), as does a resumed Stage 1 run. `brain-vpa-calibrate` builds its models with the checkpoint's switches. A7 arms set both switches explicitly. | Under K2 and without it the solver's output has the same shape: a mismatch loaded, ran without error and decoded wrongly. |
+
 ## Not in this release
 
 C++20 reflex tier, trained weights, measured latency, power and memory on a Jetson, Stage S1

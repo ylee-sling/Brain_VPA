@@ -7,8 +7,9 @@ The anti-copycat suite of Section 3.3.3 is applied as follows:
 
 K1  the conditioning ``e_t`` never contains the efference copy or the measured velocity
     (``ModelConfig.k1``); the previous command reaches the solver only through ``z_hat``.
-K2  the solver is trained on innovations normalised by ``s_Delta``, estimated from the data
-    at the start of the run and stored in the checkpoint.
+K2  with ``model.k2`` (the A7 ablation arm, off by default) the solver is trained on
+    innovations normalised by ``s_Delta``. The scale is estimated from the data at the start
+    of every run and stored in the checkpoint, with the routing switches the run used.
 K3  chunk targets are the privileged expert's commands whenever the data carries them (states
     collected under perturbed commands), and ``L_swap`` (Eq. 33) penalises dependence of the
     chunk tail on the previous command.
@@ -79,6 +80,7 @@ class Stage2Trainer(TrainerCore):
     """
 
     kind = "stage2"
+    trains_solver = True
 
     def __init__(
         self,
@@ -92,7 +94,8 @@ class Stage2Trainer(TrainerCore):
         self.models = SubcorticalModels(spec, cfg.model)
         if stage1 is not None:
             payload: dict[str, Any] = torch.load(stage1, map_location="cpu", weights_only=True)
-            self.models.load_checkpoint(payload)
+            # The first stage trains no solver: its K2 switch carries no meaning here.
+            self.models.load_checkpoint(payload, check_routing=False)
         self.models.to(device)
         self._modes(training=True)
         for module in (self.models.encoder, self.models.predictor):

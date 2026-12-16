@@ -279,7 +279,8 @@ brain-vpa-train-stage1 --config configs/train_stage1.yaml \
     --data /data/brain_vpa/stage1 --out runs/stage1 --device cuda
 
 # Stage 2: selector and flow-matching solver on the frozen first stage
-#   K1 routing, K2 innovation targets, K3 L_swap (Eq. 33), K5 L_FEL (Eq. 34)
+#   K1 routing, K3 L_swap (Eq. 33), K5 L_FEL (Eq. 34); K2 innovation targets is the
+#   A7 ablation (model.k2: true), off by default (docs/DECISIONS.md N1)
 brain-vpa-train-stage2 --config configs/train_stage2.yaml \
     --stage1 runs/stage1/best.pt --data /data/brain_vpa/stage2 --out runs/stage2 --device cuda
 

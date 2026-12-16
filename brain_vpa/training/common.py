@@ -484,6 +484,8 @@ class TrainerCore:
     """
 
     kind: str = ""
+    #: The stage trains the solver, so a continuation must keep its routing (K1, K2).
+    trains_solver: bool = False
     cfg: Any
     models: SubcorticalModels
     parameters: list[nn.Parameter]
@@ -567,7 +569,7 @@ class TrainerCore:
             raise ValueError(f"not a {self.kind} training state: kind {state.get('kind')!r}")
         if state.get("version") != STATE_VERSION:
             raise ValueError(f"unsupported training-state version {state.get('version')!r}")
-        self.models.load_checkpoint(state["models"])
+        self.models.load_checkpoint(state["models"], check_routing=self.trains_solver)
         self.optimiser.load_state_dict(state["optimiser"])
         self.step_index = int(state["step"])
         self._load_rng_state(state["rng"])

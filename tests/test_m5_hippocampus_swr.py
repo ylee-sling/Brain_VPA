@@ -350,9 +350,15 @@ def test_segments_are_cut_at_surprise_and_flag_boundaries() -> None:
 # ===========================================================================
 # Synthetic store: routine flight plus recoveries that share one manoeuvre
 # ===========================================================================
+def _swr_cfg(tiny_cfg: ModelConfig) -> ModelConfig:
+    """Untrained models under K2: innovation targets make a weave surprising against routine
+    flight even before training, which is what these tests of the SWR machinery need."""
+    return dataclasses.replace(tiny_cfg, k2=True)
+
+
 def _models(spec: InterfaceSpec, tiny_cfg: ModelConfig) -> SubcorticalModels:
     torch.manual_seed(5)
-    models = SubcorticalModels(spec, tiny_cfg).eval()
+    models = SubcorticalModels(spec, _swr_cfg(tiny_cfg)).eval()
     models.codec.set_scale(torch.full((spec.d_action,), 0.5))  # innovation scale s_Delta (K2)
     with torch.no_grad():  # a trained selector is confident; an untrained one is nearly uniform
         models.selector.head.weight.mul_(40.0)
@@ -840,7 +846,7 @@ def test_registry_versions_growth_cap_and_rollback(
         {6: "sidestep"},
         ("sidestep-when-boxed",),
     )
-    restored = SubcorticalModels(spec, tiny_cfg)
+    restored = SubcorticalModels(spec, _swr_cfg(tiny_cfg))
     assert registry.load_into(restored).version == 1 and restored.n_primitives == 7
     for name, parameter in grown.named_parameters():
         assert torch.equal(parameter, dict(restored.named_parameters())[name]), name
@@ -858,7 +864,7 @@ def test_registry_versions_growth_cap_and_rollback(
     (tmp_path / "v0002.staging").mkdir()  # a cycle that crashed while writing
     assert registry.versions() == [0, 1] and registry.current == 1
     assert registry.rollback() == 0 and registry.current == 0  # back to the parent
-    fresh = SubcorticalModels(spec, tiny_cfg)
+    fresh = SubcorticalModels(spec, _swr_cfg(tiny_cfg))
     assert registry.load_into(fresh).n_primitives == 6 and registry.rules() == []
     assert registry.rollback(1) == 1 and registry.manifest().skills == {6: "sidestep"}
     with pytest.raises(ValueError):
@@ -953,7 +959,7 @@ def test_consolidation_cycle_installs_a_skill_admits_a_rule_and_commits(
     assert registry.versions() == [0, 1] and registry.current == 1
     info = registry.manifest()
     assert info.n_primitives == 7 and info.rule_ids == ("sidestep-when-boxed",) and 6 in info.skills
-    promoted = SubcorticalModels(spec, tiny_cfg)
+    promoted = SubcorticalModels(spec, _swr_cfg(tiny_cfg))
     registry.load_into(promoted)
     routine = routine_window(store, nu=5, max_gap_us=200_000, limit=10_000, rng=rng_for(63))
     assert (

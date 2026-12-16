@@ -31,7 +31,7 @@ model:
   backbone_weights: null
   lora_rank: 8
   k1: true                  # efference copy and measured velocity go to P_omega only
-  k2: true                  # innovation-normalised solver targets
+  k2: false                 # innovation-normalised targets: the A7 ablation arm (DECISIONS N1)
   nu: 5                     # prediction stride of P_omega: 5 decisions = 0.1 s at 50 Hz
 
 fast:
