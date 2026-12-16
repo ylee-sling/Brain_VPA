@@ -4,8 +4,13 @@
 
 * ``identify_delay``: fits the dead time ``T_dead`` and the first-order lag ``T_lag`` of the
   velocity loop from a logged command and response (remedy S2; inputs of Proposition 4).
-* split-conformal gate threshold ``tau`` (Lemma 1) from held-out episodes;
-* dispersion thresholds ``sigma_lo`` and ``sigma_crit`` as quantiles of validation dispersion;
+* split-conformal gate threshold ``tau`` (Lemma 1) from held-out episodes; a threshold that
+  is not positive (held-out frames identical to their milestone frame) is left out with a
+  warning, so the stack keeps its variance-scaled default ``tau*``;
+* dispersion thresholds ``sigma_lo`` and ``sigma_crit`` as quantiles of the statistic the
+  amygdala compares: the filtered dispersion of Eq. (5), replayed over whole held-out
+  episodes from zero as in a mission, standstill and hold decisions included. The release
+  rate ``alpha_sigma`` is written with them;
 * k-NN banks for the latent support test (G1) and the thalamic OOD score (G2);
 * decision-latency profile of this machine for the governor's configuration set.
 
@@ -23,6 +28,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import sys
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -34,17 +40,20 @@ import numpy.typing as npt
 import torch
 import yaml
 
+from ..amygdala.attenuation import AttenuationConfig
 from ..basal_ganglia.milestone_fsm import conformal_threshold
-from ..cerebellum.forward import dispersion
+from ..cerebellum.forward import dispersion, filter_dispersion
 from ..models import TINY_MODEL, ModelConfig, SubcorticalModels, checkpoint_routing
 from ..numerics import KnnScore
 from .common import resolve_spec
-from .data import EpisodeSet, synthetic_episodes
+from .data import Episode, EpisodeSet, synthetic_episodes
 from .shards import cached_episodes
 
 __all__ = [
+    "CalibrationResult",
     "DelayModel",
     "calibrate_from_episodes",
+    "dispersion_profile",
     "gate_scores",
     "identify_delay",
     "main",
@@ -153,6 +162,58 @@ def gate_scores(
     )
 
 
+@torch.no_grad()
+def dispersion_profile(
+    models: SubcorticalModels,
+    episodes: Sequence[Episode],
+    *,
+    alpha_sigma: float,
+    batch_size: int = 64,
+    max_decisions: int = 20_000,
+) -> tuple[F64, F64]:
+    """Dispersion of every decision of whole held-out episodes, raw and filtered.
+
+    The amygdala compares the filtered dispersion of Eq. (5) with ``sigma_lo`` and
+    ``sigma_crit``: a peak-holding filter that starts from zero at the start of a mission and
+    is fed, decision after decision, with the dispersion of the forward heads on
+    ``(z_t, u_t, a_bar_t)``. Each episode is replayed in decision order through the same filter
+    (:func:`~brain_vpa.cerebellum.forward.filter_dispersion`), standstill and hold decisions
+    included, so that quantiles of the result describe the statistic the runtime acts on.
+    Whole episodes are taken in order until ``max_decisions`` is reached (at least one).
+
+    Returns:
+        ``(sigma, sigma_bar)``: raw and filtered dispersion, each ``(N,)`` float64.
+    """
+    if batch_size < 1 or max_decisions < 1:
+        raise ValueError("batch_size and max_decisions must be positive")
+    scale = float(models.latent_scale.item())
+    device = models.latent_scale.device
+    raw: list[F64] = []
+    filtered: list[F64] = []
+    used = 0
+    for episode in episodes:
+        if used >= max_decisions:
+            break
+        length = len(episode)
+        sigma = np.empty(length, dtype=np.float64)
+        for start in range(0, length, batch_size):
+            stop = min(start + batch_size, length)
+            frames = torch.from_numpy(np.array(episode.views[start:stop]))  # a writable copy
+            views = frames.to(device).float().div_(255.0)  # the transform of Batch.to
+            # Copies: the arrays of a memory-mapped shard are read-only.
+            u = torch.from_numpy(np.array(episode.u[start:stop], dtype=np.int64)).to(device)
+            command = np.array(episode.action[start:stop], dtype=np.float32)
+            z, _ = models.encode(views)
+            heads = models.predict(z, u, torch.from_numpy(command).to(device))
+            sigma[start:stop] = _host(dispersion(heads, scale).double())
+        raw.append(sigma)
+        filtered.append(filter_dispersion(sigma, alpha_sigma))
+        used += length
+    if not raw:
+        raise ValueError("no episodes to profile")
+    return np.concatenate(raw), np.concatenate(filtered)
+
+
 def profile_latency(models: SubcorticalModels, *, repeats: int, seed: int = 0) -> dict[str, Any]:
     """Wall-clock latency of one decision (encode, select, predict, solve) on this machine,
     for each ``(K, n_e)``: median and 99th percentile [us]. Run it on the target board in the
@@ -196,32 +257,76 @@ def profile_latency(models: SubcorticalModels, *, repeats: int, seed: int = 0) -
     return out
 
 
+@dataclass(frozen=True, slots=True, eq=False)
+class CalibrationResult:
+    """What :func:`calibrate_from_episodes` computed.
+
+    Attributes:
+        overrides: a mapping that overrides ``StackConfig`` fields (``calibration.yaml``).
+        arrays: the arrays of ``calibration.npz`` (k-NN banks and their scales, the gate
+            scores, the raw and filtered dispersion profile).
+        warnings: thresholds that were left out, and why.
+    """
+
+    overrides: dict[str, Any]
+    arrays: dict[str, Any]
+    warnings: tuple[str, ...]
+
+
 def calibrate_from_episodes(
     models: SubcorticalModels,
     data: EpisodeSet,
     *,
     eps: float = 0.05,
     sigma_quantiles: tuple[float, float] = (0.90, 0.99),
+    alpha_sigma: float = AttenuationConfig().alpha_sigma,
     batches: int = 16,
     batch_size: int = 32,
+    max_decisions: int = 20_000,
     seed: int = 0,
-) -> tuple[dict[str, Any], dict[str, Any]]:
+) -> CalibrationResult:
     """Compute the calibrated thresholds and the k-NN banks.
 
-    Returns:
-        ``(overrides, arrays)``: a mapping that overrides ``StackConfig`` fields, and the
-        arrays of ``calibration.npz`` (support bank, OOD bank and their scales).
+    Args:
+        eps: false-pass level of Lemma 1.
+        sigma_quantiles: quantiles of the filtered dispersion that become ``sigma_lo`` and
+            ``sigma_crit``.
+        alpha_sigma: release rate of the runtime filter of Eq. (5); written with the
+            thresholds, so that the stack filters with the constant they were set for.
+        batches, batch_size: samples for the gate scores and the k-NN banks.
+        max_decisions: decisions of the dispersion profile (whole episodes, in order).
     """
     rng = np.random.default_rng(seed)
     spec_dtype = models.spec.latent_dtype
-    scores, sigmas, latents, tokens = gate_scores(
+    scores, _, latents, tokens = gate_scores(
         models, data, batches=batches, batch_size=batch_size, rng=rng
     )
+    warnings: list[str] = []
     tau = conformal_threshold(scores, eps)
+    fast: dict[str, Any] = {}
+    if math.isfinite(tau) and tau > 0.0:
+        fast["gate_threshold"] = float(tau)
+    else:
+        zero = float(np.mean(scores <= 0.0))
+        warnings.append(
+            f"conformal gate threshold tau = {tau:.6g} is not positive: {zero:.0%} of the "
+            "held-out distances ||z_t - z_g|| are zero (frames identical to their milestone "
+            "frame), so the latent gate cannot separate them. fast.gate_threshold is left "
+            "out and the stack keeps its default tau* = gate_kappa sqrt(2 d) gamma_bar*; gate "
+            "geometrically (runtime option preconditions) or calibrate on distinguishable "
+            "frames."
+        )
     # Goal latents travel as FP16 on the D-bus; the bank holds the same representable values,
     # so that a retrieved goal is a bank entry exactly.
     latents = latents.astype(spec_dtype).astype(np.float64)
-    sigma_lo, sigma_crit = (float(np.quantile(sigmas, q)) for q in sigma_quantiles)
+    sigma, sigma_bar = dispersion_profile(
+        models,
+        data.episodes,
+        alpha_sigma=alpha_sigma,
+        batch_size=max(batch_size, 64),
+        max_decisions=max_decisions,
+    )
+    sigma_lo, sigma_crit = (float(np.quantile(sigma_bar, q)) for q in sigma_quantiles)
     if sigma_crit <= sigma_lo:
         sigma_crit = sigma_lo * 1.5 + 1e-6
     k = min(5, latents.shape[0] - 1)
@@ -232,10 +337,15 @@ def calibrate_from_episodes(
 
     support = KnnScore(latents, k=k, min_scale=resolution(latents))
     ood = KnnScore(tokens, k=k, min_scale=resolution(tokens))
-    overrides = {
-        "fast": {"gate_threshold": float(tau)},
-        "attenuation": {"sigma_lo": sigma_lo, "sigma_crit": sigma_crit},
+    overrides: dict[str, Any] = {
+        "attenuation": {
+            "sigma_lo": sigma_lo,
+            "sigma_crit": sigma_crit,
+            "alpha_sigma": float(alpha_sigma),
+        },
     }
+    if fast:
+        overrides["fast"] = fast
     arrays: dict[str, Any] = {
         "support_bank": latents.astype(np.float32),
         "support_scale": np.array(support.scale),
@@ -243,8 +353,10 @@ def calibrate_from_episodes(
         "ood_scale": np.array(ood.scale),
         "gate_scores": scores,
         "eps": np.array(eps),
+        "sigma_raw": sigma,
+        "sigma_bar": sigma_bar,
     }
-    return overrides, arrays
+    return CalibrationResult(overrides, arrays, tuple(warnings))
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -255,6 +367,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--synthetic", action="store_true")
     parser.add_argument("--tiny", action="store_true", help="tiny model, for smoke tests")
     parser.add_argument("--eps", type=float, default=0.05, help="false-pass level of Lemma 1")
+    parser.add_argument(
+        "--alpha-sigma",
+        type=float,
+        default=AttenuationConfig().alpha_sigma,
+        help="release rate of the dispersion filter (Eq. 5) the thresholds are set for",
+    )
+    parser.add_argument(
+        "--max-decisions",
+        type=int,
+        default=20_000,
+        help="decisions of whole held-out episodes in the dispersion profile",
+    )
     parser.add_argument("--delay-log", type=Path, help=".npz with t_us, command, response")
     parser.add_argument("--profile-latency", type=int, default=0, metavar="N")
     parser.add_argument("--embodiment", default="quadrotor_px4_sitl")
@@ -293,10 +417,29 @@ def main(argv: Sequence[str] | None = None) -> int:
             else cached_episodes(args.data, spec, cache_dir=args.cache_dir, progress=print)
         )
         data = EpisodeSet(episodes, spec, nu=cfg.nu)
-        overrides, arrays = calibrate_from_episodes(models, data, eps=args.eps)
-        (args.out / "calibration.yaml").write_text(yaml.safe_dump(overrides), encoding="utf-8")
-        np.savez(args.out / "calibration.npz", **arrays)
-        summary["thresholds"] = overrides
+        result = calibrate_from_episodes(
+            models,
+            data,
+            eps=args.eps,
+            alpha_sigma=args.alpha_sigma,
+            max_decisions=args.max_decisions,
+        )
+        for warning in result.warnings:
+            print(f"warning: {warning}", file=sys.stderr)
+        (args.out / "calibration.yaml").write_text(
+            yaml.safe_dump(result.overrides), encoding="utf-8"
+        )
+        np.savez(args.out / "calibration.npz", **result.arrays)
+        summary["thresholds"] = result.overrides
+        summary["warnings"] = list(result.warnings)
+        profile = result.arrays["sigma_bar"]
+        summary["dispersion"] = {
+            "decisions": int(profile.shape[0]),
+            "raw_quantiles": [
+                float(np.quantile(result.arrays["sigma_raw"], q)) for q in (0.9, 0.99)
+            ],
+            "filtered_quantiles": [float(np.quantile(profile, q)) for q in (0.9, 0.99)],
+        }
     if args.profile_latency > 0:
         summary["latency"] = profile_latency(models, repeats=args.profile_latency)
     (args.out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")

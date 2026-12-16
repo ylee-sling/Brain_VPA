@@ -34,6 +34,7 @@ from ..basal_ganglia.escalation import (
 )
 from ..basal_ganglia.milestone_fsm import MilestoneFSM, ProgressTracker, default_threshold
 from ..brainstem.lc_ne import LcNeConfig, SolverNoise, surprise
+from ..cerebellum.forward import filter_step
 from ..contracts.buses import BusSet, LatestValue, RaiseStatus, Resolution, SpscRing
 from ..contracts.packets import (
     EnergyThermalState,
@@ -434,9 +435,7 @@ class FastLoop:
                 forced_u=forced,
             )
             u = out.u
-            self._sigma_bar = max(
-                out.sigma, (1.0 - cfg.alpha_sigma) * self._sigma_bar + cfg.alpha_sigma * out.sigma
-            )
+            self._sigma_bar = filter_step(self._sigma_bar, out.sigma, cfg.alpha_sigma)
             chunk = np.clip(np.nan_to_num(out.chunk.double().numpy()), -1.0e4, 1.0e4)
         self._sigma_hist.append(self._sigma_bar)
         self._buses.x.publish(

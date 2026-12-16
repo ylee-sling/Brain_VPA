@@ -3,24 +3,32 @@
 """Fixes from the NCP pilot.
 
 * Checkpoints record their routing switches (K1, K2) and a mismatched load is refused.
+* ``sigma_lo`` / ``sigma_crit`` are quantiles of the filtered runtime statistic (Eq. 5).
+* A non-positive conformal ``tau`` is left out of the calibration, with a warning.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import json
 from pathlib import Path
 
+import numpy as np
 import pytest
 import torch
+from conftest import rng_for
 
+from brain_vpa.amygdala.attenuation import AttenuationConfig
 from brain_vpa.app.assembly import load_models
 from brain_vpa.app.calibration import load_calibration
+from brain_vpa.cerebellum.forward import DispersionFilter, filter_dispersion, filter_step
 from brain_vpa.config import StackConfig
 from brain_vpa.contracts import InterfaceSpec
 from brain_vpa.eval.registry import ARMS
 from brain_vpa.models import LEGACY_ROUTING, ModelConfig, SubcorticalModels, checkpoint_routing
 from brain_vpa.training import calibrate
 from brain_vpa.training.common import Stage1Config, Stage2Config, save_models
+from brain_vpa.training.data import Episode, EpisodeSet, synthetic_episodes
 from brain_vpa.training.train_stage1_jepa import Stage1Trainer
 from brain_vpa.training.train_stage2_flow import Stage2Trainer
 
@@ -101,3 +109,92 @@ def test_a7_arms_set_both_routing_switches_explicitly() -> None:
     flipped = StackConfig(model=ModelConfig(k1=False, k2=True))
     assert not ARMS["A7.k1"].stack_config(flipped).model.k2
     assert ARMS["A7.k1"].stack_config(flipped).model.k1
+
+
+# ===========================================================================
+# sigma_lo and sigma_crit on the filtered runtime statistic (Eq. 5)
+# ===========================================================================
+def test_dispersion_filter_is_one_function_for_runtime_and_calibration() -> None:
+    sigmas = np.abs(rng_for(101).standard_normal(400)) * 0.1
+    sigmas[100:104] = 0.9  # a burst
+    replayed = filter_dispersion(sigmas, 0.05)
+    reference = DispersionFilter(alpha_sigma=0.05)
+    assert np.array_equal(replayed, [reference.update(float(s)) for s in sigmas])
+    level, by_step = 0.0, []
+    for sigma in sigmas:  # the fast loop's update
+        level = filter_step(level, float(sigma), 0.05)
+        by_step.append(level)
+    assert np.array_equal(replayed, by_step)
+    assert bool((replayed >= sigmas).all())  # attack fast
+    assert replayed[110] >= 0.9 * 0.95**7 > sigmas[110]  # release slowly (7 steps after)
+    with pytest.raises(ValueError):
+        filter_dispersion(sigmas, 0.0)
+    # Why the thresholds must be set on the filtered statistic: in flight the dispersion comes
+    # in bursts, and the filter holds each burst for a while. A 99 % quantile of the raw values
+    # is exceeded by the filtered statistic far more often than 1 % of the time; a 99 %
+    # quantile of the filtered statistic is exceeded at the rate it was chosen for.
+    rng = rng_for(103)
+    bursty = np.full(2_000, 0.05) + np.abs(rng.standard_normal(2_000)) * 0.01
+    bursty[100::200] = rng.uniform(0.15, 0.4, size=10)  # rare disagreements of the heads
+    held = filter_dispersion(bursty, 0.05)
+    raw_q, held_q = float(np.quantile(bursty, 0.99)), float(np.quantile(held, 0.99))
+    assert float(np.mean(held >= raw_q)) > 0.05  # the raw calibration: brakes > 5x too often
+    assert float(np.mean(held >= held_q)) <= 0.01 + 1.0 / held.size
+
+
+def _episodes(spec: InterfaceSpec, *, constant_views: bool = False) -> list[Episode]:
+    episodes = synthetic_episodes(spec, n_episodes=4, length=48, seed=3)
+    if constant_views:
+        episodes = [dataclasses.replace(e, views=np.full_like(e.views, 128)) for e in episodes]
+    return episodes
+
+
+def test_dispersion_thresholds_are_quantiles_of_the_filtered_runtime_statistic(
+    spec: InterfaceSpec, tiny_cfg: ModelConfig
+) -> None:
+    models = SubcorticalModels(spec, tiny_cfg).eval()
+    data = EpisodeSet(_episodes(spec), spec, nu=tiny_cfg.nu)
+    result = calibrate.calibrate_from_episodes(models, data, alpha_sigma=0.05)
+    attenuation = result.overrides["attenuation"]
+    raw, filtered = result.arrays["sigma_raw"], result.arrays["sigma_bar"]
+    assert raw.shape == filtered.shape == (4 * 48,)  # every decision of every episode
+    # The filter restarts at zero for each episode, as at the start of a mission.
+    replayed = np.concatenate([filter_dispersion(part, 0.05) for part in np.split(raw, 4)])
+    assert np.array_equal(filtered, replayed)
+    assert attenuation["sigma_lo"] == pytest.approx(float(np.quantile(filtered, 0.90)))
+    assert attenuation["sigma_crit"] == pytest.approx(float(np.quantile(filtered, 0.99)))
+    assert attenuation["alpha_sigma"] == 0.05  # the constant the thresholds were set for
+    braked = float(np.mean(filtered >= attenuation["sigma_crit"]))
+    assert braked <= 0.01 + 1.0 / filtered.size  # the runtime brakes at the rate chosen
+    # The raw quantile (the old calibration) never lies above it: the filter holds peaks.
+    old = float(np.quantile(raw, 0.99))
+    assert old <= attenuation["sigma_crit"] and float(np.mean(filtered >= old)) >= braked
+    # The stack applies the release rate with the thresholds.
+    stack = StackConfig(attenuation=AttenuationConfig(**attenuation))
+    assert stack.attenuation.alpha_sigma == 0.05
+
+
+def test_non_positive_tau_is_left_out_with_a_warning(
+    spec: InterfaceSpec, tiny_cfg: ModelConfig, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    models = SubcorticalModels(spec, tiny_cfg).eval()
+    flat = EpisodeSet(_episodes(spec, constant_views=True), spec, nu=tiny_cfg.nu)
+    result = calibrate.calibrate_from_episodes(models, flat)
+    assert "fast" not in result.overrides and "attenuation" in result.overrides
+    assert len(result.warnings) == 1 and "tau = 0" in result.warnings[0]
+    # Negative control: distinguishable frames give a positive threshold and no warning.
+    varied = EpisodeSet(_episodes(spec), spec, nu=tiny_cfg.nu)
+    good = calibrate.calibrate_from_episodes(models, varied)
+    assert good.overrides["fast"]["gate_threshold"] > 0.0 and good.warnings == ()
+    # The command line warns, records the warning, and writes a calibration the stack loads.
+    data_dir = tmp_path / "flat"
+    data_dir.mkdir()
+    for i, episode in enumerate(_episodes(spec, constant_views=True)):
+        episode.save(data_dir / f"episode-{i}.npz")
+    out = tmp_path / "calibration"
+    assert calibrate.main(["--data", str(data_dir), "--tiny", "--out", str(out)]) == 0
+    assert "warning: conformal gate threshold tau = 0" in capsys.readouterr().err
+    summary = json.loads((out / "summary.json").read_text())
+    assert summary["warnings"] and "fast" not in summary["thresholds"]
+    applied = load_calibration(out)
+    assert "gate_threshold" not in applied.overrides.get("fast", {})

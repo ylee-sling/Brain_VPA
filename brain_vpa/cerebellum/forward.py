@@ -12,13 +12,22 @@ from __future__ import annotations
 
 import math
 
+import numpy as np
+import numpy.typing as npt
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
 from .lora import SkillGatedLinear
 
-__all__ = ["DispersionFilter", "ForwardPredictor", "dispersion", "ensemble_mean"]
+__all__ = [
+    "DispersionFilter",
+    "ForwardPredictor",
+    "dispersion",
+    "ensemble_mean",
+    "filter_dispersion",
+    "filter_step",
+]
 
 
 class _ForwardHead(nn.Module):
@@ -117,8 +126,40 @@ def dispersion(z_heads: Tensor, latent_scale: float) -> Tensor:
     return mean_sq.sqrt() / (math.sqrt(z_heads.shape[-1]) * latent_scale)
 
 
+def filter_step(sigma_bar: float, sigma: float, alpha_sigma: float) -> float:
+    """One update of the filter of Eq. (5):
+    ``sigma_bar <- max(sigma, (1 - alpha_sigma) * sigma_bar + alpha_sigma * sigma)``.
+
+    The fast loop and the calibration of ``sigma_lo`` and ``sigma_crit`` both call this, so
+    the thresholds are set on the statistic the amygdala compares. No validation: the fast
+    loop must not raise on a non-finite dispersion (:class:`DispersionFilter` validates).
+    """
+    return max(sigma, (1.0 - alpha_sigma) * sigma_bar + alpha_sigma * sigma)
+
+
+def filter_dispersion(
+    sigmas: npt.ArrayLike, alpha_sigma: float, initial: float = 0.0
+) -> npt.NDArray[np.float64]:
+    """The filter of Eq. (5) over the dispersions of one run of consecutive decisions, from
+    ``sigma_bar = initial`` (zero at the start of a mission, as in the fast loop).
+
+    Args:
+        sigmas: ``(T,)`` dispersions ``sigma_{t+nu}`` in decision order.
+        alpha_sigma: release rate ``alpha_sigma`` in ``(0, 1]``.
+    """
+    if not 0.0 < alpha_sigma <= 1.0:
+        raise ValueError("alpha_sigma must lie in (0, 1]")
+    values = np.asarray(sigmas, dtype=np.float64).reshape(-1)
+    out = np.empty_like(values)
+    level = float(initial)
+    for index, sigma in enumerate(values.tolist()):
+        level = filter_step(level, sigma, alpha_sigma)
+        out[index] = level
+    return out
+
+
 class DispersionFilter:
-    """Attack-fast, release-slow filter of Eq. (5).
+    """Attack-fast, release-slow filter of Eq. (5) (:func:`filter_step` with validation).
 
     ``sigma_bar <- max(sigma, (1 - alpha_sigma) * sigma_bar + alpha_sigma * sigma)``.
     """
@@ -136,5 +177,5 @@ class DispersionFilter:
     def update(self, sigma: float) -> float:
         if not math.isfinite(sigma) or sigma < 0.0:
             raise ValueError(f"sigma must be finite and >= 0, got {sigma}")
-        self._value = max(sigma, (1.0 - self._alpha) * self._value + self._alpha * sigma)
+        self._value = filter_step(self._value, sigma, self._alpha)
         return self._value
