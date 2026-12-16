@@ -9,8 +9,8 @@ VICReg queue, the latent-scale EMA and the random streams). The data path is che
 identical batches in RAM, through the memory-mapped cache, in forked and in spawned
 workers, and for keeping frames out of anonymous memory. Calibration is checked to mean
 the same thing to ``brain-vpa-run``, ``brain-vpa-eval`` and ``brain-vpa-collect``. Device
-safety is checked without a GPU: the losses run on fake CUDA tensors, where any CPU
-tensor mixed into the graph raises as it would on the device.
+safety is checked without a GPU: the losses run on fake tensors on a non-CPU device,
+where any CPU tensor mixed into the graph raises as it would on a GPU.
 """
 
 from __future__ import annotations
@@ -628,7 +628,7 @@ def test_collect_applies_the_calibration_like_brain_vpa_run(
 # ===========================================================================
 # Device safety without a GPU
 # ===========================================================================
-def _fake_cuda_tools() -> tuple[Any, Any, Any]:
+def _fake_device_tools() -> tuple[Any, Any, Any]:
     fake_tensor = pytest.importorskip("torch._subclasses.fake_tensor")
     stateless = pytest.importorskip("torch.nn.utils.stateless")
     if not hasattr(stateless, "_reparametrize_module"):  # pragma: no cover
@@ -636,25 +636,28 @@ def _fake_cuda_tools() -> tuple[Any, Any, Any]:
     return fake_tensor.FakeTensorMode, fake_tensor.FakeTensor, stateless._reparametrize_module
 
 
-def test_training_losses_stay_on_the_device_under_fake_cuda(
+def test_training_losses_stay_on_the_device_under_fake_tensors(
     spec: InterfaceSpec, tiny_cfg: ModelConfig
 ) -> None:
     """The losses and the step's state updates of both stages, with every parameter, buffer
-    and input a fake CUDA tensor: a CPU tensor created inside (a CPU generator's noise that
-    was not moved, a constant without a device) raises ``FakeTensorDeviceMismatchError``.
+    and input a fake tensor on a non-CPU device: a CPU tensor created inside (a CPU
+    generator's noise that was not moved, a constant without a device) raises
+    ``FakeTensorDeviceMismatchError``, as it would on a GPU.
 
-    ``fel_loss`` branches on the values of the shield mask, which fake tensors do not hold;
-    the stage-2 check runs without it, and the GPU smoke run covers that branch."""
-    mode_cls, fake_cls, reparametrize = _fake_cuda_tools()
-    cuda = torch.device("cuda")
+    The stand-in device is ``meta``, which every torch build has: the CPU-only build that CI
+    installs refuses ``cuda`` even for fake tensors, and the device checks are the same for
+    any device. ``fel_loss`` branches on the values of the shield mask, which fake tensors do
+    not hold; the stage-2 check runs without it, and the GPU smoke run covers that branch."""
+    mode_cls, fake_cls, reparametrize = _fake_device_tools()
+    device = torch.device("meta")
 
     def fake(mode: Any, t: torch.Tensor) -> Any:
         meta = torch.empty_strided(t.shape, t.stride(), dtype=t.dtype, device="meta")
-        out = fake_cls(mode, meta, cuda)
+        out = fake_cls(mode, meta, device)
         return out.requires_grad_(t.requires_grad) if t.is_floating_point() else out
 
     @contextlib.contextmanager
-    def on_fake_cuda(mode: Any, *modules: torch.nn.Module) -> Iterator[None]:
+    def on_fake_device(mode: Any, *modules: torch.nn.Module) -> Iterator[None]:
         with contextlib.ExitStack() as stack:
             for module in modules:
                 tensors = itertools.chain(module.named_parameters(), module.named_buffers())
@@ -694,25 +697,30 @@ def test_training_losses_stay_on_the_device_under_fake_cuda(
             cpu,
         )
         mode = mode_cls()
-        with mode, on_fake_cuda(mode, stage1.models, stage1.target, stage1.geometry):
+        with mode, on_fake_device(mode, stage1.models, stage1.target, stage1.geometry):
             if stage1.queue is not None:
                 stage1.queue._data = fake(mode, stage1.queue._data)
-            terms = stage1.losses(fake_batch(mode).to(cuda))
-            assert {str(v.device) for v in terms.losses.values()} == {"cuda:0"}
+            terms = stage1.losses(fake_batch(mode).to(device))
+            assert {v.device for v in terms.losses.values()} == {device}
             if stage1.queue is not None:
                 stage1.queue.push(terms.z_target)
-                assert stage1.queue.contents().device.type == "cuda"
+                assert stage1.queue.contents().device == device
             stage1._update_scale(terms.z)
-            assert stage1._scale is not None and stage1._scale.device.type == "cuda"
-            with pytest.raises(Exception, match=r"(?i)device"):  # negative control
+            assert stage1._scale is not None and stage1._scale.device == device
+            # Negative controls: a constant without a device, and a CPU generator's noise
+            # that was not moved, are both caught.
+            with pytest.raises(Exception, match=r"(?i)device"):
                 terms.z + torch.ones(8, spec.d_latent)
+            noise = torch.randn(terms.z.shape, generator=torch.Generator().manual_seed(0))
+            with pytest.raises(Exception, match=r"(?i)device"):
+                terms.z * noise
     stage2 = train_stage2_flow.Stage2Trainer(
         spec, Stage2Config(model=tiny_cfg, optim=OptimConfig(batch_size=8), lambda_fel=0.0), cpu
     )
     mode = mode_cls()
-    with mode, on_fake_cuda(mode, stage2.models):
-        terms2 = stage2.losses(fake_batch(mode).to(cuda))
-        assert {str(v.device) for v in terms2.losses.values()} == {"cuda:0"}
+    with mode, on_fake_device(mode, stage2.models):
+        terms2 = stage2.losses(fake_batch(mode).to(device))
+        assert {v.device for v in terms2.losses.values()} == {device}
         assert set(terms2.losses) == {"selector", "flow", "swap", "total"}
 
 
