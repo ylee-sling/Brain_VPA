@@ -1,7 +1,9 @@
 # Copyright (C) 2026 SLING AI Inc.
 # SPDX-License-Identifier: GPL-3.0-only
-"""Fixes from the NCP pilot.
+"""Fixes from the NCP pilot: a policy trained on expert demonstrations flies to its goals.
 
+* Closed loop: Stage 2 trained on collected expert demonstrations reaches its goals with
+  positive goal alignment; under K2 (negative control) the decode copies the previous command.
 * Checkpoints record their routing switches (K1, K2) and a mismatched load is refused.
 * ``sigma_lo`` / ``sigma_crit`` are quantiles of the filtered runtime statistic (Eq. 5).
 * A non-positive conformal ``tau`` is left out of the calibration, with a warning.
@@ -12,6 +14,7 @@
 from __future__ import annotations
 
 import dataclasses
+import itertools
 import json
 import math
 from pathlib import Path
@@ -36,15 +39,169 @@ from brain_vpa.contracts import (
 )
 from brain_vpa.diencephalon.thalamus.ood import OodMonitor
 from brain_vpa.embodiments.quadrotor import MockQuadrotor
+from brain_vpa.eval.dagger import BOOTSTRAP_RUNTIME, BOOTSTRAP_STACK, DaggerConfig, collect
+from brain_vpa.eval.missions import MissionConfig
+from brain_vpa.eval.recorder import DecisionLog, ResourceLog, RunLog, TickLog
 from brain_vpa.eval.registry import ARMS
+from brain_vpa.eval.runner import EpisodeMetrics, EvalConfig, goal_alignment, run_paired
+from brain_vpa.eval.scenarios import ScenarioConfig
 from brain_vpa.models import LEGACY_ROUTING, ModelConfig, SubcorticalModels, checkpoint_routing
 from brain_vpa.runtime.fast_loop import FastLoopConfig
 from brain_vpa.training import calibrate
-from brain_vpa.training.common import Stage1Config, Stage2Config, save_models
-from brain_vpa.training.data import Episode, EpisodeSet, synthetic_episodes
-from brain_vpa.training.losses import bilipschitz_loss, task_distance_scale
+from brain_vpa.training.common import OptimConfig, Stage1Config, Stage2Config, save_models
+from brain_vpa.training.data import Episode, EpisodeSet, load_episodes, synthetic_episodes
+from brain_vpa.training.losses import bilipschitz_loss, copycat_swap_test, task_distance_scale
 from brain_vpa.training.train_stage1_jepa import Stage1Trainer
 from brain_vpa.training.train_stage2_flow import Stage2Trainer
+
+#: Everything but the policy out of the way: no dispersion brake or UNCERTAINTY, no LC-NE wake
+#: (and, without a calibration, no OOD bank, so no NOVEL).
+QUIET = {"attenuation.sigma_lo": 1.0e8, "attenuation.sigma_crit": 1.0e9, "lcne.theta0": 1.0e9}
+DEMOS, STEPS, BATCH = 6, 250, 32
+
+
+# ===========================================================================
+# Closed loop: Stage 2 on expert demonstrations flies to its goals
+# ===========================================================================
+@pytest.fixture(scope="module")
+def demonstrations(
+    tmp_path_factory: pytest.TempPathFactory, spec: InterfaceSpec, tiny_cfg: ModelConfig
+) -> EpisodeSet:
+    """Expert demonstrations collected through the full stack (beta = 1, K3 perturbation),
+    exactly as the pilot's first round collects them."""
+    root = tmp_path_factory.mktemp("demonstrations")
+    torch.manual_seed(SEED)
+    summary = collect(DaggerConfig(episodes=DEMOS, tag="demo"), StackConfig(model=tiny_cfg), root)
+    assert len(summary.written) == DEMOS and summary.outcomes == {"success": DEMOS}
+    return EpisodeSet(load_episodes(root), spec, nu=tiny_cfg.nu)
+
+
+def _train_policy(
+    data: EpisodeSet, spec: InterfaceSpec, model: ModelConfig, path: Path
+) -> SubcorticalModels:
+    """Stage 2 on a frozen, untrained first stage (the solver reads the goal offset from
+    ``S_t``), saved as the runtime loads it."""
+    torch.manual_seed(SEED)
+    optim = OptimConfig(batch_size=BATCH, lr=2e-3, warmup_steps=20, max_steps=STEPS, seed=0)
+    trainer = Stage2Trainer(spec, Stage2Config(model=model, optim=optim), torch.device("cpu"))
+    trainer.calibrate_innovation_scale(data)
+    for batch in itertools.islice(data.batches(BATCH, np.random.default_rng(0)), STEPS):
+        trainer.step(batch)
+    models = trainer.deployable().eval()
+    save_models(models, path)
+    return models
+
+
+def _fly(path: Path, model: ModelConfig, missions: int = 3) -> list[EpisodeMetrics]:
+    """The learner on test worlds without a blocker on the line, geometric gate."""
+    cfg = dataclasses.replace(
+        EvalConfig(),
+        arms=("A2.both",),
+        episodes=missions,
+        policy="learner",
+        checkpoints={"*": str(path)},
+        stack_overrides={**BOOTSTRAP_STACK, **QUIET},
+        runtime=dict(BOOTSTRAP_RUNTIME),
+        scenario=ScenarioConfig(p_blocker=0.0),
+        mission=MissionConfig(duration_s=10.0),
+    )
+    return run_paired(cfg, StackConfig(model=model), progress=lambda _: None).episodes["A2.both"]
+
+
+def _swap(models: SubcorticalModels, data: EpisodeSet) -> tuple[dict[str, float], float]:
+    """The swap test of Hypothesis 4 on 128 demonstration samples, and the mean change of the
+    previous command over the same pairs."""
+    batch = data.batch(rng_for(100).integers(0, len(data), size=128))
+    with torch.no_grad():
+        z, _ = models.encode(batch.views)
+    partner = torch.randperm(128, generator=torch.Generator().manual_seed(7))
+    out = copycat_swap_test(
+        models,
+        z=z,
+        u=batch.u,
+        a_bar=batch.a_bar,
+        state=batch.state,
+        c_text=batch.c_text,
+        generator=torch.Generator().manual_seed(7),  # the same partners as above
+    )
+    return out, float((batch.a_bar[partner] - batch.a_bar).abs().mean())
+
+
+def test_stage2_policy_trained_on_expert_demonstrations_flies_to_its_goals(
+    demonstrations: EpisodeSet, spec: InterfaceSpec, tiny_cfg: ModelConfig, tmp_path: Path
+) -> None:
+    assert ModelConfig().k2 is False and tiny_cfg.k2 is False  # the default routing
+    models = _train_policy(demonstrations, spec, tiny_cfg, tmp_path / "policy.pt")
+    episodes = _fly(tmp_path / "policy.pt", tiny_cfg)
+    alignment = [e.goal_alignment for e in episodes]
+    assert all(e.success for e in episodes), [e.outcome for e in episodes]
+    assert min(alignment) > 0.7, alignment  # heads for its milestone
+    swap, _ = _swap(models, demonstrations)
+    # Hypothesis 4: the output depends less on the previous command than on the image or goal.
+    assert swap["swap_command"] < swap["swap_latent"], swap
+
+
+def test_negative_control_under_k2_the_decode_copies_the_previous_command(
+    demonstrations: EpisodeSet, spec: InterfaceSpec, tiny_cfg: ModelConfig, tmp_path: Path
+) -> None:
+    """Same data, same steps, K2 on: ``A = 1 a_bar^T + s_Delta Delta`` with ``a_bar`` hidden
+    from the solver (K1) passes the previous command to the output one for one, so the closed
+    loop integrates the predicted innovations instead of heading for the goal."""
+    k2 = dataclasses.replace(tiny_cfg, k2=True)
+    models = _train_policy(demonstrations, spec, k2, tmp_path / "policy.pt")
+    episodes = _fly(tmp_path / "policy.pt", k2)
+    assert not any(e.success for e in episodes), [e.outcome for e in episodes]
+    assert float(np.mean([e.goal_alignment for e in episodes])) < 0.5
+    swap, shift = _swap(models, demonstrations)
+    assert swap["swap_command"] == pytest.approx(shift, rel=0.1)  # copied one for one
+    assert swap["swap_command"] > 3.0 * swap["swap_latent"], swap
+
+
+def _logs(pose: np.ndarray, waypoint: np.ndarray, commands: np.ndarray) -> RunLog:
+    """A run with one decision per tick (enough for :func:`goal_alignment`)."""
+    n = pose.shape[0]
+    t = np.arange(n, dtype=np.int64) * 20_000
+    zeros, flags = np.zeros(n), np.zeros(n, dtype=np.bool_)
+    decisions = DecisionLog(
+        t_cap_us=t, t_us=t, views=None, state=np.zeros((n, 17), dtype=np.float32),
+        z=np.zeros((n, 4), dtype=np.float16), pose=pose, waypoint=waypoint,
+        u=np.zeros(n, dtype=np.int64), m=np.ones(n, dtype=np.int64),
+        level=np.zeros(n, dtype=np.int64), hold=flags, complete=flags, terminal=flags,
+        advanced=flags, installed=flags, cause=(None,) * n, sigma_bar=zeros, ood=zeros,
+        surprise=zeros, flags=np.zeros(n, dtype=np.int64), compute_ns=np.zeros(n, dtype=np.int64),
+    )  # fmt: skip
+    ticks = TickLog(
+        t_us=t, a_exe=commands, candidate=commands, hold=flags, intervened=flags, backoff=flags,
+        brake_hold=flags, alpha=np.ones(n), alpha_allo=np.ones(n), expert=flags, perturbed=flags,
+        omega=np.zeros((n, 4)), geometry=np.zeros((n, 15), dtype=np.float32),
+    )  # fmt: skip
+    resources = ResourceLog(
+        t_us=np.zeros(0, dtype=np.int64), energy_j=np.zeros(0), theta_c=np.zeros(0), power_mode=()
+    )
+    return RunLog(decisions, ticks, resources, 0, 0)
+
+
+def test_goal_alignment_is_the_cosine_to_the_milestone_in_the_world_frame(
+    spec: InterfaceSpec,
+) -> None:
+    # Facing +y (yaw pi/2), waypoint 5 m ahead along +y.
+    pose = np.tile([0.0, 0.0, 1.5, math.pi / 2], (4, 1))
+    waypoint = np.tile([0.0, 5.0, 1.5, 0.0], (4, 1))
+    forward = np.tile([1.0, 0.0, 0.0, 0.0], (4, 1))  # body x = world +y: straight at it
+    assert goal_alignment(_logs(pose, waypoint, forward), spec) == pytest.approx(1.0)
+    left = np.tile([0.0, 1.0, 0.0, 0.0], (4, 1))  # body y = world -x: across
+    assert goal_alignment(_logs(pose, waypoint, left), spec) == pytest.approx(0.0, abs=1e-12)
+    assert goal_alignment(_logs(pose, waypoint, -forward), spec) == pytest.approx(-1.0)
+    # Slow ticks, decisions without a milestone and arrival are left out; nothing left: NaN.
+    mixed = forward.copy()
+    mixed[0] = [0.05, 0.0, 0.0, 0.0]
+    no_goal = waypoint.copy()
+    no_goal[1] = np.nan
+    assert goal_alignment(_logs(pose, no_goal, mixed), spec) == pytest.approx(1.0)
+    still = np.zeros((4, 4))
+    assert math.isnan(goal_alignment(_logs(pose, waypoint, still), spec))
+    arm = dataclasses.replace(spec, action_frame="joint")
+    assert math.isnan(goal_alignment(_logs(pose, waypoint, forward), arm))
 
 
 # ===========================================================================

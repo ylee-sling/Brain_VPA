@@ -46,6 +46,7 @@ BINARY_METRICS: tuple[str, ...] = ("success", "collision", "timeout", "terminal"
 CONTINUOUS_METRICS: tuple[str, ...] = (
     "completion_s",
     "duration_s",
+    "goal_alignment",
     "min_clearance_m",
     "shield_fraction",
     "would_intervene_fraction",
@@ -271,14 +272,15 @@ def to_markdown(report: dict[str, Any]) -> str:
         "## Arms",
         "",
         "| arm | kind | n | success % | collision % | timeout % | terminal % | shield % "
-        "| tokens | energy J | AUROC sigma |",
-        "|---|---|---|---|---|---|---|---|---|---|---|",
+        "| align | tokens | energy J | AUROC sigma |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for arm_id, s in report["arms"].items():
         lines.append(
             f"| {arm_id} | {s['kind']} | {s['n']} | {_pct(s['success'])} | "
             f"{_pct(s['collision'])} | {_pct(s['timeout'])} | {_pct(s['terminal'])} | "
             f"{_num(None if s['shield_fraction']['mean'] is None else 100 * s['shield_fraction']['mean'])} | "
+            f"{_num(s['goal_alignment']['mean'])} | "
             f"{_num(s['cortical_tokens']['mean'])} | {_num(s['energy_j']['mean'])} | "
             f"{_num(s['auroc_sigma'])} |"
         )
