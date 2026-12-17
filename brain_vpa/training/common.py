@@ -245,7 +245,7 @@ class Stage2Config:
         lambda_fel, fel_knots: weight and number of knots ``h`` of ``L_FEL`` (Eq. 34, K5).
             K5 is an A7 ablation arm, off by default (``0``): Eq. (34) regresses the
             executed command, which on aggregated DAgger data is the collecting policy's
-            (docs/DECISIONS.md R5). The arms that keep K5 set ``0.05`` (T5).
+            (docs/DECISIONS.md D5). The arms that keep K5 set ``0.05`` (T5).
         fade_us, ell_max_us: cross-fade window and largest chunk age, which place ``T_tail``.
         scale_batches: batches used to estimate the innovation scale ``s_Delta`` (K2).
     """

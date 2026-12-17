@@ -31,7 +31,7 @@ euler_steps: 2
 lambda_sel: 1.0
 lambda_swap: 0.1            # L_swap, Eq. (33)
 lambda_fel: 0.0             # L_FEL, Eq. (34): K5 is an A7 ablation arm, off by default
-                            # (docs/DECISIONS.md R5); the K5 arms use 0.05
+                            # (docs/DECISIONS.md D5); the K5 arms use 0.05
 fel_knots: 3
 fade_us: 10000
 ell_max_us: 45000
