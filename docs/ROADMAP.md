@@ -7,7 +7,10 @@ collector, is implemented and tested in Stage S0 (mock plant, PX4 loopback); no 
 been run with trained weights. M9 hardens the training infrastructure for GPU runs (resume,
 validation, a bounded-memory data path, one meaning of `--calibration`, device safety). The
 one-day NCP pilot ran it on a GPU: both stages converged, and the learner flew 0-2 % of 50
-test missions. M10 fixes what the pilot's diagnostic found (`docs/DECISIONS.md`, N1-N7).
+test missions. M10 fixes what the pilot's diagnostic found (`docs/DECISIONS.md`, N1-N7). The
+second run reached 66 % with the expert and 58 % with the round-0 learner, and the round-1
+learner fell to 10 %; M11 fixes the DAgger labels, NOVEL's calibration, the deadlock after an A3
+refusal and the mock cortex's detours, and turns K5 off by default (R1-R5).
 Gate labels (P1-P10, L1, C1, V1-V5) follow the paper and its verification script.
 
 ## Completed
@@ -24,18 +27,35 @@ Gate labels (P1-P10, L1, C1, V1-V5) follow the paper and its verification script
 | M8 Evaluation harness and DAgger collector | `eval/`, `app/collect_dagger.py`, `app/run_eval.py` | Wilson intervals of Section 1 and the 167-per-arm size of Section 4.1 reproduced; exact and asymptotic McNemar, Holm, sign test against closed forms; Table 6 registry coverage and override isolation; collection probe and decision trace leave the flight bit-identical; hot paths never wait on a stalled consumer; K3 perturbation, beta mixture, K5 tags, hindsight goals; shards from the mock and through the PX4 adapter train Stage 1 and Stage 2; paired runner determinism; A1 cortex modes, A2 monitor shield and attenuation switch, A4 baselines, A9 indexing switch | 26 |
 | M9 Training infrastructure hardening | `training/shards.py`, `training/loader.py`, `training/common.py`, `app/calibration.py` | resume bit-identical to the uninterrupted run through the command line (both stages, VICReg queue, two workers, in-place log trimming, foreign states refused); validation without side effects (a run with it trains bit-identically to one without) and `best.pt` at the best step; identical batches in RAM, through the cache, in forked and in spawned workers; anonymous memory flat against the in-RAM loader (0.1 vs 60 MiB); a non-finite loss never overwrites a state; one calibration for run, eval and collect (fresh OOD monitor per mission, A5 `tau*` arms, A10 support bank); losses of both stages on fake tensors of a non-CPU device, with two mixing controls; host reads through `.cpu()` | 17 |
 | M10 NCP pilot fixes | `models.py`, `training/`, `runtime/fast_loop.py`, `cerebellum/forward.py`, `eval/runner.py`, `eval/registry.py` | closed loop from collected expert demonstrations: Stage 2 reaches every goal with alignment above 0.7, and under K2 (negative control) fails with the output copying `a_bar` one for one (swap test of H4); routing switches recorded in checkpoints and a mismatch refused at every load path; `sigma_lo` and `sigma_crit` as quantiles of the replayed Eq. (5) statistic, with a raw-quantile control; a non-positive `tau` left out with a warning; NOVEL and UNCERTAINTY escalate once per episode across progress resets and re-arm; Eq. (30) in M3 units is scale-free and satisfied by an isometry at the VICReg spread that raw units penalise; goal-alignment metric | 13 |
+| M11 Pilot run 2: DAgger round 1 | `eval/dagger.py`, `training/calibrate.py`, `app/calibration.py`, `diencephalon/thalamus/ood.py`, `contracts/buses.py`, `runtime/fast_loop.py`, `cortex/planner.py`, `training/common.py`, `eval/registry.py` | decisions held for a cortical reply keep the expert's label, and a round-1 retrain on them reaches every goal with alignment above 0.9 (pilot labels, negative control: it stops in mid-course); NOVEL's split-conformal scale bounds false alarms on new in-distribution worlds and fires on shifted latents (leave-one-out scale, control: fires on nearly all), with its `k` and sustain carried to the runtime monitor and the certified level reported; a first plan refused for a blocked sector is replanned around it (control: the mission never starts); sidesteps only where `b_t` blocks the way; K5 off by default and stated by every A7 arm | 8 |
 
-Total: 379 tests (four of them check that the YAML files state the defaults), strict `mypy` on 117 source files, `ruff` clean, readiness report 12/12.
+Total: 387 tests (four of them check that the YAML files state the defaults), strict `mypy` on 117 source files, `ruff` clean, readiness report 12/12.
 
 ## Next: from pre-training to Stage S1
 
-0. **Repeat the pilot** with the M10 defaults (K2 off, filtered-statistic calibration, M3
-   units) and the goal-alignment metric. Open points it will show: `P_down` is untrained, so
-   at run time the selector's `z_goal` is the snapshot latent while Stage 2 trains it on the
-   hindsight milestone frame (the quadrotor selector also gets the goal feature `g_t`, which is
-   Aero-VPA's goal in Table 3); NOVEL still fires about 0.5 times per in-distribution mission
-   at the bank's 95 % quantile with a 5-decision sustain (CPU, unseen development worlds), and
-   each interrupt costs a cortical round trip, which `MockCortex` answers with a 1.5 m detour.
+0. **Run 3** with the M11 defaults: collect round 1 afresh (the shards of runs 1-2 carry zero
+   labels on held decisions and the old NOVEL scale shaped their flights), calibrate on 100
+   episodes (half form the NOVEL bank; `eps = 0.05` needs 38 in all, and below 78 the scale is
+   the largest calibration statistic), and fly the expert, the round-0 and the round-1 learners
+   on the same 50 worlds. Open points, CPU numbers from the M11 reproduction:
+   - *Round-1 learner.* It no longer collapses (9/20 against 5/20), but does not yet beat the
+     round-0 learner (13/20). On the same round-1 data, flown without interrupts, Stage 2 on a
+     Stage 1 retrained from scratch on the aggregate reaches 8/20 and 10/20 (two Stage 1 seeds;
+     7/20 with another Stage 2 seed), and on the run-2 reproduction's Stage 1 15/20 (11/20 with
+     interrupts). Where it fails, the selector holds about 1 m from the goal or goes forward
+     with the goal to the side, while the goal feature `g_t` shows the offset: the selector also
+     reads `z_goal`, the hindsight milestone frame in training but the snapshot latent at run
+     time (untrained `P_down`). Next: train Stage 2 on the goal latent the runtime will supply
+     (or train `P_down`), and keep the encoder across DAgger rounds or select Stage 1 by a
+     closed-loop check.
+   - *UNCERTAINTY.* `sigma_crit` is the per-decision 99 % quantile, so a mission raises it
+     about once (expert 0.4-1.0 per mission, round-1 learner 1.7-3.3); an episode-level
+     conformal calibration like R2's would bound the rate per mission.
+   - *Staleness.* `kappa_stale = 0.5` (B9, a planning value) refuses replans as stale while the
+     vehicle decelerates during a hold (expert: 0.85-1.5 refusals per mission).
+   - The support bank (G1) is built like the old NOVEL scale (leave-one-out within one set).
+   - The clocked cortex arm (A1.clocked) can fall behind when a replan takes longer than its
+     period; its M8 test now flies a world without a blocker.
 1. **Data.** Collect expert and on-policy episodes with `brain-vpa-collect` (M8): iteration 0
    with the expert driving, then DAgger iterations with trained checkpoints. In PX4 SITL this
    needs the collector attached to the threaded `brain-vpa-sitl` run (the recorder already

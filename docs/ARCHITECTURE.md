@@ -123,7 +123,8 @@ request) and the hand-over to PX4 when PX4 or the operator takes control. For lo
 A refused goal packet is answered with a NACK and one reason code: `SPEC_MISMATCH`,
 `NON_MONOTONE_K`, `EPOCH_MISMATCH`, `CLOCK_SKEW`, `TTL_EXPIRED`, `LATENT_STALE`, `INADMISSIBLE`,
 `SHIELD_PARAMS_NOT_VERIFIED`, `SHIELD_INFEASIBLE`, `VALIDATOR_FAULT` or `SUPERSEDED_BY_NEWER`.
-`TTL_EXPIRED` and `LATENT_STALE` also ask the fast loop for a fresh interrupt (J4).
+`TTL_EXPIRED` and `LATENT_STALE` also ask the fast loop for a fresh interrupt (J4);
+`SHIELD_INFEASIBLE` makes it raise BLOCKED with `b_t`, so the cortex replans around the obstacle.
 
 Authority is fixed: shield, then allostasis (speed cap, stop line), then amygdala attenuation,
 then the cerebellar chunk, then the basal-ganglia selection, then the cortical plan. Commands
@@ -132,7 +133,8 @@ of the D-bus.
 
 ## Data flow of one decision
 
-1. Thalamus encodes the views to `z_t` and scores novelty `o_t`.
+1. Thalamus encodes the views to `z_t` and scores novelty `o_t` (k-NN distance over the
+   calibrated scale; NOVEL after five consecutive decisions above 1).
 2. A pending goal packet is validated and swapped in, or refused with a reason.
 3. The milestone gate (Eq. 28) advances the pointer; progress resets the ladder.
 4. The selector picks `u_t` under the mask; `P_omega` predicts `z_hat` and its dispersion,
