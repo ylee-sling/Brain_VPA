@@ -2,6 +2,9 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Fixes from the second NCP pilot run (Milestone 11).
 
+* DAgger labels: a decision on which the fast loop held for a cortical reply keeps the
+  expert's command. A round-1 retrain on such data flies to its goals; with the pilot's zero
+  labels on held decisions (negative control) it learns to stop in mid-course.
 * NOVEL: the OOD scale is a split-conformal quantile, over whole held-out episodes, of the
   statistic the runtime trigger acts on. New in-distribution episodes rarely raise NOVEL and
   out-of-distribution ones do; the leave-one-out scale (negative control) fires on nearly all.
@@ -15,14 +18,16 @@
 from __future__ import annotations
 
 import dataclasses
+import itertools
 import json
 import math
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
 import torch
-from conftest import rng_for
+from conftest import SEED, rng_for
 
 from brain_vpa.app.calibration import load_calibration
 from brain_vpa.config import StackConfig, from_mapping, load_yaml
@@ -37,23 +42,246 @@ from brain_vpa.contracts import buses as bus_module
 from brain_vpa.contracts.rules import PlanRequest
 from brain_vpa.contracts.world import Pose
 from brain_vpa.cortex.planner import SIDESTEP, MockCortex
+from brain_vpa.cortex.text import HashTextEncoder
 from brain_vpa.diencephalon.thalamus.ood import NOVEL_SUSTAIN, OodMonitor
-from brain_vpa.eval.dagger import BOOTSTRAP_RUNTIME, BOOTSTRAP_STACK
-from brain_vpa.eval.missions import MissionConfig
-from brain_vpa.eval.registry import ARMS
-from brain_vpa.eval.runner import EvalConfig, run_paired
+from brain_vpa.eval.dagger import BOOTSTRAP_RUNTIME, BOOTSTRAP_STACK, assemble_episode
+from brain_vpa.eval.expert import PrivilegedExpert, label_primitive
+from brain_vpa.eval.missions import MissionConfig, fly, mission_stack, mock_plant, seeded_models
+from brain_vpa.eval.probe import MixingConfig, PerturbationConfig
+from brain_vpa.eval.recorder import DecisionLog, ResourceLog, RunLog, RunRecorder, TickLog
+from brain_vpa.eval.registry import ARMS, RuntimeOptions, apply_overrides
+from brain_vpa.eval.runner import EvalConfig, goal_alignment, run_paired
+from brain_vpa.eval.scenarios import ScenarioConfig, episode_seed, make_scenario, scenario_seeds
 from brain_vpa.models import ModelConfig
 from brain_vpa.numerics import KnnScore
 from brain_vpa.training import calibrate
 from brain_vpa.training.calibrate import calibrate_novelty
-from brain_vpa.training.common import Stage2Config
-from brain_vpa.training.data import EpisodeSet, synthetic_episodes
+from brain_vpa.training.common import OptimConfig, Stage2Config, save_models
+from brain_vpa.training.data import Episode, EpisodeSet, synthetic_episodes
 from brain_vpa.training.train_stage2_flow import Stage2Trainer
 
 CONFIGS = Path(__file__).resolve().parents[1] / "configs"
 #: Everything but the policy out of the way: no dispersion brake or UNCERTAINTY, no LC-NE wake
 #: (and, without a calibration, no OOD bank, so no NOVEL unless a test injects it).
 QUIET = {"attenuation.sigma_lo": 1.0e8, "attenuation.sigma_crit": 1.0e9, "lcne.theta0": 1.0e9}
+FAR_M = 0.75  # farther than this from the milestone: the vehicle is not there yet
+
+
+# ===========================================================================
+# DAgger labels on held decisions
+# ===========================================================================
+def _run_log(
+    spec: InterfaceSpec,
+    *,
+    pose: np.ndarray,
+    waypoint: np.ndarray,
+    hold: np.ndarray,
+    level: np.ndarray,
+    complete: np.ndarray,
+    terminal: np.ndarray,
+    a_exe: np.ndarray,
+    candidate: np.ndarray,
+    backoff: np.ndarray,
+) -> RunLog:
+    """A recorded run with one brainstem tick at each capture time."""
+    n = pose.shape[0]
+    t = 1_000_000 + np.arange(n, dtype=np.int64) * 20_000
+    flags = np.zeros(n, dtype=np.bool_)
+    decisions = DecisionLog(
+        t_cap_us=t, t_us=t + 5_000,
+        views=np.zeros((n, spec.n_views, *spec.obs_shape), dtype=np.uint8),
+        state=np.zeros((n, spec.d_state), dtype=np.float32),
+        z=np.zeros((n, spec.d_latent), dtype=np.float16), pose=pose, waypoint=waypoint,
+        u=np.zeros(n, dtype=np.int64), m=np.ones(n, dtype=np.int64), level=level, hold=hold,
+        complete=complete, terminal=terminal, advanced=flags, installed=flags, cause=(None,) * n,
+        sigma_bar=np.zeros(n), ood=np.zeros(n), surprise=np.zeros(n),
+        flags=np.zeros(n, dtype=np.int64), compute_ns=np.zeros(n, dtype=np.int64),
+    )  # fmt: skip
+    ticks = TickLog(
+        t_us=t, a_exe=a_exe, candidate=candidate, hold=flags,
+        intervened=np.any(a_exe != candidate, axis=1), backoff=backoff, brake_hold=flags,
+        alpha=np.ones(n), alpha_allo=np.ones(n), expert=flags, perturbed=flags,
+        omega=np.zeros((n, spec.d_action)),
+        geometry=np.zeros((n, 3 + spec.n_sectors), dtype=np.float32),
+    )  # fmt: skip
+    resources = ResourceLog(
+        t_us=np.zeros(0, dtype=np.int64), energy_j=np.zeros(0), theta_c=np.zeros(0), power_mode=()
+    )
+    return RunLog(decisions, ticks, resources, 0, 0)
+
+
+def test_held_decisions_with_an_active_milestone_keep_the_expert_label(
+    spec: InterfaceSpec,
+) -> None:
+    # 0-3 flying, 4-7 held at L3 for a cortical reply 3 m short of the waypoint, 8-9 held after
+    # the plan completed at the waypoint, 10 without a plan, 11 terminal (L4).
+    goal = np.array([4.0, 0.0, 1.5, 0.0])
+    n = 12
+    pose = np.tile([1.0, 0.0, 1.5, 0.0], (n, 1))
+    pose[:4, 0] = [0.2, 0.4, 0.6, 0.8]
+    pose[8:, :2] = [3.95, 0.05]
+    waypoint = np.tile(goal, (n, 1))
+    waypoint[10] = np.nan
+    hold = np.arange(n) >= 4
+    level = np.where((np.arange(n) >= 4) & (np.arange(n) < 8), 3, 0).astype(np.int64)
+    complete, terminal = np.zeros(n, dtype=np.bool_), np.zeros(n, dtype=np.bool_)
+    complete[8:10], terminal[11] = True, True
+    candidate = np.tile([0.8, 0.0, 0.0, 0.0], (n, 1))
+    a_exe = candidate.copy()
+    a_exe[2] = [0.5, 0.3, 0.0, 0.0]  # the shield deflected the command
+    a_exe[3] = [-0.4, 0.0, 0.0, 0.0]  # back-off: not a correction of the command
+    backoff = np.zeros(n, dtype=np.bool_)
+    backoff[3] = True
+    log = _run_log(
+        spec, pose=pose, waypoint=waypoint, hold=hold, level=level, complete=complete,
+        terminal=terminal, a_exe=a_exe, candidate=candidate, backoff=backoff,
+    )  # fmt: skip
+    expert = PrivilegedExpert(np.zeros((0, 2)), 0.3)
+    record = assemble_episode(log, spec, expert=expert, c_text=np.zeros(spec.d_text))
+    assert record is not None
+    labels, u = record.episode.expert_action, record.episode.u
+    assert labels is not None
+    for i in range(8):  # flying and held at L3: the expert's command at the state
+        command = expert.command(Pose(pose[i, :3].copy(), float(pose[i, 3])), goal)
+        assert np.allclose(labels[i], command, atol=1e-6) and u[i] == label_primitive(command)
+    held = labels[4:8]
+    assert float(np.hypot(held[:, 0], held[:, 1]).min()) > 0.9 and set(u[4:8].tolist()) == {1}
+    # Negative control: these are the decisions the pilot labelled "hold" (zero).
+    assert bool(record.extras["x_hold"][4:8].all()) and record.info["held_labelled"] == 4
+    # No active milestone: complete, no plan, terminal keep the hold.
+    assert not labels[8:].any() and not u[8:].any()
+    # K5 tags: the shield's deflection counts, the back-off does not.
+    assert record.episode.shield_active is not None
+    assert record.episode.shield_active.tolist() == [i == 2 for i in range(n)]
+
+
+class _Novelty:
+    """A k-NN stand-in whose OOD score is 2 on the decisions in ``windows`` and 0 elsewhere."""
+
+    def __init__(self, windows: tuple[tuple[int, int], ...]) -> None:
+        self.windows, self.calls = windows, 0
+
+    def score(self, token: Any) -> float:
+        del token
+        self.calls += 1
+        return 2.0 if any(a <= self.calls < b for a, b in self.windows) else 0.0
+
+
+#: Five NOVEL escalations per episode, a slow cortex (1 s base latency): the fast loop holds
+#: in mid-course for about a quarter of the decisions, as in the pilot's round 1.
+NOVEL_WINDOWS = ((30, 40), (90, 100), (150, 160), (210, 220), (270, 280))
+ROUND1_EPISODES, ROUND1_STEPS = 6, 300
+
+
+def _round1_shards(spec: InterfaceSpec, tiny_cfg: ModelConfig) -> list[tuple[Episode, Any]]:
+    """Collection with mid-course L3 holds: the expert drives (it yields during holds, like the
+    learner of round 1), NOVEL interrupts are injected, labels come from the collector."""
+    base = apply_overrides(StackConfig(model=tiny_cfg), {**BOOTSTRAP_STACK, **QUIET})
+    models = seeded_models(spec, base)
+    options = dataclasses.replace(RuntimeOptions(), **BOOTSTRAP_RUNTIME)
+    text = HashTextEncoder(spec.d_text)
+    world = ScenarioConfig(p_blocker=0.0)
+    out = []
+    for seed in scenario_seeds(ROUND1_EPISODES, split="dev", base=700):
+        scenario = make_scenario(seed, world)
+        plant = mock_plant(spec, scenario, world.altitude_m)
+        stack = mission_stack(
+            base, plant, scenario, models=models, options=options, text=text,
+            ood=OodMonitor(_Novelty(NOVEL_WINDOWS)),  # type: ignore[arg-type]
+            base_latency_us=1_000_000,
+        )  # fmt: skip
+        expert = PrivilegedExpert(scenario.obstacles_xy, scenario.obstacle_radius_m)
+        recorder = RunRecorder(spec)
+        recorder.attach(
+            stack,
+            expert=expert,
+            mixing=MixingConfig(beta=1.0, seed=episode_seed(0, seed)),
+            perturbation=PerturbationConfig(
+                bound=(0.2, 0.2, 0.05, 0.2), seed=episode_seed(0, seed)
+            ),
+        )
+        fly(stack, plant, scenario, MissionConfig(duration_s=20.0, tail_s=0.4))
+        record = assemble_episode(
+            recorder.finish(), spec, expert=expert, c_text=text.encode(scenario.instruction)
+        )
+        assert record is not None
+        out.append((record.episode, record.extras["x_hold"]))
+    return out
+
+
+def _pilot_labels(episode: Episode, hold: np.ndarray) -> Episode:
+    """The labels the pilot's collector wrote: the hold (zero) on every held decision."""
+    assert episode.expert_action is not None
+    labels, u = episode.expert_action.copy(), episode.u.copy()
+    labels[hold], u[hold] = 0.0, 0
+    return dataclasses.replace(episode, expert_action=labels, u=u)
+
+
+def _train(data: EpisodeSet, spec: InterfaceSpec, model: ModelConfig, path: Path) -> None:
+    """Stage 2 on a frozen, untrained first stage (the solver reads the goal offset from
+    ``S_t``), saved as the runtime loads it."""
+    torch.manual_seed(SEED)
+    optim = OptimConfig(batch_size=32, lr=2e-3, warmup_steps=20, max_steps=ROUND1_STEPS, seed=0)
+    trainer = Stage2Trainer(spec, Stage2Config(model=model, optim=optim), torch.device("cpu"))
+    trainer.calibrate_innovation_scale(data)
+    for batch in itertools.islice(data.batches(32, np.random.default_rng(0)), ROUND1_STEPS):
+        trainer.step(batch)
+    save_models(trainer.deployable().eval(), path)
+
+
+def _fly_policy(
+    spec: InterfaceSpec, model: ModelConfig, path: Path, missions: int = 3
+) -> list[tuple[bool, float, float]]:
+    """Success, goal alignment and the share of flying decisions on which the selector chose
+    the hold primitive with the milestone more than 0.75 m away, on clear test worlds."""
+    cfg = apply_overrides(
+        StackConfig(model=model, checkpoint=str(path)), {**BOOTSTRAP_STACK, **QUIET}
+    )
+    models = seeded_models(spec, cfg)
+    options = dataclasses.replace(RuntimeOptions(), **BOOTSTRAP_RUNTIME)
+    text = HashTextEncoder(spec.d_text)
+    world = ScenarioConfig(p_blocker=0.0)
+    out = []
+    for seed in scenario_seeds(missions, split="test", base=0):
+        scenario = make_scenario(seed, world)
+        plant = mock_plant(spec, scenario, world.altitude_m)
+        stack = mission_stack(cfg, plant, scenario, models=models, options=options, text=text)
+        recorder = RunRecorder(spec, keep_views=False)
+        recorder.attach(stack)
+        result = fly(stack, plant, scenario, MissionConfig(duration_s=10.0))
+        log = recorder.finish()
+        d = log.decisions
+        flying = ~d.hold.astype(bool) & (np.linalg.norm(d.state[:, 9:11], axis=1) > FAR_M)
+        stops = float(np.mean(d.u[flying] == 0)) if flying.any() else 0.0
+        out.append((result.outcome.value == "success", goal_alignment(log, spec), stops))
+    return out
+
+
+def test_round_one_retrain_on_held_decisions_does_not_learn_to_stop(
+    spec: InterfaceSpec, tiny_cfg: ModelConfig, tmp_path: Path
+) -> None:
+    shards = _round1_shards(spec, tiny_cfg)
+    frames = sum(len(e) for e, _ in shards)
+    held_far = 0
+    for episode, hold in shards:
+        assert episode.expert_action is not None
+        far = hold & (np.linalg.norm(episode.state[:, 9:11], axis=1) > FAR_M)
+        speed = np.hypot(episode.expert_action[far, 0], episode.expert_action[far, 1])
+        assert speed.min() > 0.5 and not bool((episode.u[far] == 0).any())  # the expert's
+        held_far += int(far.sum())
+    assert held_far > 0.15 * frames  # round-1 conditions: many mid-course holds
+    fixed = EpisodeSet([e for e, _ in shards], spec, nu=tiny_cfg.nu)
+    pilot = EpisodeSet([_pilot_labels(e, h) for e, h in shards], spec, nu=tiny_cfg.nu)
+    _train(fixed, spec, tiny_cfg, tmp_path / "fixed.pt")
+    _train(pilot, spec, tiny_cfg, tmp_path / "pilot.pt")
+    flown = _fly_policy(spec, tiny_cfg, tmp_path / "fixed.pt")
+    control = _fly_policy(spec, tiny_cfg, tmp_path / "pilot.pt")
+    assert all(ok for ok, _, _ in flown), flown
+    assert min(a for _, a, _ in flown) > 0.9 and max(s for _, _, s in flown) < 0.05, flown
+    # Negative control: zero labels on held decisions teach the selector to stop far from the
+    # milestone (the pilot's 10 % round 1), on identical states and the same training.
+    assert float(np.mean([s for _, _, s in control])) > 0.5, control
+    assert sum(ok for ok, _, _ in control) < sum(ok for ok, _, _ in flown), control
 
 
 # ===========================================================================

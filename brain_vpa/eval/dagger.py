@@ -14,9 +14,12 @@ Stage 2 read these shards unchanged.
   line and the back-off still apply to whatever drives.
 * Labels. ``expert_action`` is the expert's command at the state of each decision, toward
   that decision's own milestone. That keeps the goal slots of ``S_t`` consistent with the
-  label whatever the learner's milestone pointer did. On decisions where the fast loop held
-  (no plan, waiting for the cortex, complete, or terminal), the label is the hold
-  (zero). ``u`` is the heuristic primitive of the expert's command
+  label whatever the learner's milestone pointer did. DAgger's label is the expert's action
+  in the visited state, so a decision on which the fast loop held for a cortical reply (L3)
+  still gets the expert's command: the hold belongs to the runtime, which the learner does
+  not observe, and a zero label there teaches it to stop in mid-course. Only decisions
+  without an active milestone carry the hold (zero): no plan, the plan complete (the vehicle
+  settles at the goal), or terminal at L4. ``u`` is the heuristic primitive of the label
   (:func:`~brain_vpa.eval.expert.label_primitive`).
 * Alignment. Frame, ``S_t`` and ``u`` come from the decision; ``action``, ``geometry`` and
   the shield tag come from the brainstem ticks at its capture time. ``action[t]`` is the
@@ -229,15 +232,16 @@ def assemble_episode(
     pose = d.pose[keep]
     waypoint = d.waypoint[keep]
     hold = d.hold[keep]
+    # A decision with an active milestone is labelled whether or not the fast loop held for
+    # a cortical reply (L3); without one (no plan, plan complete, L4) it keeps the hold.
+    labelled = ~np.isnan(waypoint).any(axis=1) & ~d.complete[keep] & ~d.terminal[keep]
     cfg = labels if labels is not None else PrimitiveLabelConfig()
     t_len = int(keep.shape[0])
     expert_action: npt.NDArray[np.float32] | None = None
     if expert is not None:
         expert_action = np.zeros((t_len, spec.d_action), dtype=np.float32)
         u = np.zeros(t_len, dtype=np.int64)
-        for i in range(t_len):
-            if hold[i] or bool(np.isnan(waypoint[i]).any()):
-                continue  # hold: label 0 (hold primitive), zero command
+        for i in np.flatnonzero(labelled):
             command = expert.command(Pose(pose[i, :3].copy(), float(pose[i, 3])), waypoint[i])
             expert_action[i] = command
             u[i] = label_primitive(command, cfg)
@@ -278,6 +282,7 @@ def assemble_episode(
         "decisions": t_len,
         "trimmed": int(start),
         "active_fraction": float(active[keep].mean()),
+        "held_labelled": int((hold & labelled).sum()) if expert is not None else 0,
         "expert_fraction": float(ticks.expert.mean()),
         "perturbed_fraction": float(ticks.perturbed.mean()),
         "shield_steps": int((k5_count > 0).sum()),
