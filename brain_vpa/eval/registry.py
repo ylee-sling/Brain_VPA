@@ -304,6 +304,9 @@ _TRAIN_OFF: dict[str, Any] = {
     "stage2.lambda_fel": 0.0,
 }
 _K3_COLLECTION_OFF: dict[str, Any] = {"perturbation.bound": []}
+#: Weight of ``L_FEL`` (Eq. 34) in the arms that keep K5 (docs/DECISIONS.md T5). The Stage 2
+#: default is 0 (K5 off), so the arms set it explicitly either way.
+_K5_LAMBDA_FEL = 0.05
 
 
 def _a7(name: str, label: str, keep: Iterable[str]) -> Arm:
@@ -315,8 +318,7 @@ def _a7(name: str, label: str, keep: Iterable[str]) -> Arm:
         training["stage2.lambda_swap"] = 0.0
     if "K4" not in kept:
         training["stage1.lambda_aux"] = 0.0
-    if "K5" not in kept:
-        training["stage2.lambda_fel"] = 0.0
+    training["stage2.lambda_fel"] = _K5_LAMBDA_FEL if "K5" in kept else 0.0
     collection = {} if "K3" in kept else dict(_K3_COLLECTION_OFF)
     for key, value in stack.items():
         training[f"stage1.{key}"] = value

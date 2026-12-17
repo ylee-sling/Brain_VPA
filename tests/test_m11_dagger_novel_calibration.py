@@ -8,6 +8,8 @@
 * A plan refused because its first milestone lies in a blocked sector (A3) raises BLOCKED and
   is replaced by one around the obstacle; with the replan suppressed (negative control) the
   mission never starts. The mock cortex sidesteps only where ``b_t`` shows the way blocked.
+* K5 (``L_FEL``, Eq. 34) is an A7 ablation arm, off by default: on aggregated DAgger data the
+  executed command it regresses is an earlier policy's.
 """
 
 from __future__ import annotations
@@ -19,10 +21,11 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import torch
 from conftest import rng_for
 
 from brain_vpa.app.calibration import load_calibration
-from brain_vpa.config import StackConfig
+from brain_vpa.config import StackConfig, from_mapping, load_yaml
 from brain_vpa.contracts import (
     EnergyThermalState,
     InterfaceSpec,
@@ -37,12 +40,17 @@ from brain_vpa.cortex.planner import SIDESTEP, MockCortex
 from brain_vpa.diencephalon.thalamus.ood import NOVEL_SUSTAIN, OodMonitor
 from brain_vpa.eval.dagger import BOOTSTRAP_RUNTIME, BOOTSTRAP_STACK
 from brain_vpa.eval.missions import MissionConfig
+from brain_vpa.eval.registry import ARMS
 from brain_vpa.eval.runner import EvalConfig, run_paired
 from brain_vpa.models import ModelConfig
 from brain_vpa.numerics import KnnScore
 from brain_vpa.training import calibrate
 from brain_vpa.training.calibrate import calibrate_novelty
+from brain_vpa.training.common import Stage2Config
+from brain_vpa.training.data import EpisodeSet, synthetic_episodes
+from brain_vpa.training.train_stage2_flow import Stage2Trainer
 
+CONFIGS = Path(__file__).resolve().parents[1] / "configs"
 #: Everything but the policy out of the way: no dispersion brake or UNCERTAINTY, no LC-NE wake
 #: (and, without a calibration, no OOD bank, so no NOVEL unless a test injects it).
 QUIET = {"attenuation.sigma_lo": 1.0e8, "attenuation.sigma_crit": 1.0e9, "lcne.theta0": 1.0e9}
@@ -273,3 +281,34 @@ def test_mock_cortex_sidesteps_only_where_b_t_shows_the_way_blocked(
         MockCortex([goal], sidestep="sometimes")
     with pytest.raises(ValueError, match="min_free_range_m"):
         MockCortex([goal], min_free_range_m=-1.0)
+
+
+# ===========================================================================
+# K5: L_FEL is an A7 ablation arm, off by default
+# ===========================================================================
+def test_k5_feedback_error_learning_is_an_ablation_arm_off_by_default(
+    spec: InterfaceSpec, tiny_cfg: ModelConfig
+) -> None:
+    # Eq. (34) regresses the executed command. On aggregated DAgger data that command is the
+    # projection of an earlier policy's command, so K5 stays off unless an arm asks for it.
+    assert Stage2Config().lambda_fel == 0.0
+    shipped = from_mapping(Stage2Config, load_yaml(CONFIGS / "train_stage2.yaml"))
+    assert shipped.lambda_fel == 0.0
+    # Every remedy arm of A7 states the weight, whatever the default: 0.05 where K5 is kept.
+    remedy_arms = ("A7.none", "A7.k1", "A7.k2", "A7.k3", "A7.k4", "A7.k5", "A7.all")
+    for arm_id in remedy_arms:
+        weight = dict(ARMS[arm_id].training)["stage2.lambda_fel"]
+        assert weight == (0.05 if arm_id in ("A7.k5", "A7.all") else 0.0), arm_id
+    data = EpisodeSet(synthetic_episodes(spec, n_episodes=2, length=40, seed=3), spec, nu=5)
+    batch = data.batch(np.arange(12))
+    assert batch.shield is not None and bool(batch.shield.any())  # K5 rows are present
+    cpu = torch.device("cpu")
+    off = Stage2Trainer(spec, Stage2Config(model=tiny_cfg), cpu).losses(batch).losses
+    assert "fel" not in off
+    # The K5 arm adds Eq. (34) to the objective (its value is pinned in test_m6).
+    arm = Stage2Config(model=tiny_cfg, lambda_fel=0.05)
+    on = Stage2Trainer(spec, arm, cpu).losses(batch).losses
+    assert float(on["fel"]) > 0.0
+    assert float(on["total"]) == pytest.approx(
+        float(on["flow"] + on["selector"] + 0.1 * on["swap"] + 0.05 * on["fel"]), rel=1e-6
+    )
