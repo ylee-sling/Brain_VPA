@@ -744,6 +744,10 @@ class NackReason(enum.Enum):
 _FRESH_INTERRUPT_REASONS: Final[frozenset[NackReason]] = frozenset(
     {NackReason.TTL_EXPIRED, NackReason.LATENT_STALE}
 )
+#: Refusals that ask the cortex to plan around the shield's constraints (A3, shield-aware
+#: replanning): the subcortex raises ``BLOCKED`` with ``b_t``. Without it, a refused first
+#: plan leaves the fast loop with no plan and no interrupt for the rest of the mission.
+_REPLAN_BLOCKED_REASONS: Final[frozenset[NackReason]] = frozenset({NackReason.SHIELD_INFEASIBLE})
 
 
 class FeedbackKind(enum.Enum):
@@ -801,12 +805,16 @@ class SwapResult:
             caller resets the milestone pointer, ``m <- 1`` (Algorithm 1, line 25).
         raise_fresh_interrupt: no packet was installed and at least one was refused for
             staleness or TTL, so the caller should raise a fresh interrupt (J4).
+        replan_blocked: no packet was installed and at least one was refused because its
+            first milestone lies in a sector with too little free range (A3), so the caller
+            should raise ``BLOCKED`` with ``b_t`` and let the cortex plan around it.
     """
 
     outcome: SwapOutcome
     feedback: tuple[GoalFeedback, ...] = ()
     installed: GoalPacket | None = None
     raise_fresh_interrupt: bool = False
+    replan_blocked: bool = False
 
 
 class AdmissibilityCheck(Protocol):
@@ -1050,7 +1058,7 @@ class DBus:
         feedback: list[GoalFeedback] = []
         winner: GoalPacket | None = None
         winner_d_stale: float | None = None
-        want_fresh = False
+        want_fresh = want_blocked = False
         seen = 0
         for _ in range(self._config.pending_capacity):
             packet = self._pending.try_pop()
@@ -1060,7 +1068,9 @@ class DBus:
             verdict = self._validate(packet, ctx)
             if verdict.reason is not None:
                 fresh = verdict.reason in _FRESH_INTERRUPT_REASONS
+                blocked = verdict.reason in _REPLAN_BLOCKED_REASONS
                 want_fresh = want_fresh or fresh
+                want_blocked = want_blocked or blocked
                 feedback.append(
                     self._nack(
                         packet,
@@ -1068,7 +1078,7 @@ class DBus:
                         reason=verdict.reason,
                         detail=verdict.detail,
                         d_stale=verdict.d_stale,
-                        fresh=fresh,
+                        fresh=fresh or blocked,
                     )
                 )
                 continue
@@ -1087,7 +1097,9 @@ class DBus:
         if seen == 0:
             return SwapResult(SwapOutcome.NO_PENDING)
         if winner is None:
-            return SwapResult(SwapOutcome.REJECTED, tuple(feedback), None, want_fresh)
+            return SwapResult(
+                SwapOutcome.REJECTED, tuple(feedback), None, want_fresh, replan_blocked=want_blocked
+            )
         self._active.publish(winner)
         self._installed += 1
         ack = GoalFeedback(

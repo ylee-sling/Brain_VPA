@@ -15,7 +15,11 @@ K3  chunk targets are the privileged expert's commands whenever the data carries
     chunk tail on the previous command.
 K4  is part of Stage 1 (auxiliary geometry heads).
 K5  ``L_FEL`` (Eq. 34): on steps where the shield altered the command, the executed command
-    supervises the first knots of the chunk, with a small weight.
+    supervises the first knots of the chunk, with a small weight. K5 is an A7 ablation arm,
+    off by default (``lambda_fel: 0``). Feedback-error learning needs the feedback command
+    computed for the model being trained; on aggregated DAgger data the executed command is
+    the projection of an earlier policy's command, so Eq. (34) regresses on that policy
+    (docs/DECISIONS.md R5).
 
 Launch::
 
@@ -266,6 +270,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     for line in data.lines:
         print(line)
+    if cfg.lambda_fel > 0.0:
+        tagged = sum(
+            int(np.count_nonzero(e.shield_active))
+            for e in data.train.episode_set.episodes
+            if e.shield_active is not None
+        )
+        print(
+            f"K5 on: L_FEL regresses the executed command on {tagged} shield-altered decisions; "
+            "on DAgger aggregates that command is the collecting policy's (docs/DECISIONS.md R5)"
+        )
     fit(
         trainer,
         data,

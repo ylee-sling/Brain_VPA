@@ -243,6 +243,9 @@ class Stage2Config:
         lambda_sel: weight of the selector cross-entropy.
         lambda_swap: weight of ``L_swap`` (Eq. 33, remedy K3).
         lambda_fel, fel_knots: weight and number of knots ``h`` of ``L_FEL`` (Eq. 34, K5).
+            K5 is an A7 ablation arm, off by default (``0``): Eq. (34) regresses the
+            executed command, which on aggregated DAgger data is the collecting policy's
+            (docs/DECISIONS.md R5). The arms that keep K5 set ``0.05`` (T5).
         fade_us, ell_max_us: cross-fade window and largest chunk age, which place ``T_tail``.
         scale_batches: batches used to estimate the innovation scale ``s_Delta`` (K2).
     """
@@ -256,7 +259,7 @@ class Stage2Config:
     euler_steps: int = 2
     lambda_sel: float = 1.0
     lambda_swap: float = 0.1
-    lambda_fel: float = 0.05
+    lambda_fel: float = 0.0
     fel_knots: int = 3
     fade_us: int = 10_000
     ell_max_us: int = 45_000

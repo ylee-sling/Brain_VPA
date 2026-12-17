@@ -9,9 +9,11 @@ are read from mailboxes.
 
 Interrupt policy (see DECISIONS.md). One interrupt is outstanding at a time. An interrupt is
 raised when the ladder starts a cortical replan (level L3), when the D-bus asks for a fresh
-one after a stale or expired plan (J4), or when the cortical link expires. A stall first tries
-shield-local recovery (L1) and basal-ganglia re-selection or a consolidated rule (L2), so a
-rule that handles an anomaly keeps the cortex asleep, which is what Hypothesis 5 measures.
+one after a stale or expired plan (J4), as ``BLOCKED`` with ``b_t`` when it refused a plan
+whose first milestone lies in a blocked sector (A3), or when the cortical link expires. A
+stall first tries shield-local recovery (L1) and basal-ganglia re-selection or a consolidated
+rule (L2), so a rule that handles an anomaly keeps the cortex asleep, which is what
+Hypothesis 5 measures.
 A lasting condition (UNCERTAINTY, NOVEL) escalates once per contiguous episode, whether it
 arrives as a hard cause or as the dominant term of an LC-NE wake; a stall that outlasts it
 still escalates through the dwell and stall budgets (Proposition 10).
@@ -369,6 +371,10 @@ class FastLoop:
         if swap.installed is not None:
             self._install(swap.installed, now_us)
             flags |= StepFlags.CORTICAL
+        elif swap.replan_blocked:
+            # A3: the plan's first milestone lies in a blocked sector; ask the cortex to plan
+            # around it with b_t (a refused first plan would otherwise never be replaced).
+            self._pending_cause = InterruptCause.BLOCKED
         elif swap.raise_fresh_interrupt:
             self._pending_cause = self._last_cause or InterruptCause.LINK
 

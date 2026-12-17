@@ -7,9 +7,11 @@ behind it (a local VLM, a scripted planner, a remote test double) is interchange
 subcortex only ever sees the goal packets composed from its responses.
 
 ``MockCortex`` is a deterministic waypoint planner for offline runs and tests. It needs no
-model: it flies a list of waypoints and, when interrupted, inserts a detour towards the
-freest sector reported by the shield. It can also draft the recovery rule a real planner
-would propose, so that consolidation has something to verify.
+model: it flies a list of waypoints and, when an interrupt's constraint summary ``b_t`` shows
+the way to the current milestone blocked, inserts a detour towards the freest sector reported
+by the shield (A3). An interrupt on a clear path (a novel view, uncertain dispersion) gets the
+remaining plan back. It can also draft the recovery rule a real planner would propose, so
+that consolidation has something to verify.
 """
 
 from __future__ import annotations
@@ -23,9 +25,12 @@ import numpy as np
 from ..contracts.packets import AllostaticEnvelope, InterruptCause, SymbolicPrecondition
 from ..contracts.rules import Guard, MilestoneSpec, PlanRequest, PlanResponse, RuleDraft
 
-__all__ = ["MockCortex", "PlanError", "Planner"]
+__all__ = ["SIDESTEP", "MockCortex", "PlanError", "Planner"]
 
 Waypoint = tuple[float, float, float, float]
+
+#: Description of a sidestep milestone (a local manoeuvre computed from one pose).
+SIDESTEP = "sidestep around the obstacle"
 
 
 class PlanError(RuntimeError):
@@ -51,6 +56,13 @@ class MockCortex:
         detour_primitive: primitive a drafted rule runs for the detour; ``None`` drafts no rule.
         n_rule_features: width of the guard feature vector (needed to draft rules).
         min_free_index: index of the minimum-free-range feature in the guard features.
+        min_free_range_m: the D-bus's minimum free range of a first milestone's sector (A3)
+            [m]; a milestone in a sector with less is treated as blocked, so that the planner
+            never re-issues a plan the D-bus will refuse.
+        sidestep: ``"blocked"`` sidesteps only where ``b_t`` shows the way to the current
+            milestone blocked (:meth:`path_blocked`); ``"always"`` sidesteps on every
+            BLOCKED, DWELL, UNCERTAINTY or NOVEL interrupt, the behaviour before Milestone 11
+            (tests of rule drafting use it to get a draft from a stall no obstacle causes).
     """
 
     def __init__(
@@ -66,12 +78,20 @@ class MockCortex:
         detour_primitive: int | None = None,
         n_rule_features: int = 0,
         min_free_index: int = 0,
+        min_free_range_m: float = 1.0,
+        sidestep: str = "blocked",
     ) -> None:
         if not waypoints:
             raise ValueError("the mission needs at least one waypoint")
+        if not math.isfinite(min_free_range_m) or min_free_range_m < 0.0:
+            raise ValueError("min_free_range_m must be finite and >= 0")
+        if sidestep not in ("blocked", "always"):
+            raise ValueError("sidestep must be 'blocked' or 'always'")
+        self._sidestep = sidestep
         self._mission = [tuple(float(v) for v in w) for w in waypoints]
         if any(len(w) != 4 for w in self._mission):
             raise ValueError("waypoints are (x, y, z, yaw)")
+        self._min_free_m = float(min_free_range_m)
         self._envelope = envelope or AllostaticEnvelope(
             energy_budget_j=5.0e4, theta_max_c=85.0, v_ref_mps=2.0, time_budget_us=120_000_000
         )
@@ -88,6 +108,30 @@ class MockCortex:
 
     def _initial(self) -> list[tuple[str, tuple[float, ...]]]:
         return [(f"fly to waypoint {i + 1}", w) for i, w in enumerate(self._mission)]
+
+    def path_blocked(self, request: PlanRequest, waypoint: Sequence[float]) -> bool:
+        """Whether ``b_t`` of the request's interrupt shows the way to ``waypoint`` blocked.
+
+        The sector that holds the waypoint's bearing (body frame) is blocked when its free
+        range is below the D-bus minimum (the plan would be refused, A3), or shorter than both
+        the distance to the waypoint and the freest sector: an obstacle sits between the
+        vehicle and the waypoint. A histogram with equal ranges everywhere (nothing sensed),
+        an unobserved bearing, or a request without an interrupt or a pose is not blocked.
+        """
+        interrupt, pose = request.interrupt, request.pose
+        if interrupt is None or pose is None or interrupt.b.n_sectors == 0:
+            return False
+        dx = float(waypoint[0]) - float(pose.position_m[0])
+        dy = float(waypoint[1]) - float(pose.position_m[1])
+        distance = math.hypot(dx, dy)
+        if distance < 1e-6:
+            return False
+        bearing = math.atan2(dy, dx) - pose.yaw_rad
+        free = interrupt.b.free_range_at(bearing)
+        if free is None:
+            return False
+        reach = min(distance, float(interrupt.b.free_range_m.max()))
+        return free < max(self._min_free_m, reach)
 
     def _detour(self, request: PlanRequest) -> tuple[str, tuple[float, ...]] | None:
         interrupt, pose = request.interrupt, request.pose
@@ -107,7 +151,7 @@ class MockCortex:
         heading = pose.yaw_rad + float(centers[best])
         x = float(pose.position_m[0]) + leg * math.cos(heading)
         y = float(pose.position_m[1]) + leg * math.sin(heading)
-        return ("sidestep around the obstacle", (x, y, float(pose.position_m[2]), pose.yaw_rad))
+        return (SIDESTEP, (x, y, float(pose.position_m[2]), pose.yaw_rad))
 
     def _draft_rule(self, request: PlanRequest) -> RuleDraft | None:
         interrupt = request.interrupt
@@ -150,7 +194,16 @@ class MockCortex:
                 InterruptCause.UNCERTAINTY,
                 InterruptCause.NOVEL,
             )
-            detour = self._detour(request) if recoverable else None
+            if recoverable:
+                # A sidestep is computed from one pose: one still ahead in the plan, or in a
+                # proposal the D-bus refused (stale), says nothing about the present. Drop it,
+                # then sidestep only where b_t shows the way to the next waypoint blocked; on a
+                # clear path the remaining plan comes back (shorter, so a faster reply).
+                remaining = [ms for ms in remaining if ms[0] != SIDESTEP] or remaining[-1:]
+            blocked = recoverable and (
+                self._sidestep == "always" or self.path_blocked(request, remaining[0][1])
+            )
+            detour = self._detour(request) if blocked else None
             if detour is not None:
                 self._plan = [detour, *remaining]
                 rule = self._draft_rule(request)

@@ -287,7 +287,9 @@ def mission_stack(
             ensemble_heads=(opts.ensemble_heads or (base.chi.ensemble_heads,))[0],
         )
         stack.ports.settings.publish(dataclasses.replace(base, chi=chi))
-    planner: Planner = MockCortex(list(scenario.waypoints))
+    planner: Planner = MockCortex(
+        list(scenario.waypoints), min_free_range_m=cfg.bus.min_free_range_m
+    )
     if opts.preconditions:
         planner = PreconditionPlanner(
             planner, goal_precondition(stack.spec.d_state, opts.precondition_radius_m)

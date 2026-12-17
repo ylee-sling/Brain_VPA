@@ -595,6 +595,7 @@ def test_stage2_trainer_freezes_the_first_stage_and_trains_the_rest(
         model=tiny_cfg,
         optim=OptimConfig(batch_size=8, max_steps=4, warmup_steps=1),
         scale_batches=2,
+        lambda_fel=0.05,  # the K5 arm (K5 is off by default), so that L_FEL runs too
     )
     trainer = train_stage2_flow.Stage2Trainer(spec, cfg, torch.device("cpu"))
     data = EpisodeSet(synthetic_episodes(spec, n_episodes=2, length=28, seed=0), spec, nu=5)

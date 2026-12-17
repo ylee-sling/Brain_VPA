@@ -1078,6 +1078,7 @@ def test_goal_composer_projects_checks_support_and_completes_rules(spec: Interfa
         detour_primitive=1,
         n_rule_features=rule_feature_dim(spec),
         min_free_index=spec.d_state + 1,
+        sidestep="always",  # b_t of _interrupt is open everywhere; this test is about drafts
     )
     mock.plan(_request(spec))
     recovery = plan_and_encode(mock, encoder, request)
@@ -1177,6 +1178,7 @@ def test_stall_wakes_the_cortex_which_answers_with_ack_and_a_rule(tiny_cfg: Mode
         detour_primitive=1,
         n_rule_features=rule_feature_dim(stack.spec),
         min_free_index=stack.spec.d_state + 1,
+        sidestep="always",  # the stall is an unreachable latent goal, not an obstacle
     )
     link = attach_cortex(
         stack, cortex, instruction="survey the orchard", projector=projector, traces=traces

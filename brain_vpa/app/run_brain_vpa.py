@@ -97,7 +97,7 @@ def _parser() -> argparse.ArgumentParser:
 
 def _planner(args: argparse.Namespace, stack: Stack, waypoints: Sequence[Any]) -> Planner:
     if args.cortex == "mock":
-        return MockCortex(waypoints)
+        return MockCortex(waypoints, min_free_range_m=stack.cfg.bus.min_free_range_m)
     backend: LlmBackend
     if args.cortex == "llama":
         if args.cortex_model is None:

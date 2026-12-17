@@ -19,7 +19,11 @@ import numpy.typing as npt
 from ...contracts.world import SALIENT_FLAGS, StepFlags
 from ...numerics import KnnScore
 
-__all__ = ["OodMonitor", "RoutingGate"]
+__all__ = ["NOVEL_SUSTAIN", "OodMonitor", "RoutingGate"]
+
+#: Decisions ``o_t`` must stay above 1 before ``NOVEL`` is raised; ``brain-vpa-calibrate``
+#: calibrates the scale for this trigger and stores the value with the bank.
+NOVEL_SUSTAIN = 5
 
 
 class OodMonitor:
@@ -28,7 +32,7 @@ class OodMonitor:
     With ``knn = None`` (no feature bank yet, before Stage 1 has run) the score is 0.
     """
 
-    def __init__(self, knn: KnnScore | None, *, sustain: int = 5) -> None:
+    def __init__(self, knn: KnnScore | None, *, sustain: int = NOVEL_SUSTAIN) -> None:
         if sustain < 1:
             raise ValueError("sustain must be >= 1")
         self._knn = knn
@@ -40,6 +44,11 @@ class OodMonitor:
         self.score = 0.0 if self._knn is None else self._knn.score(cls_token)
         self._run = self._run + 1 if self.score > 1.0 else 0
         return self.score
+
+    @property
+    def sustain(self) -> int:
+        """Decisions ``o_t`` must stay above 1 before :attr:`novel` holds."""
+        return self._sustain
 
     @property
     def novel(self) -> bool:

@@ -11,7 +11,14 @@
   amygdala compares: the filtered dispersion of Eq. (5), replayed over whole held-out
   episodes from zero as in a mission, standstill and hold decisions included. The release
   rate ``alpha_sigma`` is written with them;
-* k-NN banks for the latent support test (G1) and the thalamic OOD score (G2);
+* k-NN bank for the latent support test (G1);
+* thalamic OOD bank and scale (G2), calibrated for the trigger the runtime uses: ``NOVEL``
+  fires when ``o_t > 1`` for ``sustain`` decisions in a row. The held-out episodes are split
+  into bank episodes and calibration episodes, and the scale is a split-conformal quantile of
+  each calibration episode's largest ``sustain``-decision running minimum of the k-NN
+  distance, so that at most ``ood_eps`` of in-distribution missions raise ``NOVEL``. (The
+  quantile of leave-one-out distances inside the bank, used before, was set by neighbours
+  from the same episode and fired several times per in-distribution mission.);
 * decision-latency profile of this machine for the governor's configuration set.
 
 Thresholds are never transferred between domains (S3): rerun this on data from the domain
@@ -26,6 +33,7 @@ Launch::
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import math
 import sys
@@ -43,6 +51,7 @@ import yaml
 from ..amygdala.attenuation import AttenuationConfig
 from ..basal_ganglia.milestone_fsm import conformal_threshold
 from ..cerebellum.forward import dispersion, filter_dispersion
+from ..diencephalon.thalamus.ood import NOVEL_SUSTAIN
 from ..models import TINY_MODEL, ModelConfig, SubcorticalModels, checkpoint_routing
 from ..numerics import KnnScore
 from .common import resolve_spec
@@ -52,8 +61,11 @@ from .shards import cached_episodes
 __all__ = [
     "CalibrationResult",
     "DelayModel",
+    "NoveltyCalibration",
     "calibrate_from_episodes",
+    "calibrate_novelty",
     "dispersion_profile",
+    "episode_tokens",
     "gate_scores",
     "identify_delay",
     "main",
@@ -214,6 +226,161 @@ def dispersion_profile(
     return np.concatenate(raw), np.concatenate(filtered)
 
 
+@torch.no_grad()
+def episode_tokens(
+    models: SubcorticalModels,
+    episodes: Sequence[Episode],
+    *,
+    batch_size: int = 64,
+    max_decisions: int = 20_000,
+) -> list[npt.NDArray[np.float32]]:
+    """Class tokens (the input of ``o_t``) of every decision of whole held-out episodes, in
+    decision order: one ``(T_e, D)`` array per episode. Whole episodes are taken in order
+    until ``max_decisions`` is reached, and at least two when there are two."""
+    if batch_size < 1 or max_decisions < 1:
+        raise ValueError("batch_size and max_decisions must be positive")
+    device = models.latent_scale.device
+    out: list[npt.NDArray[np.float32]] = []
+    used = 0
+    for episode in episodes:
+        if used >= max_decisions and len(out) >= 2:
+            break
+        length = len(episode)
+        rows = []
+        for start in range(0, length, batch_size):
+            frames = torch.from_numpy(np.array(episode.views[start : start + batch_size]))
+            _, cls = models.encode(frames.to(device).float().div_(255.0))
+            rows.append(_host(cls.float()))
+        out.append(np.concatenate(rows).astype(np.float32))
+        used += length
+    if not out:
+        raise ValueError("no episodes to encode")
+    return out
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class NoveltyCalibration:
+    """Bank and scale of the thalamic OOD score ``o_t = d_k(cls_t) / scale`` (G2), for the
+    trigger ``NOVEL``: ``o_t > 1`` on ``sustain`` decisions in a row.
+
+    Attributes:
+        bank: ``(N, D)`` class tokens drawn from the bank episodes.
+        k: neighbour order of ``d_k``.
+        scale: calibrated scale [token units].
+        sustain: the runtime trigger the scale is calibrated for.
+        statistics: ``(n_cal,)``, for each calibration episode the largest ``sustain``-decision
+            running minimum of ``d_k``; the episode raises ``NOVEL`` exactly when this exceeds
+            the scale (``-inf`` for an episode shorter than ``sustain``).
+        rank: the order statistic of ``statistics`` that is the scale (1-based).
+        level: bound on the probability that an exchangeable in-distribution episode raises
+            ``NOVEL``, ``1 - rank / (n_cal + 1)``.
+        loo_scale: the 95 % quantile of leave-one-out distances inside the bank (the scale
+            used before Milestone 11), for reports.
+        bank_episodes, calibration_episodes: sizes of the split.
+    """
+
+    bank: npt.NDArray[np.float32]
+    k: int
+    scale: float
+    sustain: int
+    statistics: F64
+    rank: int
+    level: float
+    loo_scale: float
+    bank_episodes: int
+    calibration_episodes: int
+
+
+def _resolution(x: npt.NDArray[Any]) -> float:
+    """FP16 resolution of stored features: the floor of a k-NN scale."""
+    return float(np.abs(x).max()) * 2.0**-10 * math.sqrt(x.shape[1]) + 1e-12
+
+
+def calibrate_novelty(
+    tokens: Sequence[npt.NDArray[Any]],
+    *,
+    k: int = 5,
+    eps: float = 0.05,
+    sustain: int = NOVEL_SUSTAIN,
+    bank_frames: int = 2048,
+    seed: int = 0,
+) -> tuple[NoveltyCalibration, list[str]]:
+    """Split-conformal calibration of ``NOVEL`` on whole held-out episodes.
+
+    The episodes are split at random into bank episodes, whose class tokens (at most
+    ``bank_frames``) form the bank, and calibration episodes, which are replayed against it in
+    decision order. Each calibration episode gives one statistic, the largest ``sustain``-
+    decision running minimum of the k-NN distance: it raises ``NOVEL`` exactly when that
+    statistic exceeds the scale. The scale is the ``ceil((n + 1)(1 - eps))``-th smallest of the
+    ``n`` statistics, so an exchangeable in-distribution episode raises ``NOVEL`` with
+    probability at most ``eps``. No frame is compared with frames of its own episode, which is
+    what made a quantile of leave-one-out distances inside the bank too small.
+
+    Args:
+        tokens: one ``(T_e, D)`` array of class tokens per held-out episode, in decision order.
+        k: neighbour order (as the runtime uses it).
+        eps: bound on the share of in-distribution missions that raise ``NOVEL``.
+        sustain: decisions of the runtime trigger.
+        bank_frames: most frames kept in the bank.
+        seed: seed of the split and of the frame sampling.
+
+    Returns:
+        The calibration and the warnings (too few calibration episodes for ``eps``).
+    """
+    n = len(tokens)
+    if n < 2:
+        raise ValueError("NOVEL needs at least two held-out episodes: one bank, one to calibrate")
+    if not 0.0 < eps < 1.0 or sustain < 1 or k < 1 or bank_frames <= k:
+        raise ValueError("need 0 < eps < 1, sustain >= 1, k >= 1 and bank_frames > k")
+    rng = np.random.default_rng(seed)
+    order = rng.permutation(n)
+    split = (n + 1) // 2
+    bank_ids, calibration_ids = np.sort(order[:split]), np.sort(order[split:])
+    pool = np.concatenate([np.asarray(tokens[i], dtype=np.float64) for i in bank_ids])
+    if pool.shape[0] <= k:
+        raise ValueError(f"the bank episodes hold {pool.shape[0]} frames, need more than k = {k}")
+    pick = np.sort(rng.choice(pool.shape[0], size=min(bank_frames, pool.shape[0]), replace=False))
+    bank = pool[pick]
+    neighbours = min(k, bank.shape[0] - 1)
+    knn = KnnScore(bank, k=neighbours, scale=1.0)
+    statistics = np.full(calibration_ids.shape[0], -np.inf)
+    for j, i in enumerate(calibration_ids):
+        distance = knn.distances(np.asarray(tokens[i], dtype=np.float64))
+        if distance.shape[0] >= sustain:
+            window = np.lib.stride_tricks.sliding_window_view(distance, sustain)
+            statistics[j] = float(window.min(axis=1).max())
+    m = int(statistics.shape[0])
+    warnings: list[str] = []
+    rank = math.ceil((m + 1) * (1.0 - eps))
+    if rank > m:
+        rank = m
+        needed = next(c for c in itertools.count(1) if math.ceil((c + 1) * (1.0 - eps)) <= c)
+        warnings.append(
+            f"NOVEL: {m} calibration episodes bound the share of in-distribution missions that "
+            f"raise NOVEL by 1/(n+1) = {1.0 / (m + 1):.3f} at best, above ood_eps = {eps}; the "
+            f"scale is their largest statistic. Calibrate on at least {2 * needed} held-out "
+            "episodes (half of them form the bank)."
+        )
+    floor = _resolution(bank)
+    scale = float(np.sort(statistics)[rank - 1])
+    if not math.isfinite(scale) or scale < floor:
+        scale = floor
+    loo = KnnScore(bank, k=neighbours, min_scale=floor).scale
+    calibration = NoveltyCalibration(
+        bank=bank.astype(np.float32),
+        k=neighbours,
+        scale=scale,
+        sustain=sustain,
+        statistics=statistics,
+        rank=rank,
+        level=1.0 - rank / (m + 1),
+        loo_scale=float(loo),
+        bank_episodes=int(bank_ids.shape[0]),
+        calibration_episodes=m,
+    )
+    return calibration, warnings
+
+
 def profile_latency(models: SubcorticalModels, *, repeats: int, seed: int = 0) -> dict[str, Any]:
     """Wall-clock latency of one decision (encode, select, predict, solve) on this machine,
     for each ``(K, n_e)``: median and 99th percentile [us]. Run it on the target board in the
@@ -284,6 +451,9 @@ def calibrate_from_episodes(
     batch_size: int = 32,
     max_decisions: int = 20_000,
     seed: int = 0,
+    ood_eps: float = 0.05,
+    ood_sustain: int = NOVEL_SUSTAIN,
+    ood_bank_frames: int = 2048,
 ) -> CalibrationResult:
     """Compute the calibrated thresholds and the k-NN banks.
 
@@ -293,8 +463,12 @@ def calibrate_from_episodes(
             ``sigma_crit``.
         alpha_sigma: release rate of the runtime filter of Eq. (5); written with the
             thresholds, so that the stack filters with the constant they were set for.
-        batches, batch_size: samples for the gate scores and the k-NN banks.
-        max_decisions: decisions of the dispersion profile (whole episodes, in order).
+        batches, batch_size: samples for the gate scores and the latent support bank.
+        max_decisions: decisions of the dispersion profile and of the OOD calibration (whole
+            episodes, in order).
+        ood_eps, ood_sustain, ood_bank_frames: see :func:`calibrate_novelty`; with fewer than
+            two held-out episodes the OOD scale falls back to the leave-one-out quantile of
+            the sampled tokens, with a warning.
     """
     rng = np.random.default_rng(seed)
     spec_dtype = models.spec.latent_dtype
@@ -330,13 +504,32 @@ def calibrate_from_episodes(
     if sigma_crit <= sigma_lo:
         sigma_crit = sigma_lo * 1.5 + 1e-6
     k = min(5, latents.shape[0] - 1)
-
     # The scale is never below the FP16 resolution of the stored features.
-    def resolution(x: npt.NDArray[Any]) -> float:
-        return float(np.abs(x).max()) * 2.0**-10 * math.sqrt(x.shape[1]) + 1e-12
-
-    support = KnnScore(latents, k=k, min_scale=resolution(latents))
-    ood = KnnScore(tokens, k=k, min_scale=resolution(tokens))
+    support = KnnScore(latents, k=k, min_scale=_resolution(latents))
+    sequences = episode_tokens(
+        models, data.episodes, batch_size=max(batch_size, 64), max_decisions=max_decisions
+    )
+    novelty: NoveltyCalibration | None = None
+    if len(sequences) >= 2:
+        novelty, novelty_warnings = calibrate_novelty(
+            sequences,
+            k=k,
+            eps=ood_eps,
+            sustain=ood_sustain,
+            bank_frames=ood_bank_frames,
+            seed=seed,
+        )
+        warnings.extend(novelty_warnings)
+        ood_bank, ood_scale, ood_k = novelty.bank, novelty.scale, novelty.k
+    else:
+        warnings.append(
+            "NOVEL: one held-out episode cannot be split into a bank and a calibration set; "
+            "the OOD scale is the leave-one-out quantile of its sampled frames, which raises "
+            "NOVEL too often on new worlds"
+        )
+        ood_bank = tokens.astype(np.float32)
+        ood_scale = KnnScore(tokens, k=k, min_scale=_resolution(tokens)).scale
+        ood_k = k
     overrides: dict[str, Any] = {
         "attenuation": {
             "sigma_lo": sigma_lo,
@@ -349,13 +542,20 @@ def calibrate_from_episodes(
     arrays: dict[str, Any] = {
         "support_bank": latents.astype(np.float32),
         "support_scale": np.array(support.scale),
-        "ood_bank": tokens.astype(np.float32),
-        "ood_scale": np.array(ood.scale),
+        "ood_bank": ood_bank.astype(np.float32),
+        "ood_scale": np.array(ood_scale),
+        "ood_k": np.array(ood_k),
+        "ood_sustain": np.array(ood_sustain),
         "gate_scores": scores,
         "eps": np.array(eps),
         "sigma_raw": sigma,
         "sigma_bar": sigma_bar,
     }
+    if novelty is not None:
+        arrays["ood_statistics"] = novelty.statistics
+        arrays["ood_level"] = np.array(novelty.level)
+        arrays["ood_loo_scale"] = np.array(novelty.loo_scale)
+        arrays["ood_split"] = np.array([novelty.bank_episodes, novelty.calibration_episodes])
     return CalibrationResult(overrides, arrays, tuple(warnings))
 
 
@@ -378,6 +578,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         type=int,
         default=20_000,
         help="decisions of whole held-out episodes in the dispersion profile",
+    )
+    parser.add_argument(
+        "--ood-eps",
+        type=float,
+        default=0.05,
+        help="bound on the share of in-distribution missions that raise NOVEL (G2)",
+    )
+    parser.add_argument(
+        "--ood-bank-frames", type=int, default=2048, help="most class tokens in the OOD bank"
     )
     parser.add_argument("--delay-log", type=Path, help=".npz with t_us, command, response")
     parser.add_argument("--profile-latency", type=int, default=0, metavar="N")
@@ -423,6 +632,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             eps=args.eps,
             alpha_sigma=args.alpha_sigma,
             max_decisions=args.max_decisions,
+            ood_eps=args.ood_eps,
+            ood_bank_frames=args.ood_bank_frames,
         )
         for warning in result.warnings:
             print(f"warning: {warning}", file=sys.stderr)
@@ -440,6 +651,24 @@ def main(argv: Sequence[str] | None = None) -> int:
             ],
             "filtered_quantiles": [float(np.quantile(profile, q)) for q in (0.9, 0.99)],
         }
+        arrays = result.arrays
+        if "ood_statistics" in arrays:
+            stats = arrays["ood_statistics"]
+            scale, loo = float(arrays["ood_scale"]), float(arrays["ood_loo_scale"])
+            summary["novelty"] = {
+                "bank_frames": int(arrays["ood_bank"].shape[0]),
+                "bank_episodes": int(arrays["ood_split"][0]),
+                "calibration_episodes": int(arrays["ood_split"][1]),
+                "k": int(arrays["ood_k"]),
+                "sustain": int(arrays["ood_sustain"]),
+                "scale": scale,
+                "level": float(arrays["ood_level"]),
+                # The scale of the leave-one-out method, and how many held-out episodes it
+                # would have flagged NOVEL (the in-distribution false alarms it caused).
+                "loo_scale": loo,
+                "episodes_alarmed_at_loo_scale": float(np.mean(stats > loo)),
+                "episodes_alarmed_at_scale": float(np.mean(stats > scale)),
+            }
     if args.profile_latency > 0:
         summary["latency"] = profile_latency(models, repeats=args.profile_latency)
     (args.out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")

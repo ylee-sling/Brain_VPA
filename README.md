@@ -34,7 +34,7 @@ and read data sets larger than host RAM. `brain-vpa-eval` runs the paired ablati
 | | State |
 |---|---|
 | Code for all eight parts, three buses, training, calibration, consolidation, runtime | complete, no stubs |
-| Tests | 379 passing (`pytest`), strict `mypy`, `ruff` |
+| Tests | 387 passing (`pytest`), strict `mypy`, `ruff` |
 | Trained weights | **none**: nothing has been trained beyond one-step smoke runs on synthetic data |
 | Closed-loop results, latency, power, memory on a Jetson | **not measured**: budget figures below are analytic or planning values |
 | Plant | kinematic mock quadrotor (Stage S0); PX4 SITL adapter (MAVLink offboard), tested against a built-in fake PX4, not yet against a PX4 binary; the C++ reflex tier is Stage S1 work |
@@ -131,7 +131,7 @@ python -m pip install -e ".[px4]"          # optional: PX4 SITL adapter (pymavli
 ## Verification
 
 ```bash
-pytest                                     # 379 tests: gates P1-P10, L1, C1, V1-V5, PX4 adapter, eval and DAgger, training infrastructure, closed loop, smoke runs
+pytest                                     # 387 tests: gates P1-P10, L1, C1, V1-V5, PX4 adapter, eval and DAgger, training infrastructure, closed loop, smoke runs
 mypy                                       # strict typing of brain_vpa/
 ruff check brain_vpa tests && ruff format --check brain_vpa tests
 python -m brain_vpa.verification.report    # parameter counts, traffic, memory plans, source scans, harness checks
@@ -150,6 +150,8 @@ What the tests cover, by milestone:
 | `tests/test_px4_adapter.py` | 35 | PX4 adapter: frames, MAVLink codec, offboard bring-up, one setpoint per executor command, hover and land fallbacks, take-over, envelope keeps the shield's constraints, full stack with cortex loss, UDP, launcher |
 | `tests/test_m8_eval_dagger.py` | 26 | Wilson, McNemar, Holm, sign test and sample size against closed forms and the paper's own numbers; Table 6 coverage and override isolation; probe transparency; hot paths never wait on a stalled recorder; DAgger shards on the mock and through the PX4 adapter, then one step of Stage 1 and Stage 2; paired runner determinism; report |
 | `tests/test_m9_training_hardening.py` | 17 | Resume bit-identical to the uninterrupted run (both stages, VICReg queue, workers, log trimming, foreign states refused); validation without side effects and `best.pt`; identical batches in RAM, through the memory-mapped cache and in forked and spawned workers; anonymous memory flat against the in-RAM loader; NaN guard; one calibration for run, eval and collect; losses on fake tensors of a non-CPU device; host reads through `.cpu()` |
+| `tests/test_m10_pilot_closed_loop.py` | 13 | Closed loop from collected expert demonstrations (and K2 as a negative control, swap test of H4); routing switches recorded and checked at every load path; dispersion thresholds on the replayed Eq. 5 statistic; non-positive `tau` left out; once-per-episode escalation; Eq. 30 in M3 units; goal alignment |
+| `tests/test_m11_dagger_novel_calibration.py` | 8 | DAgger labels on decisions held for a cortical reply, and a round-1 retrain on them that flies (pilot labels: it stops in mid-course); NOVEL's split-conformal scale on held-out episodes against out-of-distribution latents and the leave-one-out control, and its trigger in the calibration file; a first plan refused by A3 replanned around the obstacle (control: the mission never starts); conditional sidesteps; K5 off by default with every A7 arm explicit |
 
 The source scan asserts that the reflex and fast paths contain no lock, wait or sleep, that no
 brain region imports another, and that training code reads device tensors only through `.cpu()`. The paper's own script can be run next to the test suite:
@@ -189,8 +191,9 @@ brain-vpa-sitl --engage --duration 30 --waypoints "4,0,1.5,0" --tiny
 writes one shard per episode in the training format below, so the Stage 1 and Stage 2
 commands read the directory as it is. The expert drives in segments drawn with probability
 `beta`; otherwise the learner drives. A bounded perturbation is added either way (K3). Labels
-are the expert's commands on the visited states. Shield corrections are tagged (K5) and the
-shield's geometry is kept (K4).
+are the expert's commands on the visited states, also on decisions where the fast loop held for
+a cortical reply (zero only without an active milestone). Shield corrections are tagged (K5)
+and the shield's geometry is kept (K4).
 
 ```bash
 # Iteration 0: random weights, the expert drives (beta = 1), geometric milestone gate
@@ -279,14 +282,15 @@ brain-vpa-train-stage1 --config configs/train_stage1.yaml \
     --data /data/brain_vpa/stage1 --out runs/stage1 --device cuda
 
 # Stage 2: selector and flow-matching solver on the frozen first stage
-#   K1 routing, K3 L_swap (Eq. 33), K5 L_FEL (Eq. 34); K2 innovation targets is the
-#   A7 ablation (model.k2: true), off by default (docs/DECISIONS.md N1)
+#   K1 routing, K3 L_swap (Eq. 33); K2 innovation targets (model.k2: true) and K5 L_FEL
+#   (Eq. 34, lambda_fel: 0.05) are A7 ablation arms, off by default (docs/DECISIONS.md N1, R5)
 brain-vpa-train-stage2 --config configs/train_stage2.yaml \
     --stage1 runs/stage1/best.pt --data /data/brain_vpa/stage2 --out runs/stage2 --device cuda
 
 # Calibration on held-out data from the domain the stack will run in
-#   conformal gate threshold (Lemma 1), dispersion thresholds, k-NN banks,
-#   plant delays T_dead and T_lag from a logged step response, latency profile
+#   conformal gate threshold (Lemma 1), dispersion thresholds, k-NN banks, the NOVEL
+#   scale (split conformal over held-out episodes, --ood-eps), plant delays T_dead and
+#   T_lag from a logged step response, latency profile
 brain-vpa-calibrate --checkpoint runs/stage2/best.pt --data /data/brain_vpa/cal \
     --out runs/calibration --delay-log logs/step_response.npz --profile-latency 200
 

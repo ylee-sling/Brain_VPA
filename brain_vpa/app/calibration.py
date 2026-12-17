@@ -25,7 +25,7 @@ import yaml
 
 from ..association.projectors import LatentSupport
 from ..config import StackConfig, from_mapping, to_mapping
-from ..diencephalon.thalamus.ood import OodMonitor
+from ..diencephalon.thalamus.ood import NOVEL_SUSTAIN, OodMonitor
 from ..numerics import KnnScore
 
 __all__ = ["CALIBRATION_BANKS", "CALIBRATION_YAML", "Calibration", "load_calibration"]
@@ -45,6 +45,8 @@ class Calibration:
         support_knn, ood_knn: k-NN scores over the support and OOD banks (``None`` without
             ``calibration.npz``).
         banks: shapes, ``k`` and scales of the banks, for reports.
+        ood_sustain: decisions ``o_t`` must exceed 1 before ``NOVEL``: the trigger the OOD
+            scale was calibrated for (older calibrations: the monitor's default).
     """
 
     source: Path
@@ -52,6 +54,7 @@ class Calibration:
     support_knn: KnnScore | None = None
     ood_knn: KnnScore | None = None
     banks: dict[str, Any] | None = None
+    ood_sustain: int = NOVEL_SUSTAIN
 
     @property
     def has_banks(self) -> bool:
@@ -84,7 +87,9 @@ class Calibration:
 
     def ood_monitor(self) -> OodMonitor | None:
         """A fresh thalamic OOD monitor (G2) over the calibrated bank."""
-        return None if self.ood_knn is None else OodMonitor(self.ood_knn)
+        if self.ood_knn is None:
+            return None
+        return OodMonitor(self.ood_knn, sustain=self.ood_sustain)
 
     def summary(self) -> dict[str, Any]:
         """What a report records about the calibration that was applied."""
@@ -109,16 +114,21 @@ def load_calibration(path: str | Path) -> Calibration:
     if not banks_path.is_file():
         return Calibration(yaml_path, overrides)
     with np.load(banks_path) as banks:
-        # As brain-vpa-run has always built them: one k for both banks.
+        # One k for both banks unless the OOD calibration recorded its own (Milestone 11),
+        # together with the NOVEL trigger it was calibrated for.
         k = min(MAX_NEIGHBOURS, int(banks["support_bank"].shape[0]) - 1)
+        ood_k = int(banks["ood_k"]) if "ood_k" in banks.files else k
+        sustain = int(banks["ood_sustain"]) if "ood_sustain" in banks.files else NOVEL_SUSTAIN
         support = KnnScore(banks["support_bank"], k=k, scale=float(banks["support_scale"]))
-        ood = KnnScore(banks["ood_bank"], k=k, scale=float(banks["ood_scale"]))
+        ood = KnnScore(banks["ood_bank"], k=ood_k, scale=float(banks["ood_scale"]))
         info = {
             "path": str(banks_path),
             "k": k,
             "support": list(banks["support_bank"].shape),
             "support_scale": support.scale,
             "ood": list(banks["ood_bank"].shape),
+            "ood_k": ood_k,
             "ood_scale": ood.scale,
+            "ood_sustain": sustain,
         }
-    return Calibration(yaml_path, overrides, support, ood, info)
+    return Calibration(yaml_path, overrides, support, ood, info, sustain)
