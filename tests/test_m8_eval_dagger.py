@@ -428,7 +428,9 @@ def test_cortex_invocation_modes_answer_fixed_clocked_and_surprise(tiny_cfg: Mod
     cfg = _boot_cfg(tiny_cfg)
     spec = cfg.spec()
     models = seeded_models(spec, cfg)
-    scenario = make_scenario(4, ScenarioConfig(p_blocker=1.0))
+    # No blocker on the line: a first plan refused by the shield-sector check (A3) would raise
+    # BLOCKED, and the count of clocked plans would then depend on the length of the detour.
+    scenario = make_scenario(4, ScenarioConfig(p_blocker=0.0))
     results = {}
     for mode in ("fixed", "clocked", "surprise"):
         options = dataclasses.replace(BOOT_RUNTIME, cortex=mode, cortex_period_us=1_000_000)

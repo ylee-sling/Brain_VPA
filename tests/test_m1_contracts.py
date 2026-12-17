@@ -1311,6 +1311,7 @@ def test_dstale_boundary_of_eq37() -> None:
     assert refused.outcome is SwapOutcome.REJECTED and refusing.active() is None
     assert nack.reason is NackReason.LATENT_STALE and nack.d_stale > 0.5
     assert refused.raise_fresh_interrupt  # J4: refuse and raise a fresh interrupt
+    assert not refused.replan_blocked  # staleness asks again with the same cause, not BLOCKED
     assert refusing.stats().refused[NackReason.LATENT_STALE] == 1
 
 
@@ -1448,6 +1449,9 @@ def test_dbus_shield_aware_sector_feasibility() -> None:
     nack = only_feedback(refused)
     assert nack.reason is NackReason.SHIELD_INFEASIBLE and "sector 6" in nack.detail
     assert not refused.raise_fresh_interrupt
+    # A3, shield-aware replanning: the subcortex raises BLOCKED with b_t, so that a refused
+    # plan (the first one included) is replaced by one around the blocked sector.
+    assert refused.replan_blocked and nack.fresh_interrupt
 
     at_minimum = make_summary(blocked={6: 1.0})  # "below a minimum" is strict
     bus.submit(make_goal(k=2), 0)

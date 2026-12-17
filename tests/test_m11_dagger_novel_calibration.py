@@ -5,11 +5,14 @@
 * NOVEL: the OOD scale is a split-conformal quantile, over whole held-out episodes, of the
   statistic the runtime trigger acts on. New in-distribution episodes rarely raise NOVEL and
   out-of-distribution ones do; the leave-one-out scale (negative control) fires on nearly all.
-* The mock cortex sidesteps only where ``b_t`` shows the way blocked.
+* A plan refused because its first milestone lies in a blocked sector (A3) raises BLOCKED and
+  is replaced by one around the obstacle; with the replan suppressed (negative control) the
+  mission never starts. The mock cortex sidesteps only where ``b_t`` shows the way blocked.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import math
 from pathlib import Path
@@ -19,6 +22,7 @@ import pytest
 from conftest import rng_for
 
 from brain_vpa.app.calibration import load_calibration
+from brain_vpa.config import StackConfig
 from brain_vpa.contracts import (
     EnergyThermalState,
     InterfaceSpec,
@@ -26,13 +30,22 @@ from brain_vpa.contracts import (
     InterruptPacket,
     ShieldConstraintSummary,
 )
+from brain_vpa.contracts import buses as bus_module
 from brain_vpa.contracts.rules import PlanRequest
 from brain_vpa.contracts.world import Pose
 from brain_vpa.cortex.planner import SIDESTEP, MockCortex
 from brain_vpa.diencephalon.thalamus.ood import NOVEL_SUSTAIN, OodMonitor
+from brain_vpa.eval.dagger import BOOTSTRAP_RUNTIME, BOOTSTRAP_STACK
+from brain_vpa.eval.missions import MissionConfig
+from brain_vpa.eval.runner import EvalConfig, run_paired
+from brain_vpa.models import ModelConfig
 from brain_vpa.numerics import KnnScore
 from brain_vpa.training import calibrate
 from brain_vpa.training.calibrate import calibrate_novelty
+
+#: Everything but the policy out of the way: no dispersion brake or UNCERTAINTY, no LC-NE wake
+#: (and, without a calibration, no OOD bank, so no NOVEL unless a test injects it).
+QUIET = {"attenuation.sigma_lo": 1.0e8, "attenuation.sigma_crit": 1.0e9, "lcne.theta0": 1.0e9}
 
 
 # ===========================================================================
@@ -151,8 +164,38 @@ def test_calibration_file_carries_the_novel_trigger_to_the_runtime(tmp_path: Pat
 
 
 # ===========================================================================
-# The mock cortex sidesteps only where b_t shows the way blocked
+# A3: a refused plan is replaced around the obstacle; the mock cortex sidesteps
+# only where b_t shows the way blocked
 # ===========================================================================
+def test_a_first_plan_refused_for_a_blocked_sector_is_replanned_around_it(
+    tiny_cfg: ModelConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Test world 26 of the pilot: the blocker stands so close to the line that the shield's
+    # free range toward the goal is below the D-bus minimum, so the first plan is refused.
+    cfg = dataclasses.replace(
+        EvalConfig(),
+        arms=("A1.surprise",),
+        episodes=1,
+        seed_base=26,
+        policy="expert",
+        allow_untrained=True,
+        stack_overrides={**BOOTSTRAP_STACK, **QUIET},
+        runtime=dict(BOOTSTRAP_RUNTIME),
+        mission=MissionConfig(duration_s=15.0),
+    )
+    stack_cfg = StackConfig(model=tiny_cfg)
+    (episode,) = run_paired(cfg, stack_cfg, progress=lambda _: None).episodes["A1.surprise"]
+    assert episode.blocked and episode.refusals_by_reason == {"SHIELD_INFEASIBLE": 1}
+    assert episode.interrupts_by_cause == {"BLOCKED": 1} and episode.plans == 2
+    assert episode.success  # the second plan sidesteps the blocker
+    # Negative control: without the replan the refused first plan is never replaced; no
+    # interrupt is raised and the vehicle stays at the start (the pilot's 4 of 50).
+    monkeypatch.setattr(bus_module, "_REPLAN_BLOCKED_REASONS", frozenset())
+    (stuck,) = run_paired(cfg, stack_cfg, progress=lambda _: None).episodes["A1.surprise"]
+    assert stuck.timeout and stuck.interrupts_by_cause == {} and stuck.plans == 1
+    assert stuck.final_distance_m == pytest.approx(4.0, abs=0.05)
+
+
 def _ask(
     spec: InterfaceSpec,
     free: np.ndarray,
