@@ -19,7 +19,7 @@ K5  ``L_FEL`` (Eq. 34): on steps where the shield altered the command, the execu
     off by default (``lambda_fel: 0``). Feedback-error learning needs the feedback command
     computed for the model being trained; on aggregated DAgger data the executed command is
     the projection of an earlier policy's command, so Eq. (34) regresses on that policy
-    (docs/DECISIONS.md R5).
+    (docs/DECISIONS.md D5).
 
 Launch::
 
@@ -278,7 +278,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         print(
             f"K5 on: L_FEL regresses the executed command on {tagged} shield-altered decisions; "
-            "on DAgger aggregates that command is the collecting policy's (docs/DECISIONS.md R5)"
+            "on DAgger aggregates that command is the collecting policy's (docs/DECISIONS.md D5)"
         )
     fit(
         trainer,

@@ -10,7 +10,7 @@ one-day NCP pilot ran it on a GPU: both stages converged, and the learner flew 0
 test missions. M10 fixes what the pilot's diagnostic found (`docs/DECISIONS.md`, N1-N7). The
 second run reached 66 % with the expert and 58 % with the round-0 learner, and the round-1
 learner fell to 10 %; M11 fixes the DAgger labels, NOVEL's calibration, the deadlock after an A3
-refusal and the mock cortex's detours, and turns K5 off by default (R1-R5).
+refusal and the mock cortex's detours, and turns K5 off by default (D1-D5).
 Gate labels (P1-P10, L1, C1, V1-V5) follow the paper and its verification script.
 
 ## Completed
@@ -50,7 +50,7 @@ Total: 387 tests (four of them check that the YAML files state the defaults), st
      closed-loop check.
    - *UNCERTAINTY.* `sigma_crit` is the per-decision 99 % quantile, so a mission raises it
      about once (expert 0.4-1.0 per mission, round-1 learner 1.7-3.3); an episode-level
-     conformal calibration like R2's would bound the rate per mission.
+     conformal calibration like D2's would bound the rate per mission.
    - *Staleness.* `kappa_stale = 0.5` (B9, a planning value) refuses replans as stale while the
      vehicle decelerates during a hold (expert: 0.85-1.5 refusals per mission).
    - The support bank (G1) is built like the old NOVEL scale (leave-one-out within one set).
