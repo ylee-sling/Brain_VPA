@@ -234,6 +234,7 @@ def test_closed_loop_run_writes_episodes_with_cause_trace_and_pressure(
         detour_primitive=1,
         n_rule_features=rule_feature_dim(stack.spec),
         min_free_index=stack.spec.d_state + 1,
+        sidestep="always",  # the stall is an unreachable latent goal, not an obstacle
     )
     attach_cortex(stack, cortex, instruction="survey", projector=projector)
     summary = stack.lockstep().run(1_300)

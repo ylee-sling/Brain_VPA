@@ -5,6 +5,7 @@
 * NOVEL: the OOD scale is a split-conformal quantile, over whole held-out episodes, of the
   statistic the runtime trigger acts on. New in-distribution episodes rarely raise NOVEL and
   out-of-distribution ones do; the leave-one-out scale (negative control) fires on nearly all.
+* The mock cortex sidesteps only where ``b_t`` shows the way blocked.
 """
 
 from __future__ import annotations
@@ -18,6 +19,16 @@ import pytest
 from conftest import rng_for
 
 from brain_vpa.app.calibration import load_calibration
+from brain_vpa.contracts import (
+    EnergyThermalState,
+    InterfaceSpec,
+    InterruptCause,
+    InterruptPacket,
+    ShieldConstraintSummary,
+)
+from brain_vpa.contracts.rules import PlanRequest
+from brain_vpa.contracts.world import Pose
+from brain_vpa.cortex.planner import SIDESTEP, MockCortex
 from brain_vpa.diencephalon.thalamus.ood import NOVEL_SUSTAIN, OodMonitor
 from brain_vpa.numerics import KnnScore
 from brain_vpa.training import calibrate
@@ -137,3 +148,85 @@ def test_calibration_file_carries_the_novel_trigger_to_the_runtime(tmp_path: Pat
     )
     old = load_calibration(legacy)
     assert old.ood_sustain == NOVEL_SUSTAIN and old.ood_monitor() is not None
+
+
+# ===========================================================================
+# The mock cortex sidesteps only where b_t shows the way blocked
+# ===========================================================================
+def _ask(
+    spec: InterfaceSpec,
+    free: np.ndarray,
+    *,
+    cause: InterruptCause = InterruptCause.NOVEL,
+    m: int = 1,
+    xy: tuple[float, float] = (0.0, 0.0),
+    yaw: float = 0.0,
+    azimuth: tuple[float, float] = (-math.pi, math.pi),
+) -> PlanRequest:
+    """A replan request whose interrupt carries the free-range histogram ``free``."""
+    interrupt = InterruptPacket(
+        j=1, cause=cause, t_us=1_000_000, z=np.zeros(spec.d_latent, dtype=np.float16), m=m,
+        sigma_bar_window=np.zeros(spec.sigma_window, dtype=np.float32),
+        b=ShieldConstraintSummary(
+            np.zeros((0, 3), dtype=np.float32), free.astype(np.float32), *azimuth, True
+        ),
+        keyframes=(), energy_thermal=EnergyThermalState(energy_j=4.0e4, theta_c=60.0),
+    )  # fmt: skip
+    pose = Pose(np.array([xy[0], xy[1], 1.5]), yaw)
+    return PlanRequest("fly", interrupt.j, interrupt.t_us, interrupt.z, interrupt, pose)
+
+
+def _first(spec: InterfaceSpec) -> PlanRequest:
+    return PlanRequest("fly", 0, 0, np.zeros(spec.d_latent, dtype=np.float16), pose=None)
+
+
+def test_mock_cortex_sidesteps_only_where_b_t_shows_the_way_blocked(
+    spec: InterfaceSpec,
+) -> None:
+    n = spec.n_sectors
+    ahead = int((0.0 + math.pi) / (2 * math.pi / n))  # the sector of bearing 0 (the goal)
+    clear = np.full(n, 8.0)
+    blocked = clear.copy()
+    blocked[ahead] = 0.8
+    goal = (4.0, 0.0, 1.5, 0.0)
+    cortex = MockCortex([goal])
+    cortex.plan(_first(spec))
+    novel = cortex.plan(_ask(spec, clear))  # a novel view on a clear path: the plan comes back
+    assert [ms.waypoint for ms in novel.milestones] == [goal] and novel.tokens == 16 + 24
+    uncertain = cortex.plan(_ask(spec, clear, cause=InterruptCause.UNCERTAINTY))
+    assert [ms.waypoint for ms in uncertain.milestones] == [goal]
+    around = cortex.plan(_ask(spec, blocked))  # the blocker ahead: sidestep, then the goal
+    assert [ms.description for ms in around.milestones] == [SIDESTEP, "fly to waypoint 1"]
+    side = around.milestones[0].waypoint
+    assert side is not None and abs(math.hypot(side[0], side[1]) - 1.5) < 1e-6
+    # The sidestep came from an earlier pose; on the next replan it is dropped, and a clear
+    # path gets the goal alone (no stale sidestep, no nesting).
+    later = cortex.plan(_ask(spec, clear, xy=(1.0, 1.0)))
+    assert [ms.waypoint for ms in later.milestones] == [goal]
+    again = cortex.plan(_ask(spec, blocked, xy=(1.0, 0.0)))
+    assert [ms.description for ms in again.milestones] == [SIDESTEP, "fly to waypoint 1"]
+    # An obstacle beyond the waypoint does not block it; a sector below the D-bus minimum
+    # does even when the waypoint is nearer than the obstacle (the D-bus would refuse it).
+    near = MockCortex([(2.0, 0.0, 1.5, 0.0)])
+    near.plan(_first(spec))
+    beyond = clear.copy()
+    beyond[ahead] = 3.0
+    assert len(near.plan(_ask(spec, beyond)).milestones) == 1
+    close = MockCortex([(0.6, 0.0, 1.5, 0.0)], min_free_range_m=1.0)
+    close.plan(_first(spec))
+    tight = clear.copy()
+    tight[ahead] = 0.9
+    assert close.plan(_ask(spec, tight)).milestones[0].description == SIDESTEP
+    # A bearing outside the histogram is not judged blocked (the D-bus accepts it too, B7).
+    behind = MockCortex([(-4.0, 0.0, 1.5, 0.0)])
+    behind.plan(_first(spec))
+    narrow = behind.plan(_ask(spec, np.full(n, 0.5), azimuth=(-0.5, 0.5)))
+    assert len(narrow.milestones) == 1
+    # The behaviour before M11, kept as an option: a sidestep on every recoverable interrupt.
+    always = MockCortex([goal], sidestep="always")
+    always.plan(_first(spec))
+    assert always.plan(_ask(spec, clear)).milestones[0].description == SIDESTEP
+    with pytest.raises(ValueError, match="sidestep"):
+        MockCortex([goal], sidestep="sometimes")
+    with pytest.raises(ValueError, match="min_free_range_m"):
+        MockCortex([goal], min_free_range_m=-1.0)
