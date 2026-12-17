@@ -82,6 +82,20 @@ class KnnScore:
         """Distance divided by the calibrated scale."""
         return self.distance(x) / self.scale
 
+    def distances(self, queries: npt.NDArray[Any], *, block: int = 512) -> F64:
+        """:meth:`distance` of every row of ``queries`` ``(M, D)``, computed in blocks."""
+        data = np.asarray(queries, dtype=np.float64)
+        if data.ndim != 2 or data.shape[1] != self._bank.shape[1]:
+            raise ValueError(f"queries must be (M, {self._bank.shape[1]}), got {data.shape}")
+        out = np.empty(data.shape[0], dtype=np.float64)
+        for start in range(0, data.shape[0], block):
+            rows = data[start : start + block]
+            d2 = self._sq[None, :] - 2.0 * (rows @ self._bank.T)
+            d2 += np.einsum("ij,ij->i", rows, rows)[:, None]
+            kth = np.partition(d2, self.k - 1, axis=1)[:, self.k - 1]
+            out[start : start + block] = np.sqrt(np.maximum(kth, 0.0))
+        return out
+
     def nearest(self, x: npt.NDArray[Any], *, core: bool = False) -> tuple[int, F64]:
         """Index and value of the nearest bank entry (retrieval fallback of G1).
 

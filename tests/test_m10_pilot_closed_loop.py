@@ -352,11 +352,14 @@ def test_non_positive_tau_is_left_out_with_a_warning(
     flat = EpisodeSet(_episodes(spec, constant_views=True), spec, nu=tiny_cfg.nu)
     result = calibrate.calibrate_from_episodes(models, flat)
     assert "fast" not in result.overrides and "attenuation" in result.overrides
-    assert len(result.warnings) == 1 and "tau = 0" in result.warnings[0]
+    # (A few episodes also draw M11's warning that they cannot certify the NOVEL level.)
+    taus = [w for w in result.warnings if "tau" in w]
+    assert len(taus) == 1 and "tau = 0" in taus[0]
     # Negative control: distinguishable frames give a positive threshold and no warning.
     varied = EpisodeSet(_episodes(spec), spec, nu=tiny_cfg.nu)
     good = calibrate.calibrate_from_episodes(models, varied)
-    assert good.overrides["fast"]["gate_threshold"] > 0.0 and good.warnings == ()
+    assert good.overrides["fast"]["gate_threshold"] > 0.0
+    assert not any("tau" in w for w in good.warnings)
     # The command line warns, records the warning, and writes a calibration the stack loads.
     data_dir = tmp_path / "flat"
     data_dir.mkdir()
