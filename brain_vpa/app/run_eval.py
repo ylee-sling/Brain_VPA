@@ -37,7 +37,14 @@ from ..eval.report import write_report
 from ..eval.runner import EvalConfig, run_paired
 from ..models import TINY_MODEL, ModelConfig
 
-__all__ = ["add_parallel_arguments", "load_eval_config", "main", "registry_table"]
+__all__ = [
+    "add_parallel_arguments",
+    "apply_shared_options",
+    "load_eval_config",
+    "main",
+    "registry_table",
+    "stack_config_from_args",
+]
 
 
 def load_eval_config(path: str | Path | None) -> EvalConfig:
@@ -102,6 +109,36 @@ def add_parallel_arguments(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def apply_shared_options(cfg: EvalConfig, args: argparse.Namespace) -> EvalConfig:
+    """The options that ``brain-vpa-eval`` and ``brain-vpa-calibrate-wake`` share: policy,
+    checkpoint, calibration and the bootstrap gate."""
+    changes: dict[str, Any] = {}
+    if args.policy is not None:
+        changes["policy"] = args.policy
+    if args.checkpoint is not None:
+        changes["checkpoints"] = {**cfg.checkpoints, "*": str(args.checkpoint)}
+    if args.calibration is not None:
+        changes["calibration"] = str(args.calibration)
+    if args.allow_untrained or args.tiny:
+        changes["allow_untrained"] = True
+    overrides, runtime = dict(cfg.stack_overrides), dict(cfg.runtime)
+    if args.bootstrap is True:
+        overrides.update(BOOTSTRAP_STACK)
+        runtime.update(BOOTSTRAP_RUNTIME)
+    elif args.bootstrap is False:
+        overrides = {k: v for k, v in overrides.items() if k not in BOOTSTRAP_STACK}
+        runtime = {k: v for k, v in runtime.items() if k not in BOOTSTRAP_RUNTIME}
+    return dataclasses.replace(cfg, stack_overrides=overrides, runtime=runtime, **changes)
+
+
+def stack_config_from_args(args: argparse.Namespace) -> StackConfig:
+    """``--stack-config`` (or the defaults), with the tiny model for ``--tiny``."""
+    stack_cfg = StackConfig.from_yaml(args.stack_config) if args.stack_config else StackConfig()
+    if args.tiny:
+        stack_cfg = dataclasses.replace(stack_cfg, model=ModelConfig(**TINY_MODEL))
+    return stack_cfg
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     if args.list:
@@ -115,26 +152,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         changes["arms"] = tuple(a.strip() for a in args.arms.split(",") if a.strip())
     if args.episodes is not None:
         changes["episodes"] = args.episodes
-    if args.policy is not None:
-        changes["policy"] = args.policy
-    if args.checkpoint is not None:
-        changes["checkpoints"] = {**cfg.checkpoints, "*": str(args.checkpoint)}
-    if args.calibration is not None:
-        changes["calibration"] = str(args.calibration)
-    if args.allow_untrained or args.tiny:
-        changes["allow_untrained"] = True
-    if args.bootstrap is True:
-        changes["stack_overrides"] = {**cfg.stack_overrides, **BOOTSTRAP_STACK}
-        changes["runtime"] = {**cfg.runtime, **BOOTSTRAP_RUNTIME}
-    elif args.bootstrap is False:
-        changes["stack_overrides"] = {
-            k: v for k, v in cfg.stack_overrides.items() if k not in BOOTSTRAP_STACK
-        }
-        changes["runtime"] = {k: v for k, v in cfg.runtime.items() if k not in BOOTSTRAP_RUNTIME}
-    cfg = dataclasses.replace(cfg, **changes)
-    stack_cfg = StackConfig.from_yaml(args.stack_config) if args.stack_config else StackConfig()
-    if args.tiny:
-        stack_cfg = dataclasses.replace(stack_cfg, model=ModelConfig(**TINY_MODEL))
+    cfg = apply_shared_options(dataclasses.replace(cfg, **changes), args)
+    stack_cfg = stack_config_from_args(args)
     result = run_paired(cfg, stack_cfg, progress=print, workers=args.workers, threads=args.threads)
     json_path, md_path = write_report(result, args.out)
     print(md_path.read_text())

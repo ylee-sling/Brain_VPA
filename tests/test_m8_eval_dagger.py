@@ -891,6 +891,7 @@ def _metrics(arm_id: str, seed: int, outcome: Outcome, **values: Any) -> Episode
         interrupts_by_kind={},
         interrupts_by_origin={},
         triggers={},
+        gate_peak=math.nan,
         level_histogram=(0, 0, 0, 0, 0),
         mode_time_s={},
     )

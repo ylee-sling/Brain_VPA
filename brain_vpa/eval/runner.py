@@ -67,6 +67,7 @@ __all__ = [
     "EvalConfig",
     "EvalResult",
     "episode_metrics",
+    "gate_peak",
     "goal_alignment",
     "resolve_arms",
     "run_paired",
@@ -162,7 +163,10 @@ class EpisodeMetrics:
     Interrupt accounting (Milestone 12): ``interrupts_by_kind`` and ``interrupts_by_origin``
     count the raised interrupts by :class:`~brain_vpa.runtime.fast_loop.RaiseOrigin` (kind, and
     ``kind:detail``); ``triggers`` counts what escalated the ladder (``hard:UNCERTAINTY``,
-    ``gate:NOVEL``, ``timeout:DWELL``, ...), whether or not the cortex was then asked.
+    ``gate:NOVEL``, ``timeout:DWELL``, ...), whether or not the cortex was then asked;
+    ``gate_peak`` is the largest ``s_LC - kappa_w mu_E E_wake`` over the decisions at which a
+    wake would have escalated, so the episode wakes the cortex on Eq. (27) exactly when it
+    reaches ``theta_0`` (``nan`` without such a decision).
 
     The arrays at the end feed pooled metrics (AUROC, effective rank) and are not exported.
     """
@@ -200,6 +204,7 @@ class EpisodeMetrics:
     interrupts_by_kind: dict[str, int]
     interrupts_by_origin: dict[str, int]
     triggers: dict[str, int]
+    gate_peak: float
     max_level: int
     level_histogram: tuple[int, ...]
     latency_ms_p50: float
@@ -277,6 +282,17 @@ def _longest_run(flags: npt.NDArray[np.bool_]) -> int:
 
 def _percentile(values: npt.NDArray[Any], q: float) -> float:
     return float(np.percentile(values, q)) if values.size else math.nan
+
+
+def gate_peak(log: RunLog) -> float:
+    """Largest ``s_LC - (theta_w - theta_0)`` over the decisions at which an LC-NE wake would
+    have escalated (``nan`` if there is none, or the log has no gate record). An episode wakes
+    the cortex on Eq. (27) exactly when this reaches ``theta_0``."""
+    d = log.decisions
+    if d.gate_armed.shape[0] != len(d) or not bool(d.gate_armed.any()):
+        return math.nan
+    armed = d.gate_armed
+    return float(np.max(d.surprise[armed] - d.gate_price[armed]))
 
 
 def episode_metrics(
@@ -387,6 +403,7 @@ def episode_metrics(
         interrupts_by_kind=dict(sorted(kinds.items())),
         interrupts_by_origin=dict(sorted(origins.items())),
         triggers=dict(sorted(triggers.items())),
+        gate_peak=gate_peak(log),
         max_level=int(d.level.max()) if len(d) else 0,
         level_histogram=tuple(int(x) for x in levels),
         latency_ms_p50=p50,

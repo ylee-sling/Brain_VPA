@@ -33,6 +33,8 @@ class LcNeConfig:
         kappa_w: price sensitivity ``kappa_w``.
         e_wake_j: energy of one cortical deliberation ``E_wake`` [J].
         g_phasic, g_tonic: noise gain ``g_t`` in ``(0, 1]`` per mode; 1 recovers VPA.
+        shadow: the fast loop computes and traces ``s_LC`` but never wakes the cortex on it
+            (the flights that calibrate ``theta_0``, Milestone 12). Hard causes are unaffected.
     """
 
     w_sigma: float = 1.0
@@ -44,6 +46,7 @@ class LcNeConfig:
     e_wake_j: float = 30.0
     g_phasic: float = 1.0
     g_tonic: float = 1.0
+    shadow: bool = False
 
     def __post_init__(self) -> None:
         if not 0.0 < self.g_phasic <= 1.0 or not 0.0 < self.g_tonic <= 1.0:

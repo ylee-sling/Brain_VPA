@@ -67,6 +67,7 @@ CONTINUOUS_METRICS: tuple[str, ...] = (
     "plans",
     "refusals",
     "refusal_rate",
+    "gate_peak",
     "max_level",
     "latency_ms_p50",
     "latency_ms_p95",
@@ -330,11 +331,13 @@ def to_markdown(report: dict[str, Any]) -> str:
         "## Interrupts and alarms",
         "",
         "Interrupts per mission by kind, and the share of flights each trigger alarmed at "
-        "least once (Wilson intervals).",
+        "least once (Wilson intervals); gate peak: median per flight of the largest "
+        "`s_LC - kappa_w mu_E E_wake` while a wake would escalate (a flight wakes the cortex "
+        "on Eq. 27 when it reaches `theta_0`).",
         "",
         "| arm | interrupts | hard | gate | refusal | timeout | link "
-        "| alarmed: hard UNCERTAINTY % | hard NOVEL % | gate % |",
-        "|---|---|---|---|---|---|---|---|---|---|",
+        "| alarmed: hard UNCERTAINTY % | hard NOVEL % | gate % | gate peak |",
+        "|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for arm_id, s in report["arms"].items():
         kinds, alarms = s["interrupts_by_kind"], s["alarms"]
@@ -343,7 +346,7 @@ def to_markdown(report: dict[str, Any]) -> str:
             + " | ".join(_num(kinds[k]) for k in _KINDS)
             + " | "
             + " | ".join(_pct(alarms[t]) for t in ALARM_TRIGGERS)
-            + " |"
+            + f" | {_num(s['gate_peak']['median'])} |"
         )
     execution = report.get("execution") or {}
     if execution:

@@ -186,6 +186,9 @@ class DecisionReport:
         trigger: what escalated the ladder at this decision (a hard cause, an LC-NE wake or a
             dwell timeout), else ``None``.
         origin: why the interrupt raised at this decision (``raised``) was requested.
+        gate_price: the price term ``theta_w - theta_0 = kappa_w mu_E E_wake`` of Eq. (27).
+        gate_armed: an LC-NE wake at this decision would have escalated (an active plan, the
+            ladder below L3, the largest term's condition not already reported).
     """
 
     tick: int
@@ -205,6 +208,8 @@ class DecisionReport:
     flags: StepFlags
     trigger: RaiseOrigin | None = None
     origin: RaiseOrigin | None = None
+    gate_price: float = 0.0
+    gate_armed: bool = False
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -581,8 +586,13 @@ class FastLoop:
         raised: InterruptCause | None = None
         origin: RaiseOrigin | None = None
         trigger: RaiseOrigin | None = None
+        # The price term of theta_w, and whether a wake here would escalate: the statistic
+        # whose per-flight maximum calibrates theta_0 (Milestone 12).
+        price = settings.theta_w - self._lcne.theta0
+        armed = False
         if fsm is not None and active:
-            woken = score.wake and score.dominant not in reported
+            armed = self._ladder.level < Level.L3 and score.dominant not in reported
+            woken = armed and score.wake and not self._lcne.shadow
             cause = hard if hard is not None else (score.dominant if woken else None)
             if cause is not None and self._ladder.level < Level.L3:
                 trigger = (
@@ -703,6 +713,8 @@ class FastLoop:
             flags=flags,
             trigger=trigger,
             origin=origin,
+            gate_price=price,
+            gate_armed=armed,
         )
         if self._trace is not None:
             elapsed = time.perf_counter_ns() - started_ns

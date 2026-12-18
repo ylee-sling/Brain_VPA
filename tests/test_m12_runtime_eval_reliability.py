@@ -9,6 +9,8 @@
   its largest term, re-raise after a refused plan, escalation timeout, link loss), and reports
   state per trigger the share of flights it alarmed.
 * ``brain-vpa-calibrate`` reads every held-out episode by default and says how many it read.
+* ``theta_0`` of Eq. (27) is a split-conformal quantile of a per-flight statistic measured with
+  the gate recording only; that statistic decides exactly which flights wake the cortex.
 """
 
 from __future__ import annotations
@@ -26,6 +28,9 @@ from threadpoolctl import threadpool_limits
 
 import brain_vpa.numerics as numerics_module
 import brain_vpa.threads as threads_module
+from brain_vpa.app import calibrate_wake as calibrate_wake_app
+from brain_vpa.app import run_eval
+from brain_vpa.app.calibration import load_calibration
 from brain_vpa.config import StackConfig
 from brain_vpa.contracts import InterfaceSpec
 from brain_vpa.contracts.packets import InterruptPacket
@@ -42,9 +47,11 @@ from brain_vpa.eval.runner import (
     EvalConfig,
     EvalResult,
     episode_metrics,
+    gate_peak,
     run_paired,
 )
 from brain_vpa.eval.scenarios import ScenarioConfig, make_scenario
+from brain_vpa.eval.wake import calibrate_wake, wake_threshold, write_wake_calibration
 from brain_vpa.models import ModelConfig, SubcorticalModels
 from brain_vpa.numerics import KnnScore
 from brain_vpa.threads import plan_parallelism, single_thread_blas
@@ -271,7 +278,7 @@ def _episode(arm: str, seed: int, triggers: dict[str, int], kinds: dict[str, int
         timeout=False, terminal=False, completion_s=1.0, refusal_rate=math.nan,
         interrupts_by_cause={}, refusals_by_reason={}, interrupts_by_kind=kinds,
         interrupts_by_origin={f"{k}:X": v for k, v in kinds.items()}, triggers=triggers,
-        level_histogram=(0, 0, 0, 0, 0), mode_time_s={},
+        gate_peak=1.5, level_histogram=(0, 0, 0, 0, 0), mode_time_s={},
     )  # fmt: skip
     return EpisodeMetrics(
         **values,
@@ -342,3 +349,118 @@ def test_calibration_reads_every_episode_by_default_and_says_so(
     summary = json.loads((tmp_path / "cal" / "summary.json").read_text())
     assert summary["episodes"]["max_decisions"] is None
     assert summary["episodes"]["dispersion"] == summary["episodes"]["available"] == 4
+
+
+# ===========================================================================
+# 4. theta_0 of Eq. (27): split conformal on flights with the gate recording only
+# ===========================================================================
+def test_wake_threshold_is_a_split_conformal_order_statistic() -> None:
+    statistics = np.random.default_rng(4).permutation(np.arange(1.0, 51.0))
+    theta0, rank, level, warnings = wake_threshold(statistics, 0.05)
+    assert rank == 49 and level == pytest.approx(2 / 51) and not warnings
+    assert 49.0 < theta0 == np.nextafter(49.0, np.inf)
+    assert int((statistics >= theta0).sum()) == 1  # only the largest would wake
+    # A flight that never armed the gate never wakes (NaN and -inf alike).
+    with_idle = np.concatenate([statistics, [np.nan, -np.inf]])
+    assert wake_threshold(with_idle, 0.05)[0] == theta0
+    # Too few flights: the largest statistic, and a warning naming the number needed.
+    few, few_rank, few_level, few_warnings = wake_threshold(np.arange(10.0), 0.05)
+    assert few_rank == 10 and few == np.nextafter(9.0, np.inf) and "19 flights" in few_warnings[0]
+    assert few_level == pytest.approx(1 / 11)
+    with pytest.raises(ValueError, match="armed"):
+        wake_threshold(np.full(10, -np.inf), 0.2)
+    with pytest.raises(ValueError):
+        wake_threshold([], 0.05)
+
+
+def test_shadow_gate_records_without_waking_and_hard_causes_still_fire(
+    tiny_cfg: ModelConfig,
+) -> None:
+    low = {**NO_DISPERSION, "lcne.theta0": 0.15}
+    active = _fly(tiny_cfg, CLEAR, low, duration_s=8.0).metrics
+    assert active.triggers == {"gate:DWELL": 1}
+    shadow = _fly(tiny_cfg, CLEAR, {**low, "lcne.shadow": True}, duration_s=8.0).metrics
+    assert shadow.triggers == {} and shadow.interrupts == 0
+    assert shadow.gate_peak >= 0.15  # it would have woken: the statistic says so
+    # The hard causes bypass the gate, shadow or not.
+    hard = _fly(
+        tiny_cfg,
+        CLEAR,
+        {"attenuation.sigma_lo": 0.0, "attenuation.sigma_crit": 1e-9, "lcne.shadow": True},
+        duration_s=4.0,
+    ).metrics
+    assert hard.triggers.get("hard:UNCERTAINTY") == 1
+
+
+def test_the_shadow_statistic_decides_exactly_which_flights_wake(tiny_cfg: ModelConfig) -> None:
+    seeds = (1_000_003, 1_000_007, 1_000_015, 1_000_021)
+    shadow = {
+        s: _fly(tiny_cfg, s, {**NO_DISPERSION, "lcne.shadow": True}, duration_s=6.0).metrics
+        for s in seeds
+    }
+    peaks = sorted(m.gate_peak for m in shadow.values())
+    theta0 = 0.5 * (peaks[1] + peaks[2])  # two flights above, two below
+    for s in seeds:
+        active = _fly(tiny_cfg, s, {**NO_DISPERSION, "lcne.theta0": theta0}, duration_s=6.0)
+        woke = any(t.startswith("gate:") for t in active.metrics.triggers)
+        assert woke == (shadow[s].gate_peak >= theta0), s
+        # Up to the first wake the two flights are the same flight.
+        if woke:
+            first = active.first("trigger", next(iter(active.metrics.triggers)))
+            assert (
+                active.log.decisions.surprise[first] - active.log.decisions.gate_price[first]
+                >= theta0
+            )
+
+
+def test_wake_calibration_writes_a_theta0_that_the_runtime_loads(
+    tiny_cfg: ModelConfig, tmp_path: Path
+) -> None:
+    directory = tmp_path / "cal"
+    assert calibrate.main(["--synthetic", "--tiny", "--out", str(directory)]) == 0
+    cfg = dataclasses.replace(
+        EvalConfig(),
+        episodes=6,
+        split="dev",
+        seed_base=600_000,
+        policy="expert",
+        allow_untrained=True,
+        calibration=str(directory),
+        stack_overrides={**BOOTSTRAP_STACK, **NO_DISPERSION},
+        runtime=dict(BOOTSTRAP_RUNTIME),
+        mission=MissionConfig(duration_s=6.0),
+    )
+    wake = calibrate_wake(cfg, StackConfig(model=tiny_cfg), alpha=0.25)
+    assert wake.seeds == tuple(range(600_000, 600_006)) and wake.rank == 6
+    assert wake.level == pytest.approx(1 / 7) and wake.theta0_before == 2.0
+    assert wake.theta0 > float(np.max(wake.statistics)) and wake.flights_waking == 0
+    block = write_wake_calibration(directory, wake)
+    assert block["flights"] == 6 and block["theta0"] == wake.theta0
+    loaded = load_calibration(directory)
+    assert loaded.apply(StackConfig()).lcne.theta0 == wake.theta0  # exactly, through YAML
+    assert loaded.apply(StackConfig()).attenuation.sigma_crit > 0  # other thresholds kept
+    with np.load(directory / "calibration.npz") as banks:
+        assert np.array_equal(banks["wake_statistics"], wake.statistics)
+        assert "ood_bank" in banks.files
+    assert json.loads((directory / "summary.json").read_text())["wake"]["rank"] == 6
+
+
+def test_calibrate_wake_command_uses_the_evaluation_protocol() -> None:
+    args = calibrate_wake_app._parser().parse_args(["--calibration", "c", "--checkpoint", "m"])
+    assert (args.flights, args.alpha, args.seed_base) == (50, 0.05, 600_000)
+    assert args.policy == "expert" and args.bootstrap is True and args.workers == 1
+    cfg = run_eval.apply_shared_options(EvalConfig(), args)
+    assert cfg.policy == "expert" and cfg.checkpoints == {"*": "m"} and cfg.calibration == "c"
+    assert all(cfg.stack_overrides[k] == v for k, v in BOOTSTRAP_STACK.items())
+    evaluation = run_eval._parser().parse_args(["--out", "o", "--workers", "8", "--threads", "1"])
+    assert (evaluation.workers, evaluation.threads) == (8, 1)
+    assert run_eval.apply_shared_options(EvalConfig(), evaluation).stack_overrides == {}
+
+
+def test_gate_peak_needs_a_gate_record(tiny_cfg: ModelConfig) -> None:
+    flight = _fly(tiny_cfg, CLEAR, {**NO_DISPERSION, "lcne.shadow": True}, duration_s=3.0)
+    assert math.isfinite(gate_peak(flight.log))
+    old = dataclasses.replace(
+        flight.log.decisions, gate_armed=np.zeros(0, dtype=np.bool_), gate_price=np.zeros(0)
+    )
+    assert math.isnan(gate_peak(dataclasses.replace(flight.log, decisions=old)))
