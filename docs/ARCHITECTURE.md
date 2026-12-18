@@ -10,6 +10,7 @@ wired. Design choices that the paper leaves open are listed in `DECISIONS.md`.
 brain_vpa/
   contracts/            L0  clock.py, packets.py, buses.py, world.py, rules.py   (NumPy only)
   numerics.py           L1  k-NN score, small geometry helpers
+  threads.py            L1  thread pools: one BLAS thread in k-NN queries, worker plans
   platform/             L1  traffic.py (Eq. 1, Prop. 1), jetson.py (profiles, memory plans),
                             resources.py (Eqs. 19-20, power and thermal sensors)
   embodiments/          L1  quadrotor.py (state layout, goal features, mock plant), rendering.py
@@ -40,15 +41,16 @@ brain_vpa/
                             train_stage1_jepa.py, train_stage2_flow.py, calibrate.py
   app/                  L4  assembly.py (composition root), calibration.py (one meaning of
                             --calibration), run_brain_vpa.py, run_px4_sitl.py,
-                            consolidate.py, collect_dagger.py, run_eval.py
+                            consolidate.py, collect_dagger.py, run_eval.py, calibrate_wake.py
   eval/                 L4  stats.py, scenarios.py, registry.py (Table 6), missions.py,
-                            runner.py, report.py, recorder.py, dagger.py, baselines.py;
-                            probe.py and expert.py run inside the brainstem tick
+                            runner.py (paired runner, worker processes), report.py,
+                            recorder.py, dagger.py, baselines.py, wake.py (theta_0 of
+                            Eq. 27); probe.py and expert.py run inside the brainstem tick
   verification/         L4  source_scan.py, suites.py, report.py
 configs/                    quadrotor_px4_sitl.yaml, sitl_px4.yaml, train_stage1.yaml,
                             train_stage2.yaml, consolidation.yaml, dagger.yaml,
                             eval_ablations.yaml
-scripts/                    run_px4_sitl.py
+scripts/                    run_px4_sitl.py, pilot.sh (the one-day GPU pilot)
 tests/                      one file per milestone, test_px4_adapter.py
 ```
 
@@ -91,6 +93,15 @@ party.
 Every cross-tier value travels through a `LatestValue` mailbox or a bounded `SpscRing`; neither
 blocks its reader or its writer, and both carry thread-identity guards that raise on a second
 writer. The reflex tier and the fast loop contain no lock, wait or sleep.
+
+Thread pools. The fast loop runs torch (OpenMP) and NumPy in one thread. A k-NN query
+(`numerics.KnnScore`, the NOVEL bank and the latent support) runs its product with NumPy's
+BLAS pool at one thread (`threads.single_thread_blas`): a multi-threaded product of a
+2,048-frame bank competed with torch's spinning threads and made a decision ten times slower
+(DECISIONS Q1). Evaluations fly missions in spawned worker processes, each with its own models,
+a fixed number of torch threads and one BLAS thread, never more threads in all than CPUs
+(`threads.plan_parallelism`); missions are independent, so the episodes do not depend on the
+number of workers (Q2).
 
 Two runners drive the tiers. `LockstepRunner` executes Algorithm 1 in virtual time on one
 thread, with an emulated decision latency; every run with the same seeds is identical, which
@@ -141,9 +152,13 @@ of the D-bus.
    which the filter of Eq. (5) turns into `sigma_bar` (the statistic `sigma_lo` and
    `sigma_crit` are calibrated on); the solver integrates `K` Euler steps to a chunk (absolute
    commands; innovations on `a_bar` only in the K2 ablation); the chunk goes on the X-bus.
-5. The LC-NE gate prices surprise against the wake threshold; the ladder escalates stalls and
-   hard causes, a lasting condition (UNCERTAINTY, NOVEL) once per episode; an interrupt is
-   raised if the cortex is needed.
+5. The LC-NE gate prices surprise against the wake threshold (`theta_0` calibrated by
+   `brain-vpa-calibrate-wake`); the ladder escalates stalls and hard causes, a lasting
+   condition (UNCERTAINTY, NOVEL) once per episode; an interrupt is raised if the cortex is
+   needed. The decision report records what escalated and why each interrupt was raised
+   (hard cause, gate wake, re-raise after a refused plan, timeout, link loss). With
+   `ladder.t_settle_us > 0` an interrupt raised for an L3 replan waits, while the subcortex
+   holds, until the vehicle is at rest or that time has passed (stop-then-snapshot).
 6. The step is logged if the routing gate admits it.
 
 Every brainstem tick, independently: time-index the chunks, cross-fade, attenuate, cap speed,

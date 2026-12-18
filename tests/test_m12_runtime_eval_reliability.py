@@ -20,6 +20,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import math
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -529,3 +530,21 @@ def test_settle_bound_leaves_t_esc_unchanged_and_is_validated(spec: InterfaceSpe
 def test_stack_yaml_states_the_new_defaults() -> None:
     data = yaml.safe_load((REPO / "configs" / "quadrotor_px4_sitl.yaml").read_text())
     assert data["ladder"]["t_settle_us"] == 0 and data["lcne"]["shadow"] is False
+
+
+# ===========================================================================
+# 6. Pilot script
+# ===========================================================================
+def test_pilot_script_runs_the_m12_steps() -> None:
+    script = REPO / "scripts" / "pilot.sh"
+    text = script.read_text(encoding="utf-8")
+    lines = text.splitlines()
+    assert lines[1:3] == [
+        "# Copyright (C) 2026 SLING AI Inc.",
+        "# SPDX-License-Identifier: GPL-3.0-only",
+    ]
+    subprocess.run(["bash", "-n", str(script)], check=True)
+    assert "brain-vpa-calibrate-wake" in text and '--workers "$EVAL_WORKERS"' in text
+    assert ': "${CAL_PROCS:=2}"' in text and ': "${CAL_EPISODES:=50}"' in text
+    assert "--max-decisions" not in text  # every held-out episode by default
+    assert "took" in text  # per-step wall time
