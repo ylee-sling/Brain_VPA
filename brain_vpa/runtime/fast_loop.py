@@ -21,7 +21,10 @@ still escalates through the dwell and stall budgets (Proposition 10).
 Every raised interrupt carries a :class:`RaiseOrigin` in the decision report (Milestone 12): a
 hard cause, an LC-NE wake with the cause of its largest term, a fresh interrupt after a refused
 plan (J4, A3), an escalation timeout (milestone dwell, a rule step's dwell, a stall), or link
-loss. The cause on the I-bus is unchanged; the origin is for accounting only.
+loss. The cause on the I-bus is unchanged; the origin is for accounting only. With
+``ladder.t_settle_us > 0`` an interrupt that asks for a replan while the subcortex holds waits,
+for at most that long, until the vehicle is at rest, so that the snapshot the cortex plans on
+is the state its plan will be installed in (stop-then-snapshot).
 """
 
 from __future__ import annotations
@@ -297,6 +300,7 @@ class FastLoop:
         self._last_cause: InterruptCause | None = None
         self._pending_cause: InterruptCause | None = None
         self._pending_origin: RaiseOrigin | None = None
+        self._pending_since_us: int | None = None
         self._stalled_u: int | None = None
         self._backoffs = 0
         # Conditions that have escalated the ladder and have not cleared since (see
@@ -379,9 +383,34 @@ class FastLoop:
         return True
 
     def _request(self, cause: InterruptCause, origin: RaiseOrigin, now_us: int) -> None:
-        """Ask for an interrupt at the end of this decision; a later request replaces the cause
-        and origin of one still pending."""
+        """Ask for an interrupt at the end of this decision. A later request replaces the cause
+        and origin of one still pending; the stop-then-snapshot clock keeps the first request's
+        time, so the wait stays bounded by ``t_settle_us``."""
+        if self._pending_cause is None:
+            self._pending_since_us = now_us
         self._pending_cause, self._pending_origin = cause, origin
+
+    def _ready_to_raise(self, now_us: int, obs: Observation) -> bool:
+        """Stop-then-snapshot (``ladder.t_settle_us > 0``). An interrupt that asks for a replan
+        while the subcortex holds (L3) waits until the vehicle is at rest, or until
+        ``t_settle_us`` has passed since it was requested. The interrupt's latent is the snapshot
+        the cortex plans on, and a plan made while the vehicle still decelerates is refused as
+        stale (J4) once it stops. Link loss, an interrupt without a hold, and an embodiment that
+        reports no motion are raised at once."""
+        cfg = self._ladder_cfg
+        origin = self._pending_origin
+        if cfg.t_settle_us == 0 or not self._waiting or origin is None:
+            return True
+        if origin.kind is RaiseKind.LINK:
+            return True
+        since = now_us if self._pending_since_us is None else self._pending_since_us
+        if now_us - since >= cfg.t_settle_us:
+            return True
+        motion = self._embodiment.motion(obs)
+        if motion is None:
+            return True
+        speed, yaw_rate = motion
+        return speed <= cfg.settle_speed_mps and yaw_rate <= cfg.settle_yaw_rate_rps
 
     def _start_rule(
         self,
@@ -651,11 +680,13 @@ class FastLoop:
         if self._terminal and self._buses.i.outstanding_epoch is not None:
             self._buses.i.resolve(self._buses.i.outstanding_epoch, Resolution.TERMINAL_HANDOFF)
 
-        if self._pending_cause is not None and self._raise(
-            self._pending_cause, now_us, z16, self.pointer, summary
+        if (
+            self._pending_cause is not None
+            and self._ready_to_raise(now_us, obs)
+            and self._raise(self._pending_cause, now_us, z16, self.pointer, summary)
         ):
             raised, origin = self._pending_cause, self._pending_origin
-            self._pending_cause = self._pending_origin = None
+            self._pending_cause = self._pending_origin = self._pending_since_us = None
             flags |= StepFlags.INTERRUPT
 
         # An episode stays on record from the first sign of trouble until progress resumes

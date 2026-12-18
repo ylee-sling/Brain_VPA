@@ -55,6 +55,11 @@ class Embodiment(Protocol):
         """Body-frame azimuth of the waypoint [rad], or ``None`` if it has no bearing."""
         ...
 
+    def motion(self, obs: Observation) -> tuple[float, float] | None:
+        """Speed [m/s] and magnitude of the yaw rate [rad/s] at capture time, or ``None`` if
+        the raw state does not carry them (the stop-then-snapshot of L3 then waits for none)."""
+        ...
+
 
 class Plant(Protocol):
     """What the lockstep runner needs from a vehicle or a simulator."""
@@ -85,12 +90,18 @@ class PassthroughEmbodiment:
     def bearing(self, pose: Pose, waypoint: npt.NDArray[Any]) -> float | None:
         return None
 
+    def motion(self, obs: Observation) -> tuple[float, float] | None:
+        return None
+
 
 class QuadrotorEmbodiment:
-    """State layout ``QUADROTOR_STATE_LABELS``: goal feature in slots 9-12, efference copy in
-    slots 13-16. A waypoint is ``(x, y, z, yaw)`` in the odometry frame [m, m, m, rad]; the goal
-    feature is its offset in the body frame, ``(dx, dy, dz, dyaw)``."""
+    """State layout ``QUADROTOR_STATE_LABELS``: measured body-frame velocity in slots 0-2 and yaw
+    rate in slot 3, goal feature in slots 9-12, efference copy in slots 13-16. A waypoint is
+    ``(x, y, z, yaw)`` in the odometry frame [m, m, m, rad]; the goal feature is its offset in
+    the body frame, ``(dx, dy, dz, dyaw)``."""
 
+    VELOCITY = slice(0, 3)
+    YAW_RATE = 3
     GOAL = slice(9, 13)
     EFFERENCE = slice(13, 17)
 
@@ -118,6 +129,10 @@ class QuadrotorEmbodiment:
         if math.hypot(float(feature[0]), float(feature[1])) < 1e-6:
             return None
         return math.atan2(float(feature[1]), float(feature[0]))
+
+    def motion(self, obs: Observation) -> tuple[float, float] | None:
+        velocity = np.asarray(obs.state[self.VELOCITY], dtype=np.float64)
+        return float(np.linalg.norm(velocity)), abs(float(obs.state[self.YAW_RATE]))
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

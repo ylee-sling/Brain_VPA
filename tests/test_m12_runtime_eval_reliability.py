@@ -11,6 +11,8 @@
 * ``brain-vpa-calibrate`` reads every held-out episode by default and says how many it read.
 * ``theta_0`` of Eq. (27) is a split-conformal quantile of a per-flight statistic measured with
   the gate recording only; that statistic decides exactly which flights wake the cortex.
+* Stop-then-snapshot at L3: the interrupt, and the snapshot the cortex plans on, wait for the
+  held vehicle to come to rest, for at most ``ladder.t_settle_us``.
 """
 
 from __future__ import annotations
@@ -24,6 +26,7 @@ from typing import Any
 import numpy as np
 import pytest
 import torch
+import yaml
 from threadpoolctl import threadpool_limits
 
 import brain_vpa.numerics as numerics_module
@@ -31,10 +34,13 @@ import brain_vpa.threads as threads_module
 from brain_vpa.app import calibrate_wake as calibrate_wake_app
 from brain_vpa.app import run_eval
 from brain_vpa.app.calibration import load_calibration
+from brain_vpa.basal_ganglia.escalation import LadderConfig
 from brain_vpa.config import StackConfig
-from brain_vpa.contracts import InterfaceSpec
+from brain_vpa.contracts import InterfaceSpec, quadrotor_px4_sitl_spec
 from brain_vpa.contracts.packets import InterruptPacket
+from brain_vpa.contracts.world import Observation, Pose
 from brain_vpa.cortex.text import HashTextEncoder
+from brain_vpa.embodiments.quadrotor import PassthroughEmbodiment, QuadrotorEmbodiment
 from brain_vpa.eval.dagger import BOOTSTRAP_RUNTIME, BOOTSTRAP_STACK
 from brain_vpa.eval.expert import ExpertConfig, PrivilegedExpert
 from brain_vpa.eval.missions import MissionConfig, fly, mission_stack, mock_plant, seeded_models
@@ -452,9 +458,12 @@ def test_calibrate_wake_command_uses_the_evaluation_protocol() -> None:
     cfg = run_eval.apply_shared_options(EvalConfig(), args)
     assert cfg.policy == "expert" and cfg.checkpoints == {"*": "m"} and cfg.calibration == "c"
     assert all(cfg.stack_overrides[k] == v for k, v in BOOTSTRAP_STACK.items())
-    evaluation = run_eval._parser().parse_args(["--out", "o", "--workers", "8", "--threads", "1"])
+    evaluation = run_eval._parser().parse_args(
+        ["--out", "o", "--settle-us", "2000000", "--workers", "8", "--threads", "1"]
+    )
+    settled = run_eval.apply_shared_options(EvalConfig(), evaluation)
+    assert settled.stack_overrides == {"ladder.t_settle_us": 2_000_000}
     assert (evaluation.workers, evaluation.threads) == (8, 1)
-    assert run_eval.apply_shared_options(EvalConfig(), evaluation).stack_overrides == {}
 
 
 def test_gate_peak_needs_a_gate_record(tiny_cfg: ModelConfig) -> None:
@@ -464,3 +473,59 @@ def test_gate_peak_needs_a_gate_record(tiny_cfg: ModelConfig) -> None:
         flight.log.decisions, gate_armed=np.zeros(0, dtype=np.bool_), gate_price=np.zeros(0)
     )
     assert math.isnan(gate_peak(dataclasses.replace(flight.log, decisions=old)))
+
+
+# ===========================================================================
+# 5. Stop-then-snapshot at L3
+# ===========================================================================
+def test_stop_then_snapshot_raises_at_rest_within_its_bound(tiny_cfg: ModelConfig) -> None:
+    low = {**NO_DISPERSION, "lcne.theta0": 0.15}
+    # Negative control (the default, t_settle_us = 0): the interrupt and its snapshot leave at
+    # the waking decision, in mid-flight.
+    now = _fly(tiny_cfg, CLEAR, low)
+    wake = now.first("trigger", "gate:DWELL")
+    assert now.log.decisions.origin[wake] == "gate:DWELL" and now.speed[wake] > 0.5
+    # Stop-then-snapshot: the same wake; the vehicle holds and the interrupt leaves at rest.
+    bound = 2_000_000
+    settled = _fly(tiny_cfg, CLEAR, {**low, "ladder.t_settle_us": bound})
+    d = settled.log.decisions
+    assert settled.first("trigger", "gate:DWELL") == wake
+    raised = settled.first("origin", "gate:DWELL")
+    assert raised > wake and settled.speed[raised] <= 0.05
+    assert 0 < d.t_us[raised] - d.t_us[wake] <= bound
+    assert bool(d.hold[wake + 1 : raised + 1].all())
+    assert all(o is None for o in d.origin[wake:raised])  # the request was not lost or doubled
+    (packet,) = settled.packets
+    assert packet.t_us == d.t_us[raised] and np.array_equal(packet.z, d.z[raised])
+    # The bound: with a short one the interrupt leaves at the bound, still moving.
+    short = 200_000
+    hurried = _fly(tiny_cfg, CLEAR, {**low, "ladder.t_settle_us": short})
+    h = hurried.log.decisions
+    early = hurried.first("origin", "gate:DWELL")
+    assert h.t_us[early] - h.t_us[wake] == short and hurried.speed[early] > 0.05
+
+
+def test_settle_bound_leaves_t_esc_unchanged_and_is_validated(spec: InterfaceSpec) -> None:
+    assert LadderConfig(t_settle_us=2_000_000).t_esc_us == LadderConfig().t_esc_us
+    with pytest.raises(ValueError, match="t3_us"):
+        LadderConfig(t_settle_us=LadderConfig().t3_us)
+    with pytest.raises(ValueError):
+        LadderConfig(t_settle_us=-1)
+    with pytest.raises(ValueError):
+        LadderConfig(settle_speed_mps=-0.1)
+    state = np.zeros(spec.d_state, dtype=np.float32)
+    state[0:4] = (0.3, 0.4, 0.0, -0.2)
+    obs = Observation(
+        t_cap_us=0,
+        views=np.zeros((spec.n_views, *spec.obs_shape), dtype=np.float32),
+        state=state,
+        pose=Pose(np.zeros(3), 0.0),
+    )
+    speed, yaw_rate = QuadrotorEmbodiment(spec).motion(obs) or (math.nan, math.nan)
+    assert speed == pytest.approx(0.5) and yaw_rate == pytest.approx(0.2)
+    assert PassthroughEmbodiment(quadrotor_px4_sitl_spec()).motion(obs) is None
+
+
+def test_stack_yaml_states_the_new_defaults() -> None:
+    data = yaml.safe_load((REPO / "configs" / "quadrotor_px4_sitl.yaml").read_text())
+    assert data["ladder"]["t_settle_us"] == 0 and data["lcne"]["shadow"] is False

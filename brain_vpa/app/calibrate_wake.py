@@ -13,7 +13,8 @@ Eq. (27) by ``--alpha`` (see :mod:`brain_vpa.eval.wake`)::
         --calibration runs/it0/calibration --flights 50 --workers 8
 
 The expert drives and the geometric milestone gate is used unless ``--policy learner`` or
-``--no-bootstrap`` is given.
+``--no-bootstrap`` is given. Pass the same ``--settle-us`` as the evaluations that will use
+the calibration.
 """
 
 from __future__ import annotations
@@ -68,6 +69,12 @@ def _parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=True,
         help="geometric milestone gate (default), as in the expert and geometric evaluations",
+    )
+    parser.add_argument(
+        "--settle-us",
+        type=int,
+        metavar="US",
+        help="stop-then-snapshot at L3, as in the evaluations (ladder.t_settle_us)",
     )
     parser.add_argument("--config", type=Path, help="evaluation YAML (mission and worlds)")
     parser.add_argument("--stack-config", type=Path, help="stack YAML")

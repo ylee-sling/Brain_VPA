@@ -18,7 +18,8 @@ cerebellum and the geometric milestone gate::
 
 Missions fly in parallel with ``--workers N`` (spawned processes; ``N x threads`` never exceeds
 the CPUs, ``--threads`` sets the torch threads per worker) and come back in seed order, with
-the episodes one process flies at the same thread count.
+the episodes one process flies at the same thread count. ``--settle-us T`` turns on the
+stop-then-snapshot at L3 (``ladder.t_settle_us``) for an A/B comparison.
 """
 
 from __future__ import annotations
@@ -90,6 +91,13 @@ def _parser() -> argparse.ArgumentParser:
         help="geometric milestone gate for random weights",
     )
     add_parallel_arguments(parser)
+    parser.add_argument(
+        "--settle-us",
+        type=int,
+        metavar="US",
+        help="stop-then-snapshot at L3: wait up to US microseconds for the held vehicle to "
+        "come to rest before raising (ladder.t_settle_us; 0 turns it off)",
+    )
     return parser
 
 
@@ -111,7 +119,7 @@ def add_parallel_arguments(parser: argparse.ArgumentParser) -> None:
 
 def apply_shared_options(cfg: EvalConfig, args: argparse.Namespace) -> EvalConfig:
     """The options that ``brain-vpa-eval`` and ``brain-vpa-calibrate-wake`` share: policy,
-    checkpoint, calibration and the bootstrap gate."""
+    checkpoint, calibration, the bootstrap gate and the stop-then-snapshot."""
     changes: dict[str, Any] = {}
     if args.policy is not None:
         changes["policy"] = args.policy
@@ -128,6 +136,8 @@ def apply_shared_options(cfg: EvalConfig, args: argparse.Namespace) -> EvalConfi
     elif args.bootstrap is False:
         overrides = {k: v for k, v in overrides.items() if k not in BOOTSTRAP_STACK}
         runtime = {k: v for k, v in runtime.items() if k not in BOOTSTRAP_RUNTIME}
+    if args.settle_us is not None:
+        overrides["ladder.t_settle_us"] = args.settle_us
     return dataclasses.replace(cfg, stack_overrides=overrides, runtime=runtime, **changes)
 
 
