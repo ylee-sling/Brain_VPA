@@ -39,7 +39,7 @@ import math
 import sys
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -174,6 +174,29 @@ def gate_scores(
     )
 
 
+def episodes_within(lengths: Sequence[int], max_decisions: int | None, *, at_least: int) -> int:
+    """How many leading whole episodes the calibration reads: all of them without a cap, else
+    episodes in order until ``max_decisions`` decisions are reached, and at least ``at_least``
+    when there are that many."""
+    if max_decisions is None:
+        return len(lengths)
+    used = count = 0
+    for length in lengths:
+        if used >= max_decisions and count >= at_least:
+            break
+        used += int(length)
+        count += 1
+    return count
+
+
+def conformal_minimum(eps: float) -> int:
+    """Fewest calibration statistics ``n`` for which the ``ceil((n + 1)(1 - eps))``-th smallest
+    exists, so that a split-conformal threshold bounds a false alarm by ``eps`` (19 at 0.05)."""
+    if not 0.0 < eps < 1.0:
+        raise ValueError("eps must lie in (0, 1)")
+    return next(c for c in itertools.count(1) if math.ceil((c + 1) * (1.0 - eps)) <= c)
+
+
 @torch.no_grad()
 def dispersion_profile(
     models: SubcorticalModels,
@@ -181,7 +204,7 @@ def dispersion_profile(
     *,
     alpha_sigma: float,
     batch_size: int = 64,
-    max_decisions: int = 20_000,
+    max_decisions: int | None = None,
 ) -> tuple[F64, F64]:
     """Dispersion of every decision of whole held-out episodes, raw and filtered.
 
@@ -191,21 +214,20 @@ def dispersion_profile(
     ``(z_t, u_t, a_bar_t)``. Each episode is replayed in decision order through the same filter
     (:func:`~brain_vpa.cerebellum.forward.filter_dispersion`), standstill and hold decisions
     included, so that quantiles of the result describe the statistic the runtime acts on.
-    Whole episodes are taken in order until ``max_decisions`` is reached (at least one).
+    Every episode is used, or with ``max_decisions`` whole episodes in order until that many
+    decisions are reached (at least one); see :func:`episodes_within`.
 
     Returns:
         ``(sigma, sigma_bar)``: raw and filtered dispersion, each ``(N,)`` float64.
     """
-    if batch_size < 1 or max_decisions < 1:
+    if batch_size < 1 or (max_decisions is not None and max_decisions < 1):
         raise ValueError("batch_size and max_decisions must be positive")
     scale = float(models.latent_scale.item())
     device = models.latent_scale.device
     raw: list[F64] = []
     filtered: list[F64] = []
-    used = 0
-    for episode in episodes:
-        if used >= max_decisions:
-            break
+    count = episodes_within([len(e) for e in episodes], max_decisions, at_least=1)
+    for episode in episodes[:count]:
         length = len(episode)
         sigma = np.empty(length, dtype=np.float64)
         for start in range(0, length, batch_size):
@@ -220,7 +242,6 @@ def dispersion_profile(
             sigma[start:stop] = _host(dispersion(heads, scale).double())
         raw.append(sigma)
         filtered.append(filter_dispersion(sigma, alpha_sigma))
-        used += length
     if not raw:
         raise ValueError("no episodes to profile")
     return np.concatenate(raw), np.concatenate(filtered)
@@ -232,19 +253,18 @@ def episode_tokens(
     episodes: Sequence[Episode],
     *,
     batch_size: int = 64,
-    max_decisions: int = 20_000,
+    max_decisions: int | None = None,
 ) -> list[npt.NDArray[np.float32]]:
     """Class tokens (the input of ``o_t``) of every decision of whole held-out episodes, in
-    decision order: one ``(T_e, D)`` array per episode. Whole episodes are taken in order
-    until ``max_decisions`` is reached, and at least two when there are two."""
-    if batch_size < 1 or max_decisions < 1:
+    decision order: one ``(T_e, D)`` array per episode. Every episode is used, or with
+    ``max_decisions`` whole episodes in order until that many decisions are reached, and at
+    least two when there are two; see :func:`episodes_within`."""
+    if batch_size < 1 or (max_decisions is not None and max_decisions < 1):
         raise ValueError("batch_size and max_decisions must be positive")
     device = models.latent_scale.device
     out: list[npt.NDArray[np.float32]] = []
-    used = 0
-    for episode in episodes:
-        if used >= max_decisions and len(out) >= 2:
-            break
+    count = episodes_within([len(e) for e in episodes], max_decisions, at_least=2)
+    for episode in episodes[:count]:
         length = len(episode)
         rows = []
         for start in range(0, length, batch_size):
@@ -252,7 +272,6 @@ def episode_tokens(
             _, cls = models.encode(frames.to(device).float().div_(255.0))
             rows.append(_host(cls.float()))
         out.append(np.concatenate(rows).astype(np.float32))
-        used += length
     if not out:
         raise ValueError("no episodes to encode")
     return out
@@ -354,7 +373,7 @@ def calibrate_novelty(
     rank = math.ceil((m + 1) * (1.0 - eps))
     if rank > m:
         rank = m
-        needed = next(c for c in itertools.count(1) if math.ceil((c + 1) * (1.0 - eps)) <= c)
+        needed = conformal_minimum(eps)
         warnings.append(
             f"NOVEL: {m} calibration episodes bound the share of in-distribution missions that "
             f"raise NOVEL by 1/(n+1) = {1.0 / (m + 1):.3f} at best, above ood_eps = {eps}; the "
@@ -433,11 +452,14 @@ class CalibrationResult:
         arrays: the arrays of ``calibration.npz`` (k-NN banks and their scales, the gate
             scores, the raw and filtered dispersion profile).
         warnings: thresholds that were left out, and why.
+        episodes: held-out episodes available and read (dispersion profile, NOVEL), the
+            decisions profiled, the cap, and the fewest episodes ``ood_eps`` needs.
     """
 
     overrides: dict[str, Any]
     arrays: dict[str, Any]
     warnings: tuple[str, ...]
+    episodes: dict[str, Any] = field(default_factory=dict)
 
 
 def calibrate_from_episodes(
@@ -449,7 +471,7 @@ def calibrate_from_episodes(
     alpha_sigma: float = AttenuationConfig().alpha_sigma,
     batches: int = 16,
     batch_size: int = 32,
-    max_decisions: int = 20_000,
+    max_decisions: int | None = None,
     seed: int = 0,
     ood_eps: float = 0.05,
     ood_sustain: int = NOVEL_SUSTAIN,
@@ -464,8 +486,10 @@ def calibrate_from_episodes(
         alpha_sigma: release rate of the runtime filter of Eq. (5); written with the
             thresholds, so that the stack filters with the constant they were set for.
         batches, batch_size: samples for the gate scores and the latent support bank.
-        max_decisions: decisions of the dispersion profile and of the OOD calibration (whole
-            episodes, in order).
+        max_decisions: cap on the decisions read by the dispersion profile and by the NOVEL
+            calibration (whole episodes, in order); ``None`` reads every episode. Episodes it
+            leaves out, and fewer episodes than ``ood_eps`` needs (``2 conformal_minimum``,
+            38 at 0.05: half form the bank), are reported as warnings.
         ood_eps, ood_sustain, ood_bank_frames: see :func:`calibrate_novelty`; with fewer than
             two held-out episodes the OOD scale falls back to the leave-one-out quantile of
             the sampled tokens, with a warning.
@@ -476,6 +500,23 @@ def calibrate_from_episodes(
         models, data, batches=batches, batch_size=batch_size, rng=rng
     )
     warnings: list[str] = []
+    lengths = [len(e) for e in data.episodes]
+    read = {
+        "dispersion": episodes_within(lengths, max_decisions, at_least=1),
+        "novelty": episodes_within(lengths, max_decisions, at_least=2),
+    }
+    minimum = 2 * conformal_minimum(ood_eps)
+    if min(read.values()) < len(lengths):
+        warnings.append(
+            f"max_decisions = {max_decisions} reads {read['dispersion']} of {len(lengths)} "
+            f"held-out episodes for the dispersion profile and {read['novelty']} for NOVEL; "
+            "the others are not used (leave max_decisions unset to read them all)"
+        )
+    if read["novelty"] < minimum:
+        warnings.append(
+            f"NOVEL reads {read['novelty']} held-out episodes: ood_eps = {ood_eps} needs at "
+            f"least {minimum} (half form the bank, half calibrate)"
+        )
     tau = conformal_threshold(scores, eps)
     fast: dict[str, Any] = {}
     if math.isfinite(tau) and tau > 0.0:
@@ -556,7 +597,15 @@ def calibrate_from_episodes(
         arrays["ood_level"] = np.array(novelty.level)
         arrays["ood_loo_scale"] = np.array(novelty.loo_scale)
         arrays["ood_split"] = np.array([novelty.bank_episodes, novelty.calibration_episodes])
-    return CalibrationResult(overrides, arrays, tuple(warnings))
+    episodes = {
+        "available": len(lengths),
+        "dispersion": read["dispersion"],
+        "novelty": read["novelty"],
+        "decisions": int(sigma_bar.shape[0]),
+        "max_decisions": max_decisions,
+        "minimum_for_ood_eps": minimum,
+    }
+    return CalibrationResult(overrides, arrays, tuple(warnings), episodes)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -576,8 +625,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--max-decisions",
         type=int,
-        default=20_000,
-        help="decisions of whole held-out episodes in the dispersion profile",
+        default=None,
+        help="cap on the decisions (whole held-out episodes, in order) read by both the "
+        "dispersion profile (sigma_lo, sigma_crit) and the NOVEL calibration (bank and "
+        "scale); default: every episode",
     )
     parser.add_argument(
         "--ood-eps",
@@ -635,6 +686,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             ood_eps=args.ood_eps,
             ood_bank_frames=args.ood_bank_frames,
         )
+        used = result.episodes
+        print(
+            f"calibration: {used['dispersion']} of {used['available']} held-out episodes "
+            f"({used['decisions']} decisions) in the dispersion profile, {used['novelty']} "
+            "for NOVEL"
+        )
         for warning in result.warnings:
             print(f"warning: {warning}", file=sys.stderr)
         (args.out / "calibration.yaml").write_text(
@@ -643,6 +700,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         np.savez(args.out / "calibration.npz", **result.arrays)
         summary["thresholds"] = result.overrides
         summary["warnings"] = list(result.warnings)
+        summary["episodes"] = dict(result.episodes)
         profile = result.arrays["sigma_bar"]
         summary["dispersion"] = {
             "decisions": int(profile.shape[0]),

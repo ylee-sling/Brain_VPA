@@ -8,6 +8,7 @@
 * Interrupt accounting: every raised interrupt carries its origin (hard cause, LC-NE wake by
   its largest term, re-raise after a refused plan, escalation timeout, link loss), and reports
   state per trigger the share of flights it alarmed.
+* ``brain-vpa-calibrate`` reads every held-out episode by default and says how many it read.
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ from threadpoolctl import threadpool_limits
 import brain_vpa.numerics as numerics_module
 import brain_vpa.threads as threads_module
 from brain_vpa.config import StackConfig
+from brain_vpa.contracts import InterfaceSpec
 from brain_vpa.contracts.packets import InterruptPacket
 from brain_vpa.cortex.text import HashTextEncoder
 from brain_vpa.eval.dagger import BOOTSTRAP_RUNTIME, BOOTSTRAP_STACK
@@ -43,9 +45,16 @@ from brain_vpa.eval.runner import (
     run_paired,
 )
 from brain_vpa.eval.scenarios import ScenarioConfig, make_scenario
-from brain_vpa.models import ModelConfig
+from brain_vpa.models import ModelConfig, SubcorticalModels
 from brain_vpa.numerics import KnnScore
 from brain_vpa.threads import plan_parallelism, single_thread_blas
+from brain_vpa.training import calibrate
+from brain_vpa.training.calibrate import (
+    calibrate_from_episodes,
+    conformal_minimum,
+    episodes_within,
+)
+from brain_vpa.training.data import EpisodeSet, synthetic_episodes
 
 REPO = Path(__file__).resolve().parents[1]
 #: No dispersion brake or UNCERTAINTY: the LC-NE score is then the dwell term alone, which
@@ -303,3 +312,33 @@ def test_report_states_interrupts_by_kind_and_alarm_rates_per_trigger() -> None:
     text = to_markdown(report)
     assert "## Interrupts and alarms" in text and "4 worker(s) x 1 torch thread(s)" in text
     json.dumps(report, allow_nan=False)
+
+
+# ===========================================================================
+# 3. brain-vpa-calibrate reads every held-out episode by default
+# ===========================================================================
+def test_calibration_reads_every_episode_by_default_and_says_so(
+    spec: InterfaceSpec, tiny_cfg: ModelConfig, tmp_path: Path
+) -> None:
+    assert conformal_minimum(0.05) == 19  # 38 held-out episodes: half form the NOVEL bank
+    assert episodes_within([10, 10, 10], None, at_least=2) == 3
+    assert episodes_within([10, 10, 10], 5, at_least=2) == 2
+    assert episodes_within([10, 10, 10], 15, at_least=1) == 2
+    torch.manual_seed(0)
+    models = SubcorticalModels(spec, tiny_cfg).eval()
+    episodes = synthetic_episodes(spec, n_episodes=6, length=40, seed=3)
+    data = EpisodeSet(episodes, spec, nu=tiny_cfg.nu)
+    every = calibrate_from_episodes(models, data)
+    assert every.episodes["available"] == every.episodes["dispersion"] == 6
+    assert every.episodes["novelty"] == 6 and every.episodes["decisions"] == 240
+    assert any("needs at least 38" in w for w in every.warnings)  # too few for ood_eps
+    # Negative control: a cap leaves whole episodes out, and the result says so.
+    capped = calibrate_from_episodes(models, data, max_decisions=60)
+    assert (capped.episodes["dispersion"], capped.episodes["novelty"]) == (2, 2)
+    assert capped.arrays["sigma_bar"].shape == (80,)
+    assert any("reads 2 of 6" in w for w in capped.warnings)
+    # The command line: no cap by default, and the counts in summary.json.
+    assert calibrate.main(["--synthetic", "--tiny", "--out", str(tmp_path / "cal")]) == 0
+    summary = json.loads((tmp_path / "cal" / "summary.json").read_text())
+    assert summary["episodes"]["max_decisions"] is None
+    assert summary["episodes"]["dispersion"] == summary["episodes"]["available"] == 4
