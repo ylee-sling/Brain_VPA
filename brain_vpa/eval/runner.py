@@ -9,6 +9,12 @@ H7 outcome (:func:`~brain_vpa.eval.missions.fly`). A
 :func:`episode_metrics` reduces the recording to the metrics of Section 4.5. Seeds are
 the outer loop, so an interrupted run is still paired up to its last seed.
 
+Missions are independent: each builds its own plant, stack, OOD monitor and solver noise from
+its seed, and the models are only read. ``run_paired(workers=n)`` therefore flies the seeds in
+``n`` spawned processes (``workers x threads`` never exceeds the CPUs, see
+:func:`~brain_vpa.threads.plan_parallelism`) and returns them in seed order, with the episodes
+a single process flies at the same torch thread count (Milestone 12).
+
 Models are built once per distinct (model configuration, checkpoint), from the same seed,
 so that arms that differ only at run time share identical weights. With
 ``policy = "expert"`` the privileged expert (plus an optional perturbation) supplies the
@@ -21,8 +27,11 @@ from __future__ import annotations
 
 import dataclasses
 import math
+import multiprocessing
+import time
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -30,12 +39,13 @@ import numpy as np
 import numpy.typing as npt
 
 from ..app.assembly import Stack
-from ..app.calibration import load_calibration
+from ..app.calibration import Calibration, load_calibration
 from ..config import StackConfig
 from ..contracts.packets import InterfaceSpec
 from ..cortex.text import HashTextEncoder
 from ..embodiments.quadrotor import MockQuadrotor
 from ..models import SubcorticalModels
+from ..threads import configure_process, execution_info, plan_parallelism, torch_threads
 from .expert import ExpertConfig, PrivilegedExpert
 from .missions import (
     MissionConfig,
@@ -392,6 +402,7 @@ class EvalResult:
     episodes: dict[str, list[EpisodeMetrics]]
     stack: dict[str, Any]
     calibration: dict[str, Any] | None = None
+    execution: dict[str, Any] = field(default_factory=dict)
 
 
 def resolve_arms(cfg: EvalConfig) -> list[Arm]:
@@ -425,34 +436,44 @@ def _arm_stack(item: Arm, base: StackConfig, cfg: EvalConfig) -> StackConfig:
     return stack
 
 
-def run_paired(
-    cfg: EvalConfig,
-    stack_cfg: StackConfig,
-    *,
-    progress: Callable[[str], None] | None = None,
-) -> EvalResult:
-    """Fly every selected arm on every scenario seed (seeds outer, arms inner)."""
-    arms = resolve_arms(cfg)
-    calibration = load_calibration(cfg.calibration) if cfg.calibration is not None else None
-    base = stack_cfg if calibration is None else calibration.apply(stack_cfg)
-    configs = {item.arm_id: _arm_stack(item, base, cfg) for item in arms}
-    spec: InterfaceSpec = stack_cfg.spec()
-    models: dict[str, SubcorticalModels] = {}
-    cache: dict[tuple[str, str | None], SubcorticalModels] = {}
-    for arm_id, config in configs.items():
-        key = (repr(config.model), config.checkpoint)
-        if key not in cache:
-            cache[key] = seeded_models(spec, config)
-        models[arm_id] = cache[key]
-    text = HashTextEncoder(spec.d_text)
-    seeds = scenario_seeds(cfg.episodes, split=cfg.split, base=cfg.seed_base)
-    episodes: dict[str, list[EpisodeMetrics]] = {item.arm_id: [] for item in arms}
-    base_runtime = cfg.base_runtime()
-    for seed in seeds:
+class _PairedFlights:
+    """What a paired evaluation builds once (arms, calibration, stack configurations) and, on
+    first use, the models; :meth:`fly` flies every arm on one scenario seed."""
+
+    def __init__(self, cfg: EvalConfig, stack_cfg: StackConfig) -> None:
+        self.cfg = cfg
+        self.arms = resolve_arms(cfg)
+        self.calibration: Calibration | None = (
+            load_calibration(cfg.calibration) if cfg.calibration is not None else None
+        )
+        base = stack_cfg if self.calibration is None else self.calibration.apply(stack_cfg)
+        self.configs = {item.arm_id: _arm_stack(item, base, cfg) for item in self.arms}
+        self.spec: InterfaceSpec = stack_cfg.spec()
+        self.text = HashTextEncoder(self.spec.d_text)
+        self.base_runtime = cfg.base_runtime()
+        self._models: dict[str, SubcorticalModels] = {}
+
+    def models(self, arm_id: str) -> SubcorticalModels:
+        """The arm's models; arms with the same model configuration and checkpoint share one
+        instance, drawn from the same seed."""
+        if not self._models:
+            cache: dict[tuple[str, str | None], SubcorticalModels] = {}
+            for name, config in self.configs.items():
+                key = (repr(config.model), config.checkpoint)
+                if key not in cache:
+                    cache[key] = seeded_models(self.spec, config)
+                self._models[name] = cache[key]
+        return self._models[arm_id]
+
+    def fly(self, seed: int) -> list[EpisodeMetrics]:
+        """Every arm, in order, on the world of ``seed``."""
+        cfg, spec, calibration = self.cfg, self.spec, self.calibration
         scenario = make_scenario(seed, cfg.scenario)
-        for item in arms:
-            options = item.runtime_options(base_runtime)
-            config = configs[item.arm_id]
+        out: list[EpisodeMetrics] = []
+        for item in self.arms:
+            options = item.runtime_options(self.base_runtime)
+            config = self.configs[item.arm_id]
+            models = self.models(item.arm_id)
             plant = mock_plant(spec, scenario, cfg.scenario.altitude_m)
             support = None
             if options.needs_support:
@@ -460,7 +481,7 @@ def run_paired(
                     calibration.support()
                     if calibration is not None and calibration.has_banks
                     else corridor_support(
-                        models[item.arm_id],
+                        models,
                         _renderer(spec, scenario, cfg.scenario.altitude_m),
                         scenario,
                     )
@@ -469,9 +490,9 @@ def run_paired(
                 config,
                 plant,
                 scenario,
-                models=models[item.arm_id],
+                models=models,
                 options=options,
-                text=text,
+                text=self.text,
                 support=support,
                 ood=None if calibration is None else calibration.ood_monitor(),
             )
@@ -490,25 +511,88 @@ def run_paired(
                 recorder.attach(stack)
             result = fly(stack, plant, scenario, cfg.mission)
             log = recorder.finish()
-            metrics = episode_metrics(
-                item.arm_id,
-                scenario,
-                log,
-                result,
-                stack,
-                min_clearance_m=plant.min_clearance_m,
-                cfg=cfg,
+            out.append(
+                episode_metrics(
+                    item.arm_id,
+                    scenario,
+                    log,
+                    result,
+                    stack,
+                    min_clearance_m=plant.min_clearance_m,
+                    cfg=cfg,
+                )
             )
-            episodes[item.arm_id].append(metrics)
-            if progress is not None:
-                progress(f"seed {seed} {item.arm_id}: {metrics.outcome}")
+        return out
+
+
+#: The flights of a worker process, built once by :func:`_start_worker`.
+_WORKER: dict[str, _PairedFlights] = {}
+
+
+def _start_worker(cfg: EvalConfig, stack_cfg: StackConfig, threads: int) -> None:
+    configure_process(threads)
+    _WORKER["flights"] = _PairedFlights(cfg, stack_cfg)
+
+
+def _fly_in_worker(seed: int) -> list[EpisodeMetrics]:
+    return _WORKER["flights"].fly(seed)
+
+
+def run_paired(
+    cfg: EvalConfig,
+    stack_cfg: StackConfig,
+    *,
+    progress: Callable[[str], None] | None = None,
+    workers: int = 1,
+    threads: int | None = None,
+) -> EvalResult:
+    """Fly every selected arm on every scenario seed (seeds outer, arms inner).
+
+    Args:
+        workers: processes that fly seeds in parallel (1: this process). Workers are spawned,
+            each with its own models, ``threads`` torch threads and one BLAS thread; results
+            come back in seed order.
+        threads: torch threads per worker; ``None`` divides the CPUs between the workers (one
+            worker keeps torch's current count). ``workers x threads`` never exceeds the CPUs
+            (:func:`~brain_vpa.threads.plan_parallelism`); the plan is in ``execution``.
+    """
+    started = time.perf_counter()
+    flights = _PairedFlights(cfg, stack_cfg)
+    seeds = scenario_seeds(cfg.episodes, split=cfg.split, base=cfg.seed_base)
+    plan = plan_parallelism(workers, threads, tasks=len(seeds))
+    episodes: dict[str, list[EpisodeMetrics]] = {item.arm_id: [] for item in flights.arms}
+
+    def collect(results: Iterator[list[EpisodeMetrics]]) -> None:
+        for seed, per_arm in zip(seeds, results, strict=True):
+            for metrics in per_arm:
+                episodes[metrics.arm].append(metrics)
+                if progress is not None:
+                    progress(f"seed {seed} {metrics.arm}: {metrics.outcome}")
+
+    if plan.workers == 1:
+        start_method = "in-process"
+        with torch_threads(plan.threads):
+            collect(map(flights.fly, seeds))
+    else:
+        start_method = "spawn"
+        with ProcessPoolExecutor(
+            max_workers=plan.workers,
+            mp_context=multiprocessing.get_context(start_method),
+            initializer=_start_worker,
+            initargs=(cfg, stack_cfg, plan.threads),
+        ) as pool:
+            collect(pool.map(_fly_in_worker, seeds))
+    execution = execution_info(plan, start_method=start_method)
+    execution["wall_s"] = round(time.perf_counter() - started, 3)
+    calibration = flights.calibration
     return EvalResult(
         config=cfg,
-        arms=tuple(arms),
+        arms=tuple(flights.arms),
         seeds=tuple(seeds),
         episodes=episodes,
-        stack={arm_id: flatten(config) for arm_id, config in configs.items()},
+        stack={arm_id: flatten(config) for arm_id, config in flights.configs.items()},
         calibration=None if calibration is None else calibration.summary(),
+        execution=execution,
     )
 
 

@@ -240,6 +240,7 @@ def build_report(result: EvalResult, *, confidence: float = 0.95) -> dict[str, A
             "stack_overrides": cfg.stack_overrides,
             "runtime": cfg.runtime,
             "calibration": result.calibration,
+            "execution": result.execution,
         }
     )
     return report
@@ -284,6 +285,14 @@ def to_markdown(report: dict[str, Any]) -> str:
             f"{_num(s['cortical_tokens']['mean'])} | {_num(s['energy_j']['mean'])} | "
             f"{_num(s['auroc_sigma'])} |"
         )
+    execution = report.get("execution") or {}
+    if execution:
+        lines += [
+            "",
+            f"Execution: {execution.get('workers')} worker(s) x {execution.get('torch_threads')} "
+            f"torch thread(s) on {execution.get('cpus')} CPUs ({execution.get('start_method')}), "
+            f"BLAS at 1 thread in k-NN queries, {_num(execution.get('wall_s'), 4)} s.",
+        ]
     lines += [
         "",
         "## Paired comparisons (primary family, Holm-corrected)",

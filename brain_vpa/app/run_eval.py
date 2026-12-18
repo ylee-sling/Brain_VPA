@@ -15,6 +15,10 @@ Stage S0 dry run on random weights, with the privileged expert standing in for a
 cerebellum and the geometric milestone gate::
 
     brain-vpa-eval --out runs/eval-s0 --tiny --policy expert --bootstrap --episodes 10
+
+Missions fly in parallel with ``--workers N`` (spawned processes; ``N x threads`` never exceeds
+the CPUs, ``--threads`` sets the torch threads per worker) and come back in seed order, with
+the episodes one process flies at the same thread count.
 """
 
 from __future__ import annotations
@@ -33,7 +37,7 @@ from ..eval.report import write_report
 from ..eval.runner import EvalConfig, run_paired
 from ..models import TINY_MODEL, ModelConfig
 
-__all__ = ["load_eval_config", "main", "registry_table"]
+__all__ = ["add_parallel_arguments", "load_eval_config", "main", "registry_table"]
 
 
 def load_eval_config(path: str | Path | None) -> EvalConfig:
@@ -78,7 +82,24 @@ def _parser() -> argparse.ArgumentParser:
         default=None,
         help="geometric milestone gate for random weights",
     )
+    add_parallel_arguments(parser)
     return parser
+
+
+def add_parallel_arguments(parser: argparse.ArgumentParser) -> None:
+    """``--workers`` and ``--threads`` (shared by the commands that fly missions)."""
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="processes that fly missions in parallel (default 1; at most the CPUs)",
+    )
+    parser.add_argument(
+        "--threads",
+        type=int,
+        help="torch threads per worker (default: the CPUs divided between the workers); "
+        "workers x threads never exceeds the CPUs",
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -114,9 +135,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     stack_cfg = StackConfig.from_yaml(args.stack_config) if args.stack_config else StackConfig()
     if args.tiny:
         stack_cfg = dataclasses.replace(stack_cfg, model=ModelConfig(**TINY_MODEL))
-    result = run_paired(cfg, stack_cfg, progress=print)
+    result = run_paired(cfg, stack_cfg, progress=print, workers=args.workers, threads=args.threads)
     json_path, md_path = write_report(result, args.out)
     print(md_path.read_text())
+    for note in result.execution.get("notes", []):
+        print(f"note: {note}")
     print(f"wrote {json_path} and {md_path}")
     return 0
 
