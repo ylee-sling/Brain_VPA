@@ -26,7 +26,7 @@ every equation and bound; the code cites them by number.
 
 ## Status
 
-The repository is **pre-training ready**. Milestones M1-M9 are implemented, typed and tested.
+The repository is **pre-training ready**. Milestones M1-M12 are implemented, typed and tested.
 `brain-vpa-collect` writes DAgger episodes in the training format, and the training commands
 below launch as written on them, resume after an interruption, validate on held-out episodes
 and read data sets larger than host RAM. `brain-vpa-eval` runs the paired ablations of Table 6.
@@ -34,7 +34,7 @@ and read data sets larger than host RAM. `brain-vpa-eval` runs the paired ablati
 | | State |
 |---|---|
 | Code for all eight parts, three buses, training, calibration, consolidation, runtime | complete, no stubs |
-| Tests | 387 passing (`pytest`), strict `mypy`, `ruff` |
+| Tests | 404 passing (`pytest`), strict `mypy`, `ruff` |
 | Trained weights | **none**: nothing has been trained beyond one-step smoke runs on synthetic data |
 | Closed-loop results, latency, power, memory on a Jetson | **not measured**: budget figures below are analytic or planning values |
 | Plant | kinematic mock quadrotor (Stage S0); PX4 SITL adapter (MAVLink offboard), tested against a built-in fake PX4, not yet against a PX4 binary; the C++ reflex tier is Stage S1 work |
@@ -131,7 +131,7 @@ python -m pip install -e ".[px4]"          # optional: PX4 SITL adapter (pymavli
 ## Verification
 
 ```bash
-pytest                                     # 387 tests: gates P1-P10, L1, C1, V1-V5, PX4 adapter, eval and DAgger, training infrastructure, closed loop, smoke runs
+pytest                                     # 404 tests: gates P1-P10, L1, C1, V1-V5, PX4 adapter, eval and DAgger, training infrastructure, closed loop, smoke runs
 mypy                                       # strict typing of brain_vpa/
 ruff check brain_vpa tests && ruff format --check brain_vpa tests
 python -m brain_vpa.verification.report    # parameter counts, traffic, memory plans, source scans, harness checks
@@ -152,6 +152,7 @@ What the tests cover, by milestone:
 | `tests/test_m9_training_hardening.py` | 17 | Resume bit-identical to the uninterrupted run (both stages, VICReg queue, workers, log trimming, foreign states refused); validation without side effects and `best.pt`; identical batches in RAM, through the memory-mapped cache and in forked and spawned workers; anonymous memory flat against the in-RAM loader; NaN guard; one calibration for run, eval and collect; losses on fake tensors of a non-CPU device; host reads through `.cpu()` |
 | `tests/test_m10_pilot_closed_loop.py` | 13 | Closed loop from collected expert demonstrations (and K2 as a negative control, swap test of H4); routing switches recorded and checked at every load path; dispersion thresholds on the replayed Eq. 5 statistic; non-positive `tau` left out; once-per-episode escalation; Eq. 30 in M3 units; goal alignment |
 | `tests/test_m11_dagger_novel_calibration.py` | 8 | DAgger labels on decisions held for a cortical reply, and a round-1 retrain on them that flies (pilot labels: it stops in mid-course); NOVEL's split-conformal scale on held-out episodes against out-of-distribution latents and the leave-one-out control, and its trigger in the calibration file; a first plan refused by A3 replanned around the obstacle (control: the mission never starts); conditional sidesteps; K5 off by default with every A7 arm explicit |
+| `tests/test_m12_runtime_eval_reliability.py` | 17 | k-NN queries on one BLAS thread with bitwise-equal values; workers and threads never oversubscribe the CPUs; one and two worker processes fly identical episodes; raise origins separate gate wakes from refusal re-raises (control: the wire causes cannot) and hard triggers; alarm rates per trigger in reports; calibration reads every held-out episode (control: a cap, reported); split-conformal `theta_0`, the recording gate and its statistic deciding exactly which flights wake, written and loaded through the calibration; stop-then-snapshot at rest within its bound (control: in mid-flight without it), `T_esc` unchanged; the pilot script |
 
 The source scan asserts that the reflex and fast paths contain no lock, wait or sleep, that no
 brain region imports another, and that training code reads device tensors only through `.cpu()`. The paper's own script can be run next to the test suite:
@@ -222,9 +223,18 @@ the exact sign test for continuous metrics, and Holm's correction over the prima
 ```bash
 brain-vpa-eval --list                                         # all arms of A1-A10, what each needs
 brain-vpa-eval --out runs/eval --arms A2.none,A2.shield,A2.attenuation,A2.both \
-    --episodes 180 --checkpoint runs/stage2/best.pt --calibration runs/calibration --no-bootstrap
+    --episodes 180 --checkpoint runs/stage2/best.pt --calibration runs/calibration --no-bootstrap \
+    --workers 8                                               # 8 processes of one torch thread
 brain-vpa-eval --out runs/eval-s0 --tiny --policy expert --bootstrap --episodes 10   # S0 dry run
 ```
+
+`--workers N` flies the missions in N spawned processes and merges them in seed order; the
+episodes are those one process flies at the same thread count. `--threads T` sets the torch
+threads per worker; `N x T` never exceeds the CPUs (a larger request is reduced, with a note),
+and `report.json` records the plan and the wall time under `execution`. Reports count the
+interrupts per mission by kind (hard cause, LC-NE wake, re-raise after a refused plan,
+escalation timeout, link loss) and give, per trigger, the share of flights it alarmed at least
+once. `--settle-us T` turns on the stop-then-snapshot at L3 (`docs/DECISIONS.md` Q6).
 
 Each arm is a set of declarative overrides (`brain_vpa/eval/registry.py`), and every arm runs
 through the same assembly code and lockstep loop. Arms that need trained checkpoints,
@@ -287,12 +297,16 @@ brain-vpa-train-stage1 --config configs/train_stage1.yaml \
 brain-vpa-train-stage2 --config configs/train_stage2.yaml \
     --stage1 runs/stage1/best.pt --data /data/brain_vpa/stage2 --out runs/stage2 --device cuda
 
-# Calibration on held-out data from the domain the stack will run in
-#   conformal gate threshold (Lemma 1), dispersion thresholds, k-NN banks, the NOVEL
-#   scale (split conformal over held-out episodes, --ood-eps), plant delays T_dead and
-#   T_lag from a logged step response, latency profile
+# Calibration on held-out data from the domain the stack will run in (every episode;
+#   at least 38 for --ood-eps 0.05): conformal gate threshold (Lemma 1), dispersion
+#   thresholds, k-NN banks, the NOVEL scale (split conformal over held-out episodes,
+#   --ood-eps), plant delays T_dead and T_lag from a logged step response, latency profile
 brain-vpa-calibrate --checkpoint runs/stage2/best.pt --data /data/brain_vpa/cal \
     --out runs/calibration --delay-log logs/step_response.npz --profile-latency 200
+# theta_0 of the LC-NE gate (Eq. 27): split conformal over 50 held-out flights with the
+#   gate recording only; adds lcne.theta0 to runs/calibration
+brain-vpa-calibrate-wake --checkpoint runs/stage2/best.pt --calibration runs/calibration \
+    --flights 50 --workers 8
 
 # Closed loop with the trained weights and a local planner on the loopback interface
 brain-vpa-run --config configs/quadrotor_px4_sitl.yaml \
@@ -331,6 +345,18 @@ To check a machine before committing GPU time, add `--synthetic --tiny --max-ste
 Covariance-term variants for Stage 1 are selected with `vicreg.mode` in the YAML: `split`
 (default, unbiased for any batch size of at least four), `queue` (MoCo-style latent queue,
 `Q >= 5` at `B = 64`, `d = 256`), `grouped`, or `plain` for the ablation arm.
+
+One-day pilot on a GPU box (`scripts/pilot.sh`): DAgger round 0 and round 1, each collected,
+trained, calibrated (2 x 50 held-out episodes, then `theta_0` on 50 held-out flights) and
+evaluated on 50 paired test worlds with every CPU as an evaluation worker. Settings are
+environment variables at the top of the script; it copies itself to `$WORK_DIR/pilot.sh`
+before it pulls the repository, resumes after an interruption, and logs every step's wall time:
+
+```bash
+mkdir -p ~/brain-vpa-pilot && git clone https://github.com/ylee-sling/Brain_VPA.git ~/brain-vpa-pilot/Brain_VPA
+tmux new-session -d -s brain-vpa-pilot \
+    "CACHE_DIR=/mnt/nvme/brain-vpa-cache bash ~/brain-vpa-pilot/Brain_VPA/scripts/pilot.sh; exec bash"
+```
 
 ### 3. Local cortex
 

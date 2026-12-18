@@ -78,6 +78,7 @@ REGIONS: tuple[str, ...] = (
 FAST_PATH: tuple[str, ...] = (
     "contracts",
     "numerics.py",
+    "threads.py",
     "models.py",
     "analysis.py",
     "embodiments",

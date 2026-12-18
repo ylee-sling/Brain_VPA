@@ -21,7 +21,7 @@ Memory: one ``uint8`` frame per decision (80 KB for 4 x 128 x 160), so a 20 s mi
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -76,6 +76,11 @@ class DecisionLog:
     ``pose`` is ``(x, y, z, yaw)`` at capture time in the odometry frame; ``waypoint`` rows
     are NaN when the decision had no milestone; ``cause`` holds the name of the interrupt
     raised by the decision, or ``None``.
+
+    Accounting (Milestone 12; empty in logs built without it): ``trigger`` and ``origin`` hold
+    the labels of :class:`~brain_vpa.runtime.fast_loop.RaiseOrigin` (what escalated the ladder,
+    why the raised interrupt was requested); ``gate_price`` and ``gate_armed`` are the price
+    term of Eq. (27) and whether a wake would have escalated.
     """
 
     t_cap_us: I64
@@ -99,6 +104,10 @@ class DecisionLog:
     surprise: F64
     flags: I64
     compute_ns: I64
+    trigger: tuple[str | None, ...] = ()
+    origin: tuple[str | None, ...] = ()
+    gate_price: F64 = field(default_factory=lambda: np.zeros(0, dtype=np.float64))
+    gate_armed: B = field(default_factory=lambda: np.zeros(0, dtype=np.bool_))
 
     def __len__(self) -> int:
         return int(self.t_cap_us.shape[0])
@@ -261,6 +270,10 @@ class RunRecorder:
         d["surprise"].append(report.surprise)
         d["flags"].append(int(report.flags))
         d["compute_ns"].append(trace.compute_ns)
+        d["trigger"].append(None if report.trigger is None else report.trigger.label)
+        d["origin"].append(None if report.origin is None else report.origin.label)
+        d["gate_price"].append(report.gate_price)
+        d["gate_armed"].append(report.gate_armed)
 
     def _absorb_tick(self, record: TickRecord) -> None:
         t = self._t
@@ -335,6 +348,10 @@ class RunRecorder:
             surprise=np.asarray(d["surprise"], dtype=np.float64),
             flags=np.asarray(d["flags"], dtype=np.int64),
             compute_ns=np.asarray(d["compute_ns"], dtype=np.int64),
+            trigger=tuple(d["trigger"]),
+            origin=tuple(d["origin"]),
+            gate_price=np.asarray(d["gate_price"], dtype=np.float64),
+            gate_armed=np.asarray(d["gate_armed"], dtype=np.bool_),
         )
         assert len(decisions) == n_dec
         width = 3 + spec.n_sectors
@@ -384,6 +401,10 @@ _DECISION_FIELDS = (
     "surprise",
     "flags",
     "compute_ns",
+    "trigger",
+    "origin",
+    "gate_price",
+    "gate_armed",
 )
 _TICK_FIELDS = (
     "t_us",

@@ -55,11 +55,15 @@ ladder:                     # Proposition 10; T_esc = 2 + 2*2 + 2*3 + 2*20 = 52 
   t2_us: 3000000
   n3: 2
   t3_us: 20000000
+  t_settle_us: 0            # stop-then-snapshot at L3 (Milestone 12): 0 = raise at once
+  settle_speed_mps: 0.05    # at rest: speed and |yaw rate| at most these
+  settle_yaw_rate_rps: 0.1
 
-lcne:                       # Eq. (27)
+lcne:                       # Eq. (27); brain-vpa-calibrate-wake writes a calibrated theta0
   theta0: 2.0
   kappa_w: 1.0
   e_wake_j: 30.0
+  shadow: false             # true: compute and trace s_LC, never wake on it (calibration)
 
 shield:                     # pre-verified set Xi, from nominal to most conservative
   - {margin_m: 0.55, gamma: 0.012, v_cap_mps: 2.0, sense_range_m: 8.0}

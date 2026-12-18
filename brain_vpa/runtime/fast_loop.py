@@ -17,10 +17,19 @@ Hypothesis 5 measures.
 A lasting condition (UNCERTAINTY, NOVEL) escalates once per contiguous episode, whether it
 arrives as a hard cause or as the dominant term of an LC-NE wake; a stall that outlasts it
 still escalates through the dwell and stall budgets (Proposition 10).
+
+Every raised interrupt carries a :class:`RaiseOrigin` in the decision report (Milestone 12): a
+hard cause, an LC-NE wake with the cause of its largest term, a fresh interrupt after a refused
+plan (J4, A3), an escalation timeout (milestone dwell, a rule step's dwell, a stall), or link
+loss. The cause on the I-bus is unchanged; the origin is for accounting only. With
+``ladder.t_settle_us > 0`` an interrupt that asks for a replan while the subcortex holds waits,
+for at most that long, until the vehicle is at rest, so that the snapshot the cortex plans on
+is the state its plan will be installed in (stop-then-snapshot).
 """
 
 from __future__ import annotations
 
+import enum
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -40,7 +49,14 @@ from ..basal_ganglia.escalation import (
 from ..basal_ganglia.milestone_fsm import MilestoneFSM, ProgressTracker, default_threshold
 from ..brainstem.lc_ne import LcNeConfig, SolverNoise, surprise
 from ..cerebellum.forward import filter_step
-from ..contracts.buses import BusSet, LatestValue, RaiseStatus, Resolution, SpscRing
+from ..contracts.buses import (
+    BusSet,
+    LatestValue,
+    NackReason,
+    RaiseStatus,
+    Resolution,
+    SpscRing,
+)
 from ..contracts.packets import (
     EnergyThermalState,
     ExecutionChunk,
@@ -64,12 +80,50 @@ from ..diencephalon.thalamus.ood import OodMonitor, RoutingGate
 from ..embodiments.quadrotor import Embodiment
 from ..models import SubcorticalModels
 
-__all__ = ["DecisionReport", "DecisionTrace", "FastLoop", "FastLoopConfig", "FastLoopPorts"]
+__all__ = [
+    "DecisionReport",
+    "DecisionTrace",
+    "FastLoop",
+    "FastLoopConfig",
+    "FastLoopPorts",
+    "RaiseKind",
+    "RaiseOrigin",
+]
 
 #: Causes that describe a lasting condition (filtered dispersion above ``sigma_crit``, a novel
 #: observation). One escalation per contiguous episode of the condition: the cause re-arms
 #: when the condition clears (``sigma_bar < sigma_crit``, ``o_t <= 1``).
 _EPISODIC_CAUSES = frozenset({InterruptCause.UNCERTAINTY, InterruptCause.NOVEL})
+
+
+class RaiseKind(enum.Enum):
+    """What made the fast loop escalate or raise (accounting only; the I-bus carries the
+    cause of ``C``)."""
+
+    HARD = "hard"  #: a hard cause: sustained UNCERTAINTY, NOVEL, BUDGET
+    GATE = "gate"  #: an LC-NE wake (Eq. 27)
+    REFUSAL = "refusal"  #: a fresh interrupt after a refused plan (J4, A3)
+    TIMEOUT = "timeout"  #: milestone dwell, a rule step's dwell, or a stall (ladder budgets)
+    LINK = "link"  #: the cortical link expired (G4)
+
+
+@dataclass(frozen=True, slots=True)
+class RaiseOrigin:
+    """A kind and its detail: the cause (``HARD``, ``GATE``: the cause of the largest term of
+    Eq. 27), the refusal reason (``REFUSAL``), or ``DWELL``, ``RULE``, ``STALL`` (``TIMEOUT``).
+    """
+
+    kind: RaiseKind
+    detail: str
+
+    @property
+    def label(self) -> str:
+        """``"kind:detail"``, e.g. ``"gate:NOVEL"`` or ``"refusal:LATENT_STALE"``."""
+        return f"{self.kind.value}:{self.detail}"
+
+
+_STALL = RaiseOrigin(RaiseKind.TIMEOUT, "STALL")
+_LINK = RaiseOrigin(RaiseKind.LINK, InterruptCause.LINK.name)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -129,7 +183,16 @@ class FastLoopPorts:
 
 @dataclass(frozen=True, slots=True)
 class DecisionReport:
-    """What one decision did (for logs, metrics and tests)."""
+    """What one decision did (for logs, metrics and tests).
+
+    Attributes (accounting, Milestone 12):
+        trigger: what escalated the ladder at this decision (a hard cause, an LC-NE wake or a
+            dwell timeout), else ``None``.
+        origin: why the interrupt raised at this decision (``raised``) was requested.
+        gate_price: the price term ``theta_w - theta_0 = kappa_w mu_E E_wake`` of Eq. (27).
+        gate_armed: an LC-NE wake at this decision would have escalated (an active plan, the
+            ladder below L3, the largest term's condition not already reported).
+    """
 
     tick: int
     m: int
@@ -146,6 +209,10 @@ class DecisionReport:
     surprise: float
     ood: float
     flags: StepFlags
+    trigger: RaiseOrigin | None = None
+    origin: RaiseOrigin | None = None
+    gate_price: float = 0.0
+    gate_armed: bool = False
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -232,6 +299,8 @@ class FastLoop:
         self._cause: InterruptCause | None = None
         self._last_cause: InterruptCause | None = None
         self._pending_cause: InterruptCause | None = None
+        self._pending_origin: RaiseOrigin | None = None
+        self._pending_since_us: int | None = None
         self._stalled_u: int | None = None
         self._backoffs = 0
         # Conditions that have escalated the ladder and have not cleared since (see
@@ -313,6 +382,36 @@ class FastLoop:
         self._last_cause = cause
         return True
 
+    def _request(self, cause: InterruptCause, origin: RaiseOrigin, now_us: int) -> None:
+        """Ask for an interrupt at the end of this decision. A later request replaces the cause
+        and origin of one still pending; the stop-then-snapshot clock keeps the first request's
+        time, so the wait stays bounded by ``t_settle_us``."""
+        if self._pending_cause is None:
+            self._pending_since_us = now_us
+        self._pending_cause, self._pending_origin = cause, origin
+
+    def _ready_to_raise(self, now_us: int, obs: Observation) -> bool:
+        """Stop-then-snapshot (``ladder.t_settle_us > 0``). An interrupt that asks for a replan
+        while the subcortex holds (L3) waits until the vehicle is at rest, or until
+        ``t_settle_us`` has passed since it was requested. The interrupt's latent is the snapshot
+        the cortex plans on, and a plan made while the vehicle still decelerates is refused as
+        stale (J4) once it stops. Link loss, an interrupt without a hold, and an embodiment that
+        reports no motion are raised at once."""
+        cfg = self._ladder_cfg
+        origin = self._pending_origin
+        if cfg.t_settle_us == 0 or not self._waiting or origin is None:
+            return True
+        if origin.kind is RaiseKind.LINK:
+            return True
+        since = now_us if self._pending_since_us is None else self._pending_since_us
+        if now_us - since >= cfg.t_settle_us:
+            return True
+        motion = self._embodiment.motion(obs)
+        if motion is None:
+            return True
+        speed, yaw_rate = motion
+        return speed <= cfg.settle_speed_mps and yaw_rate <= cfg.settle_yaw_rate_rps
+
     def _start_rule(
         self,
         cause: InterruptCause,
@@ -374,9 +473,21 @@ class FastLoop:
         elif swap.replan_blocked:
             # A3: the plan's first milestone lies in a blocked sector; ask the cortex to plan
             # around it with b_t (a refused first plan would otherwise never be replaced).
-            self._pending_cause = InterruptCause.BLOCKED
+            self._request(
+                InterruptCause.BLOCKED,
+                RaiseOrigin(RaiseKind.REFUSAL, NackReason.SHIELD_INFEASIBLE.name),
+                now_us,
+            )
         elif swap.raise_fresh_interrupt:
-            self._pending_cause = self._last_cause or InterruptCause.LINK
+            reason = next(
+                (fb.reason for fb in swap.feedback if fb.fresh_interrupt and fb.reason is not None),
+                NackReason.LATENT_STALE,
+            )
+            self._request(
+                self._last_cause or InterruptCause.LINK,
+                RaiseOrigin(RaiseKind.REFUSAL, reason.name),
+                now_us,
+            )
 
         # Lines 8-10: milestone gate and pointer.
         a_bar = ports.efference.read()
@@ -387,6 +498,7 @@ class FastLoop:
         state = self._embodiment.assemble_state(obs, waypoint, a_bar)
         advanced, progress = False, False
         hard: InterruptCause | None = None
+        hard_origin: RaiseOrigin | None = None
         at_least: Level | None = None
         active = fsm is not None and not self._terminal and not self._complete
         if fsm is not None and active:
@@ -409,9 +521,11 @@ class FastLoop:
             elif step.dwell_exceeded:
                 if in_rule:  # a rule step timed out: ELSE ESCALATE
                     hard, at_least = self._rule_cause or InterruptCause.BLOCKED, Level.L3
+                    hard_origin = RaiseOrigin(RaiseKind.TIMEOUT, "RULE")
                     self._end_rule()
                 else:
                     hard = InterruptCause.DWELL
+                    hard_origin = RaiseOrigin(RaiseKind.TIMEOUT, InterruptCause.DWELL.name)
             fsm = self._fsm
 
         # Lines 11-13: select, predict, solve, publish.
@@ -485,6 +599,8 @@ class FastLoop:
             hard = InterruptCause.NOVEL
         if hard is None and settings.budget_infeasible:
             hard = InterruptCause.BUDGET
+        if hard is not None and hard_origin is None:
+            hard_origin = RaiseOrigin(RaiseKind.HARD, hard.name)
         score = surprise(
             self._lcne,
             sigma_bar=self._sigma_bar,
@@ -497,10 +613,22 @@ class FastLoop:
             threshold=settings.theta_w,
         )
         raised: InterruptCause | None = None
+        origin: RaiseOrigin | None = None
+        trigger: RaiseOrigin | None = None
+        # The price term of theta_w, and whether a wake here would escalate: the statistic
+        # whose per-flight maximum calibrates theta_0 (Milestone 12).
+        price = settings.theta_w - self._lcne.theta0
+        armed = False
         if fsm is not None and active:
-            woken = score.wake and score.dominant not in reported
+            armed = self._ladder.level < Level.L3 and score.dominant not in reported
+            woken = armed and score.wake and not self._lcne.shadow
             cause = hard if hard is not None else (score.dominant if woken else None)
             if cause is not None and self._ladder.level < Level.L3:
+                trigger = (
+                    hard_origin
+                    if hard_origin is not None
+                    else RaiseOrigin(RaiseKind.GATE, score.dominant.name)
+                )
                 self._cause = cause
                 if cause in _EPISODIC_CAUSES:
                     reported.add(cause)
@@ -530,7 +658,10 @@ class FastLoop:
                         flags |= StepFlags.SUBGOAL_SWITCH
                 elif status.level is Level.L3:
                     self._end_rule()
-                    self._pending_cause = self._cause or InterruptCause.BLOCKED
+                    # The trigger of this decision if it asked for L3 at once; otherwise the
+                    # ladder's own budgets ran out (stall, or L2 without progress).
+                    started_by = trigger if trigger is not None and at_least is Level.L3 else _STALL
+                    self._request(self._cause or InterruptCause.BLOCKED, started_by, now_us)
                     self._waiting = True
                 elif status.level is Level.L4:
                     self._terminal = True
@@ -542,17 +673,20 @@ class FastLoop:
         if cfg.cortex_link_required:
             expired = self._buses.d.link_expired(now_us)
             if expired and not self._link_lost:
-                self._pending_cause = InterruptCause.LINK
+                self._request(InterruptCause.LINK, _LINK, now_us)
             self._link_lost = expired
             if expired and (self._complete or self._waiting):
                 self._terminal = True
         if self._terminal and self._buses.i.outstanding_epoch is not None:
             self._buses.i.resolve(self._buses.i.outstanding_epoch, Resolution.TERMINAL_HANDOFF)
 
-        if self._pending_cause is not None and self._raise(
-            self._pending_cause, now_us, z16, self.pointer, summary
+        if (
+            self._pending_cause is not None
+            and self._ready_to_raise(now_us, obs)
+            and self._raise(self._pending_cause, now_us, z16, self.pointer, summary)
         ):
-            raised, self._pending_cause = self._pending_cause, None
+            raised, origin = self._pending_cause, self._pending_origin
+            self._pending_cause = self._pending_origin = self._pending_since_us = None
             flags |= StepFlags.INTERRUPT
 
         # An episode stays on record from the first sign of trouble until progress resumes
@@ -608,6 +742,10 @@ class FastLoop:
             surprise=score.score,
             ood=ood,
             flags=flags,
+            trigger=trigger,
+            origin=origin,
+            gate_price=price,
+            gate_armed=armed,
         )
         if self._trace is not None:
             elapsed = time.perf_counter_ns() - started_ns

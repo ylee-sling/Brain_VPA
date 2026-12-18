@@ -9,6 +9,8 @@ from typing import Any
 import numpy as np
 import numpy.typing as npt
 
+from .threads import single_thread_blas
+
 F64 = npt.NDArray[np.float64]
 
 __all__ = ["F64", "KnnScore", "rot_z", "wrap_angle"]
@@ -30,6 +32,11 @@ class KnnScore:
 
     Used for the latent support test of goals (Section 3.4.3, G1) and for the thalamic
     out-of-distribution score ``o_t`` (G2). ``score(x) <= 1`` means "inside the support".
+
+    A single query (:meth:`score`, :meth:`distance`, :meth:`nearest`) runs its matrix-vector
+    product with NumPy's BLAS pool at one thread (:func:`~brain_vpa.threads.single_thread_blas`):
+    on a bank of a few thousand rows a multi-threaded product competes with torch's threads in
+    the decision step, and its value is the same either way.
 
     Args:
         bank: reference features, shape ``(N, D)``.
@@ -71,7 +78,9 @@ class KnnScore:
         query = np.asarray(x, dtype=np.float64).reshape(-1)
         if query.shape[0] != self._bank.shape[1]:
             raise ValueError(f"query has width {query.shape[0]}, bank has {self._bank.shape[1]}")
-        return np.asarray(self._sq - 2.0 * (self._bank @ query) + float(query @ query))
+        with single_thread_blas():
+            product = self._bank @ query
+        return np.asarray(self._sq - 2.0 * product + float(query @ query))
 
     def distance(self, x: npt.NDArray[Any]) -> float:
         """Distance to the k-th nearest bank entry."""

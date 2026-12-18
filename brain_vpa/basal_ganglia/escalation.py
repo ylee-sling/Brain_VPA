@@ -62,6 +62,13 @@ class LadderConfig:
         n2, t2_us: attempts and attempt duration of L2.
         n3, t3_us: replans and replan duration of L3; ``t3_us`` must cover the cortical reply
             time ``T_C^max`` plus the time allowed for the new plan to show progress.
+        t_settle_us: stop-then-snapshot at L3 (Milestone 12): while the subcortex holds for a
+            replan, the interrupt (and with it the snapshot the cortex plans on) waits until the
+            vehicle is at rest, for at most this long after it was requested; 0 raises at once.
+            Shorter than ``t3_us``, so the request still falls inside its L3 attempt; the
+            ladder's own times, and with them ``T_esc``, do not change.
+        settle_speed_mps, settle_yaw_rate_rps: the vehicle is at rest when its speed and the
+            magnitude of its yaw rate are at most these [m/s, rad/s].
     """
 
     t_det_us: int = 2_000_000
@@ -71,6 +78,9 @@ class LadderConfig:
     t2_us: int = 3_000_000
     n3: int = 2
     t3_us: int = 20_000_000
+    t_settle_us: int = 0
+    settle_speed_mps: float = 0.05
+    settle_yaw_rate_rps: float = 0.1
 
     def __post_init__(self) -> None:
         as_duration_us(self.t_det_us, "t_det_us")
@@ -78,6 +88,13 @@ class LadderConfig:
             as_count(getattr(self, name), name)
         for name in ("t1_us", "t2_us", "t3_us"):
             as_duration_us(getattr(self, name), name)
+        as_duration_us(self.t_settle_us, "t_settle_us", allow_zero=True)
+        if self.t_settle_us >= self.t3_us:
+            raise ValueError("t_settle_us must be shorter than an L3 attempt (t3_us)")
+        for name in ("settle_speed_mps", "settle_yaw_rate_rps"):
+            value = float(getattr(self, name))
+            if not np.isfinite(value) or value < 0.0:
+                raise ValueError(f"{name} must be finite and non-negative")
 
     @property
     def t_esc_us(self) -> int:

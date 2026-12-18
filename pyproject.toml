@@ -18,7 +18,7 @@ classifiers = [
     "Programming Language :: Python :: 3.13",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
-dependencies = ["numpy>=1.26", "torch>=2.2", "pyyaml>=6.0", "z3-solver>=4.12"]
+dependencies = ["numpy>=1.26", "torch>=2.2", "pyyaml>=6.0", "z3-solver>=4.12", "threadpoolctl>=3.1"]
 
 [project.optional-dependencies]
 # In-process local VLM for the cortex (INT4 GGUF models through llama.cpp).
@@ -38,6 +38,7 @@ brain-vpa-run = "brain_vpa.app.run_brain_vpa:main"
 brain-vpa-train-stage1 = "brain_vpa.training.train_stage1_jepa:main"
 brain-vpa-train-stage2 = "brain_vpa.training.train_stage2_flow:main"
 brain-vpa-calibrate = "brain_vpa.training.calibrate:main"
+brain-vpa-calibrate-wake = "brain_vpa.app.calibrate_wake:main"
 brain-vpa-consolidate = "brain_vpa.app.consolidate:main"
 brain-vpa-sitl = "brain_vpa.app.run_px4_sitl:main"
 brain-vpa-collect = "brain_vpa.app.collect_dagger:main"
@@ -60,7 +61,7 @@ warn_unreachable = true
 files = ["brain_vpa"]
 
 [[tool.mypy.overrides]]
-module = ["z3", "z3.*", "llama_cpp", "llama_cpp.*", "open_clip", "open_clip.*", "pymavlink", "pymavlink.*"]
+module = ["z3", "z3.*", "llama_cpp", "llama_cpp.*", "open_clip", "open_clip.*", "pymavlink", "pymavlink.*", "threadpoolctl"]
 ignore_missing_imports = true
 
 [tool.ruff]
