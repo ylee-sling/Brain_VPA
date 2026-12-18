@@ -76,6 +76,10 @@ class DecisionLog:
     ``pose`` is ``(x, y, z, yaw)`` at capture time in the odometry frame; ``waypoint`` rows
     are NaN when the decision had no milestone; ``cause`` holds the name of the interrupt
     raised by the decision, or ``None``.
+
+    Accounting (Milestone 12; empty in logs built without it): ``trigger`` and ``origin`` hold
+    the labels of :class:`~brain_vpa.runtime.fast_loop.RaiseOrigin` (what escalated the ladder,
+    why the raised interrupt was requested).
     """
 
     t_cap_us: I64
@@ -99,6 +103,8 @@ class DecisionLog:
     surprise: F64
     flags: I64
     compute_ns: I64
+    trigger: tuple[str | None, ...] = ()
+    origin: tuple[str | None, ...] = ()
 
     def __len__(self) -> int:
         return int(self.t_cap_us.shape[0])
@@ -261,6 +267,8 @@ class RunRecorder:
         d["surprise"].append(report.surprise)
         d["flags"].append(int(report.flags))
         d["compute_ns"].append(trace.compute_ns)
+        d["trigger"].append(None if report.trigger is None else report.trigger.label)
+        d["origin"].append(None if report.origin is None else report.origin.label)
 
     def _absorb_tick(self, record: TickRecord) -> None:
         t = self._t
@@ -335,6 +343,8 @@ class RunRecorder:
             surprise=np.asarray(d["surprise"], dtype=np.float64),
             flags=np.asarray(d["flags"], dtype=np.int64),
             compute_ns=np.asarray(d["compute_ns"], dtype=np.int64),
+            trigger=tuple(d["trigger"]),
+            origin=tuple(d["origin"]),
         )
         assert len(decisions) == n_dec
         width = 3 + spec.n_sectors
@@ -384,6 +394,8 @@ _DECISION_FIELDS = (
     "surprise",
     "flags",
     "compute_ns",
+    "trigger",
+    "origin",
 )
 _TICK_FIELDS = (
     "t_us",

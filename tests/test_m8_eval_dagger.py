@@ -888,6 +888,9 @@ def _metrics(arm_id: str, seed: int, outcome: Outcome, **values: Any) -> Episode
         refusal_rate=math.nan,
         interrupts_by_cause={},
         refusals_by_reason={},
+        interrupts_by_kind={},
+        interrupts_by_origin={},
+        triggers={},
         level_histogram=(0, 0, 0, 0, 0),
         mode_time_s={},
     )

@@ -159,6 +159,11 @@ class EvalConfig:
 class EpisodeMetrics:
     """Section 4.5 metrics of one episode (``nan`` where a metric does not apply).
 
+    Interrupt accounting (Milestone 12): ``interrupts_by_kind`` and ``interrupts_by_origin``
+    count the raised interrupts by :class:`~brain_vpa.runtime.fast_loop.RaiseOrigin` (kind, and
+    ``kind:detail``); ``triggers`` counts what escalated the ladder (``hard:UNCERTAINTY``,
+    ``gate:NOVEL``, ``timeout:DWELL``, ...), whether or not the cortex was then asked.
+
     The arrays at the end feed pooled metrics (AUROC, effective rank) and are not exported.
     """
 
@@ -192,6 +197,9 @@ class EpisodeMetrics:
     refusals: int
     refusal_rate: float
     refusals_by_reason: dict[str, int]
+    interrupts_by_kind: dict[str, int]
+    interrupts_by_origin: dict[str, int]
+    triggers: dict[str, int]
     max_level: int
     level_histogram: tuple[int, ...]
     latency_ms_p50: float
@@ -293,6 +301,9 @@ def episode_metrics(
     steps = np.linalg.norm(np.diff(t.a_exe, axis=0), axis=1) if len(t) > 1 else np.zeros(0)
     # Hierarchy.
     causes = Counter(c for c in d.cause if c is not None)
+    origins = Counter(o for o in d.origin if o is not None)
+    kinds = Counter(label.split(":", 1)[0] for label in origins.elements())
+    triggers = Counter(t for t in d.trigger if t is not None)
     link_at = [i for i, c in enumerate(d.cause) if c == "LINK"]
     recoveries = sum(1 for i in link_at if bool(d.installed[i + 1 :].any()))
     service = stack.cortex.service if stack.cortex is not None else None
@@ -373,6 +384,9 @@ def episode_metrics(
         refusals=refusals,
         refusal_rate=refusals / plans if plans else math.nan,
         refusals_by_reason=dict(sorted(reasons.items())),
+        interrupts_by_kind=dict(sorted(kinds.items())),
+        interrupts_by_origin=dict(sorted(origins.items())),
+        triggers=dict(sorted(triggers.items())),
         max_level=int(d.level.max()) if len(d) else 0,
         level_histogram=tuple(int(x) for x in levels),
         latency_ms_p50=p50,

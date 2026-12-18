@@ -4,7 +4,10 @@
 
 * Per arm: Wilson intervals of the binary outcomes; mean and median of the continuous
   metrics; pooled AUROC of ``sigma_bar`` and of ``o_t`` for dangerous decisions; and the
-  effective rank of the kept latents.
+  effective rank of the kept latents. Interrupts per mission by kind and origin (hard cause,
+  LC-NE wake by its largest term, re-raise after a refused plan, escalation timeout, link
+  loss), and per trigger the share of flights it alarmed at least once, with Wilson intervals
+  (Milestone 12).
 * Per comparison (each arm against its family's reference, on the same seeds): McNemar's
   test (exact and asymptotic) for every binary outcome, and the exact sign test for every
   continuous metric.
@@ -34,6 +37,7 @@ from .runner import EpisodeMetrics, EvalResult
 from .stats import auroc, holm_adjust, paired_binary, paired_continuous, wilson_interval
 
 __all__ = [
+    "ALARM_TRIGGERS",
     "BINARY_METRICS",
     "CONTINUOUS_METRICS",
     "build_report",
@@ -103,10 +107,46 @@ def _column(episodes: Sequence[EpisodeMetrics], name: str) -> np.ndarray:
     return np.array([float(getattr(e, name)) for e in episodes], dtype=np.float64)
 
 
+#: Triggers whose alarm rate every report states, also when no flight raised them: the two
+#: learned hard causes and the LC-NE gate (any term).
+ALARM_TRIGGERS: tuple[str, ...] = ("hard:UNCERTAINTY", "hard:NOVEL", "gate")
+_KINDS: tuple[str, ...] = ("hard", "gate", "refusal", "timeout", "link")
+
+
+def _per_mission(episodes: Sequence[EpisodeMetrics], name: str) -> dict[str, float]:
+    """Mean count per mission of every key of a per-episode count mapping."""
+    total: Counter[str] = Counter()
+    for e in episodes:
+        total.update(getattr(e, name))
+    n = max(len(episodes), 1)
+    return {key: total[key] / n for key in sorted(total)}
+
+
+def _alarm_rates(episodes: Sequence[EpisodeMetrics], confidence: float) -> dict[str, Any]:
+    """Per trigger, the flights that it alarmed at least once (``gate``: any LC-NE wake;
+    ``any``: any trigger), with Wilson intervals."""
+    labels = sorted({label for e in episodes for label in e.triggers} | set(ALARM_TRIGGERS))
+    out: dict[str, Any] = {}
+    for label in [*labels, "any"]:
+        if label == "gate":
+            k = sum(any(t.startswith("gate:") for t in e.triggers) for e in episodes)
+        elif label == "any":
+            k = sum(bool(e.triggers) for e in episodes)
+        else:
+            k = sum(e.triggers.get(label, 0) > 0 for e in episodes)
+        ci = wilson_interval(k, len(episodes), confidence=confidence)
+        out[label] = {"k": k, "rate": ci.estimate, "lower": ci.lower, "upper": ci.upper}
+    return out
+
+
 def _summarize(episodes: Sequence[EpisodeMetrics], confidence: float) -> dict[str, Any]:
     out: dict[str, Any] = {"n": len(episodes)}
     out["outcomes"] = dict(Counter(e.outcome for e in episodes))
     out["h7_violations"] = sum(e.timeout for e in episodes)
+    kinds = _per_mission(episodes, "interrupts_by_kind")
+    out["interrupts_by_kind"] = {kind: kinds.get(kind, 0.0) for kind in _KINDS}
+    out["interrupts_by_origin"] = _per_mission(episodes, "interrupts_by_origin")
+    out["alarms"] = _alarm_rates(episodes, confidence)
     for name in BINARY_METRICS:
         k = sum(bool(getattr(e, name)) for e in episodes)
         ci = wilson_interval(k, len(episodes), confidence=confidence)
@@ -284,6 +324,26 @@ def to_markdown(report: dict[str, Any]) -> str:
             f"{_num(s['goal_alignment']['mean'])} | "
             f"{_num(s['cortical_tokens']['mean'])} | {_num(s['energy_j']['mean'])} | "
             f"{_num(s['auroc_sigma'])} |"
+        )
+    lines += [
+        "",
+        "## Interrupts and alarms",
+        "",
+        "Interrupts per mission by kind, and the share of flights each trigger alarmed at "
+        "least once (Wilson intervals).",
+        "",
+        "| arm | interrupts | hard | gate | refusal | timeout | link "
+        "| alarmed: hard UNCERTAINTY % | hard NOVEL % | gate % |",
+        "|---|---|---|---|---|---|---|---|---|---|",
+    ]
+    for arm_id, s in report["arms"].items():
+        kinds, alarms = s["interrupts_by_kind"], s["alarms"]
+        lines.append(
+            f"| {arm_id} | {_num(sum(kinds.values()))} | "
+            + " | ".join(_num(kinds[k]) for k in _KINDS)
+            + " | "
+            + " | ".join(_pct(alarms[t]) for t in ALARM_TRIGGERS)
+            + " |"
         )
     execution = report.get("execution") or {}
     if execution:
