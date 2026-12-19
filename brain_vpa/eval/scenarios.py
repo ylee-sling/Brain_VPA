@@ -17,6 +17,8 @@ from typing import Any
 import numpy as np
 import numpy.typing as npt
 
+from ..embodiments.rendering import RENDERER_VERSION, RENDERERS
+
 __all__ = ["Scenario", "ScenarioConfig", "episode_seed", "make_scenario", "scenario_seeds"]
 
 F64 = npt.NDArray[np.float64]
@@ -43,6 +45,9 @@ class ScenarioConfig:
             waypoint [m], so that every waypoint can be reached safely.
         altitude_m: flight altitude of the waypoints [m] (must match the plant).
         instruction: the task instruction given to the cortex.
+        renderer: how the world looks to the camera: 2, the textured renderer (since
+            Milestone 13; each world's seed is its texture seed), or 1, the column renderer of
+            Milestones 1-12 (for checkpoints trained on its frames).
     """
 
     goal_distance_m: float = 4.0
@@ -57,8 +62,11 @@ class ScenarioConfig:
     waypoint_clearance_m: float = 1.2
     altitude_m: float = 1.5
     instruction: str = "fly to the waypoints"
+    renderer: int = RENDERER_VERSION
 
     def __post_init__(self) -> None:
+        if self.renderer not in RENDERERS:
+            raise ValueError(f"renderer must be one of {RENDERERS}, got {self.renderer}")
         if self.goal_distance_m <= 0.0 or self.n_waypoints < 1 or self.n_scatter < 0:
             raise ValueError("need a positive goal distance, waypoints >= 1, n_scatter >= 0")
         if not 0.0 <= self.p_blocker <= 1.0:
@@ -82,6 +90,7 @@ class Scenario:
         start_xy, start_yaw_rad: initial pose.
         blocked: a cylinder sits on the straight line to the first waypoint.
         instruction: the task instruction.
+        renderer: renderer version of the world's camera; ``seed`` is its texture seed.
     """
 
     seed: int
@@ -92,6 +101,7 @@ class Scenario:
     start_yaw_rad: float = 0.0
     blocked: bool = False
     instruction: str = "fly to the waypoints"
+    renderer: int = RENDERER_VERSION
 
     @property
     def goal(self) -> F64:
@@ -108,6 +118,7 @@ class Scenario:
             "start_yaw_rad": self.start_yaw_rad,
             "blocked": self.blocked,
             "instruction": self.instruction,
+            "renderer": self.renderer,
         }
 
 
@@ -151,6 +162,7 @@ def make_scenario(seed: int, cfg: ScenarioConfig | None = None) -> Scenario:
         waypoints=tuple(waypoints),
         blocked=blocked,
         instruction=config.instruction,
+        renderer=config.renderer,
     )
 
 

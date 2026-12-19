@@ -223,10 +223,20 @@ the exact sign test for continuous metrics, and Holm's correction over the prima
 ```bash
 brain-vpa-eval --list                                         # all arms of A1-A10, what each needs
 brain-vpa-eval --out runs/eval --arms A2.none,A2.shield,A2.attenuation,A2.both \
-    --episodes 180 --checkpoint runs/stage2/best.pt --calibration runs/calibration --no-bootstrap \
-    --workers 8                                               # 8 processes of one torch thread
-brain-vpa-eval --out runs/eval-s0 --tiny --policy expert --bootstrap --episodes 10   # S0 dry run
+    --episodes 180 --checkpoint runs/stage2/best.pt --calibration runs/calibration --gate latent \
+    --goal-support retrieval --workers 8                      # 8 processes of one torch thread
+brain-vpa-eval --out runs/eval-s0 --tiny --policy expert --gate geometric --episodes 10   # S0 dry run
 ```
+
+The milestone gate is chosen with `--gate`: `geometric` (the waypoint within 0.5 m, for random
+weights; `--bootstrap`), `latent` (`||z_t - z_g|| < tau` with the calibrated `tau`;
+`--no-bootstrap`) or `combined` (both terms of Eq. 28: `tau` and the waypoint within
+`--combined-radius-m`, 1 m by default). Goal latents come from `P_down` (`--goal projected`, the
+system); `--goal-support retrieval` replaces a projected goal outside the calibrated latent
+support by the nearest stored latent (G1), and the report gives the fallback rate. `--goal
+oracle` uses the encoded view at each milestone's waypoint, rendered by the simulator: a
+diagnostic of the latent gate without the projection's error (mock plant only; calibrate its
+`tau` in its own calibration directory).
 
 `--workers N` flies the missions in N spawned processes and merges them in seed order; the
 episodes are those one process flies at the same thread count. `--threads T` sets the torch
@@ -234,7 +244,8 @@ threads per worker; `N x T` never exceeds the CPUs (a larger request is reduced,
 and `report.json` records the plan and the wall time under `execution`. Reports count the
 interrupts per mission by kind (hard cause, LC-NE wake, re-raise after a refused plan,
 escalation timeout, link loss) and give, per trigger, the share of flights it alarmed at least
-once. `--settle-us T` turns on the stop-then-snapshot at L3 (`docs/DECISIONS.md` Q6).
+once. The stop-then-snapshot at L3 waits up to 2 s by default (`docs/DECISIONS.md` Q6, F1);
+`--settle-us T` changes the bound and `--settle-us 0` turns it off.
 
 Each arm is a set of declarative overrides (`brain_vpa/eval/registry.py`), and every arm runs
 through the same assembly code and lockstep loop. Arms that need trained checkpoints,
@@ -248,7 +259,7 @@ directory written by `brain-vpa-calibrate` (or its `calibration.yaml`). Its thre
 the stack of every arm or mission; its OOD bank gives each mission a fresh thalamic monitor;
 its support bank serves the arms that use a latent support (A10). A5's `tau*` arms keep the
 variance-scaled threshold by definition, and `stack_overrides` (the bootstrap among them) still
-apply after the calibration, so pass `--no-bootstrap` with trained weights.
+apply after the calibration, so pass `--gate latent` or `--gate combined` with trained weights.
 
 ## Training
 
@@ -268,6 +279,9 @@ One episode is one `.npz` file. Frames are consecutive decisions at the decision
 | `shield_active` | `(T,)` bool, optional | the shield altered the command (K5) |
 | `geometry` | `(T, 15)` float32, optional | nearest clearance, cos and sin of its bearing, 12 free ranges (K4) |
 | `task_state` | `(T, d_y)` float32, optional | simulator task state for Eq. (30) |
+| `snapshot` | `(T,)` int64, optional | frame whose latent was the snapshot of the goal packet active at each decision |
+| `pose` | `(T, 4)` float32, optional | vehicle pose `(x, y, z, yaw)` (builds the run-time goal features of `P_down` and Stage 2; never a model input) |
+| `waypoint` | `(T, 4)` float32, optional | waypoint of the active milestone, NaN without one |
 
 Optional arrays switch the corresponding loss on. `brain_vpa/training/data.py` documents and
 validates the format; `write_synthetic_dataset` writes a random data set in the same layout.
@@ -291,22 +305,35 @@ have it, and `loader.start_method: fork` is the escape hatch.
 brain-vpa-train-stage1 --config configs/train_stage1.yaml \
     --data /data/brain_vpa/stage1 --out runs/stage1 --device cuda
 
-# Stage 2: selector and flow-matching solver on the frozen first stage
+# P_down (Eq. 9, G1) on the frozen first stage: the goal latent of a milestone from the
+#   instruction, the snapshot latent and the waypoint's goal feature at the snapshot pose,
+#   trained on (instruction, current latent, later milestone latent) triples; best.pt holds
+#   the Stage 1 models with P_down
+brain-vpa-train-pdown --config configs/train_pdown.yaml \
+    --stage1 runs/stage1/best.pt --data /data/brain_vpa/stage2 --out runs/pdown --device cuda
+
+# Stage 2: selector and flow-matching solver on the frozen first stage; with P_down in the
+#   --stage1 checkpoint the selector trains on the goal P_down composes at run time
+#   (goal_source), and P_down travels on in every checkpoint
 #   K1 routing, K3 L_swap (Eq. 33); K2 innovation targets (model.k2: true) and K5 L_FEL
 #   (Eq. 34, lambda_fel: 0.05) are A7 ablation arms, off by default (docs/DECISIONS.md N1, D5)
 brain-vpa-train-stage2 --config configs/train_stage2.yaml \
-    --stage1 runs/stage1/best.pt --data /data/brain_vpa/stage2 --out runs/stage2 --device cuda
+    --stage1 runs/pdown/best.pt --data /data/brain_vpa/stage2 --out runs/stage2 --device cuda
 
 # Calibration on held-out data from the domain the stack will run in (every episode;
-#   at least 38 for --ood-eps 0.05): conformal gate threshold (Lemma 1), dispersion
-#   thresholds, k-NN banks, the NOVEL scale (split conformal over held-out episodes,
-#   --ood-eps), plant delays T_dead and T_lag from a logged step response, latency profile
+#   at least 38 for --ood-eps 0.05): conformal gate threshold on replayed episodes (Lemma 1),
+#   dispersion thresholds, k-NN banks, the support scale of P_down's goals (split conformal
+#   against a bank of other episodes, --support-eps: the fallback rate), the NOVEL scale
+#   (--ood-eps), plant delays T_dead and T_lag from a logged step response, latency profile
 brain-vpa-calibrate --checkpoint runs/stage2/best.pt --data /data/brain_vpa/cal \
     --out runs/calibration --delay-log logs/step_response.npz --profile-latency 200
-# theta_0 of the LC-NE gate (Eq. 27): split conformal over 50 held-out flights with the
-#   gate recording only; adds lcne.theta0 to runs/calibration
+# On 50 held-out flights (gate recording only, geometric milestone gate): theta_0 of the
+#   LC-NE gate (Eq. 27), tau of the latent gate on the run-time goal route (Lemma 1: decisions
+#   farther than 1 m from their waypoint, --tau-eps; reports the certified false-pass level
+#   and the arrival power within 0.5 m) and kappa_stale (Eq. 37, --stale-alpha); writes
+#   lcne.theta0, fast.gate_threshold and bus.kappa_stale into runs/calibration
 brain-vpa-calibrate-wake --checkpoint runs/stage2/best.pt --calibration runs/calibration \
-    --flights 50 --workers 8
+    --flights 50 --workers 8 --goal-support retrieval
 
 # Closed loop with the trained weights and a local planner on the loopback interface
 brain-vpa-run --config configs/quadrotor_px4_sitl.yaml \
@@ -347,8 +374,11 @@ Covariance-term variants for Stage 1 are selected with `vicreg.mode` in the YAML
 `Q >= 5` at `B = 64`, `d = 256`), `grouped`, or `plain` for the ablation arm.
 
 One-day pilot on a GPU box (`scripts/pilot.sh`): DAgger round 0 and round 1, each collected,
-trained, calibrated (2 x 50 held-out episodes, then `theta_0` on 50 held-out flights) and
-evaluated on 50 paired test worlds with every CPU as an evaluation worker. Settings are
+trained (Stage 1, `P_down`, Stage 2), calibrated (2 x 50 held-out episodes, then `theta_0`,
+`tau` and `kappa_stale` on 50 held-out flights, also on the oracle goal route) and evaluated on
+50 paired test worlds with the geometric, latent and combined milestone gates (the geometric
+one also with the per-flight UNCERTAINTY sustain) and every CPU as an evaluation worker.
+Settings are
 environment variables at the top of the script; it copies itself to `$WORK_DIR/pilot.sh`
 before it pulls the repository, resumes after an interruption, and logs every step's wall time:
 

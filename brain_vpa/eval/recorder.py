@@ -81,6 +81,14 @@ class DecisionLog:
     the labels of :class:`~brain_vpa.runtime.fast_loop.RaiseOrigin` (what escalated the ladder,
     why the raised interrupt was requested); ``gate_price`` and ``gate_armed`` are the price
     term of Eq. (27) and whether a wake would have escalated.
+
+    Stop-then-snapshot (Milestone 13): ``settle_wait_us`` is the wait of an interrupt raised
+    after the vehicle came to rest (or at the bound), -1 elsewhere; ``settle_capped`` marks a
+    wait that ended at the bound.
+
+    Goal latents (Milestone 13): ``goal_t_snap_us`` is the snapshot time of the goal packet the
+    gate evaluated (-1 without one), and ``goal_distance`` the gate's latent distance to the
+    current milestone (``nan`` without one).
     """
 
     t_cap_us: I64
@@ -108,6 +116,10 @@ class DecisionLog:
     origin: tuple[str | None, ...] = ()
     gate_price: F64 = field(default_factory=lambda: np.zeros(0, dtype=np.float64))
     gate_armed: B = field(default_factory=lambda: np.zeros(0, dtype=np.bool_))
+    settle_wait_us: I64 = field(default_factory=lambda: np.zeros(0, dtype=np.int64))
+    settle_capped: B = field(default_factory=lambda: np.zeros(0, dtype=np.bool_))
+    goal_t_snap_us: I64 = field(default_factory=lambda: np.zeros(0, dtype=np.int64))
+    goal_distance: F64 = field(default_factory=lambda: np.zeros(0, dtype=np.float64))
 
     def __len__(self) -> int:
         return int(self.t_cap_us.shape[0])
@@ -274,6 +286,10 @@ class RunRecorder:
         d["origin"].append(None if report.origin is None else report.origin.label)
         d["gate_price"].append(report.gate_price)
         d["gate_armed"].append(report.gate_armed)
+        d["settle_wait_us"].append(-1 if report.settle_wait_us is None else report.settle_wait_us)
+        d["settle_capped"].append(report.settle_capped)
+        d["goal_t_snap_us"].append(report.goal_t_snap_us)
+        d["goal_distance"].append(report.goal_distance)
 
     def _absorb_tick(self, record: TickRecord) -> None:
         t = self._t
@@ -352,6 +368,10 @@ class RunRecorder:
             origin=tuple(d["origin"]),
             gate_price=np.asarray(d["gate_price"], dtype=np.float64),
             gate_armed=np.asarray(d["gate_armed"], dtype=np.bool_),
+            settle_wait_us=np.asarray(d["settle_wait_us"], dtype=np.int64),
+            settle_capped=np.asarray(d["settle_capped"], dtype=np.bool_),
+            goal_t_snap_us=np.asarray(d["goal_t_snap_us"], dtype=np.int64),
+            goal_distance=np.asarray(d["goal_distance"], dtype=np.float64),
         )
         assert len(decisions) == n_dec
         width = 3 + spec.n_sectors
@@ -405,6 +425,10 @@ _DECISION_FIELDS = (
     "origin",
     "gate_price",
     "gate_armed",
+    "settle_wait_us",
+    "settle_capped",
+    "goal_t_snap_us",
+    "goal_distance",
 )
 _TICK_FIELDS = (
     "t_us",

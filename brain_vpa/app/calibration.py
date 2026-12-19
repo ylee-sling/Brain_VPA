@@ -16,6 +16,7 @@ carry that count from one mission into the next.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -26,12 +27,22 @@ import yaml
 from ..association.projectors import LatentSupport
 from ..config import StackConfig, from_mapping, to_mapping
 from ..diencephalon.thalamus.ood import NOVEL_SUSTAIN, OodMonitor
+from ..embodiments.rendering import LEGACY_RENDERER
 from ..numerics import KnnScore
 
-__all__ = ["CALIBRATION_BANKS", "CALIBRATION_YAML", "Calibration", "load_calibration"]
+__all__ = [
+    "CALIBRATION_BANKS",
+    "CALIBRATION_SUMMARY",
+    "CALIBRATION_YAML",
+    "Calibration",
+    "calibrated_uncertainty_sustain",
+    "calibration_renderer",
+    "load_calibration",
+]
 
 CALIBRATION_YAML = "calibration.yaml"
 CALIBRATION_BANKS = "calibration.npz"
+CALIBRATION_SUMMARY = "summary.json"
 MAX_NEIGHBOURS = 5
 
 
@@ -47,6 +58,9 @@ class Calibration:
         banks: shapes, ``k`` and scales of the banks, for reports.
         ood_sustain: decisions ``o_t`` must exceed 1 before ``NOVEL``: the trigger the OOD
             scale was calibrated for (older calibrations: the monitor's default).
+        renderer: renderer of the frames it was calibrated on (``summary.json``; 1 for a
+            calibration written before Milestone 13, ``None`` without a summary or for
+            synthetic data).
     """
 
     source: Path
@@ -55,6 +69,7 @@ class Calibration:
     ood_knn: KnnScore | None = None
     banks: dict[str, Any] | None = None
     ood_sustain: int = NOVEL_SUSTAIN
+    renderer: int | None = None
 
     @property
     def has_banks(self) -> bool:
@@ -93,10 +108,48 @@ class Calibration:
 
     def summary(self) -> dict[str, Any]:
         """What a report records about the calibration that was applied."""
-        out: dict[str, Any] = {"source": str(self.source), "overrides": self.flat()}
+        out: dict[str, Any] = {
+            "source": str(self.source),
+            "overrides": self.flat(),
+            "renderer": self.renderer,
+        }
         if self.banks is not None:
             out["banks"] = dict(self.banks)
         return out
+
+
+def calibration_renderer(folder: Path) -> int | None:
+    """Renderer of the frames a calibration was made on, from its ``summary.json``: the
+    recorded value, :data:`~brain_vpa.embodiments.rendering.LEGACY_RENDERER` for a summary
+    written before Milestone 13, ``None`` without a summary."""
+    path = folder / CALIBRATION_SUMMARY
+    if not path.is_file():
+        return None
+    summary = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(summary, dict) or "renderer" not in summary:
+        return LEGACY_RENDERER
+    value = summary["renderer"]
+    return None if value is None else int(value)
+
+
+def calibrated_uncertainty_sustain(path: str | Path) -> int:
+    """The per-flight sustain of UNCERTAINTY that ``brain-vpa-calibrate`` reported for a
+    calibration (``summary.json``, block ``uncertainty``; Milestone 13), in decisions."""
+    given = Path(path)
+    folder = given if given.is_dir() else given.parent
+    summary_path = folder / CALIBRATION_SUMMARY
+    if not summary_path.is_file():
+        raise FileNotFoundError(f"no {CALIBRATION_SUMMARY} at {summary_path}")
+    block = json.loads(summary_path.read_text(encoding="utf-8")).get("uncertainty")
+    if not isinstance(block, dict) or "conformal_sustain" not in block:
+        raise ValueError(
+            f"{summary_path} reports no per-flight UNCERTAINTY sustain: calibrate with "
+            "brain-vpa-calibrate from Milestone 13 on"
+        )
+    value = int(block["conformal_sustain"])
+    if value < 1:
+        raise ValueError(f"{summary_path}: the per-flight sustain must be at least 1")
+    return value
 
 
 def load_calibration(path: str | Path) -> Calibration:
@@ -110,9 +163,10 @@ def load_calibration(path: str | Path) -> Calibration:
     if not isinstance(raw, dict) or not all(isinstance(v, dict) for v in raw.values()):
         raise ValueError(f"{yaml_path}: expected a mapping of configuration sections")
     overrides = {str(section): dict(values) for section, values in raw.items()}
+    renderer = calibration_renderer(yaml_path.parent)
     banks_path = yaml_path.with_name(CALIBRATION_BANKS)
     if not banks_path.is_file():
-        return Calibration(yaml_path, overrides)
+        return Calibration(yaml_path, overrides, renderer=renderer)
     with np.load(banks_path) as banks:
         # One k for both banks unless the OOD calibration recorded its own (Milestone 11),
         # together with the NOVEL trigger it was calibrated for.
@@ -131,4 +185,4 @@ def load_calibration(path: str | Path) -> Calibration:
             "ood_scale": ood.scale,
             "ood_sustain": sustain,
         }
-    return Calibration(yaml_path, overrides, support, ood, info, sustain)
+    return Calibration(yaml_path, overrides, support, ood, info, sustain, renderer)

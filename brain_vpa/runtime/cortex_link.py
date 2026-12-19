@@ -64,6 +64,9 @@ class CortexStats:
 
     ``ignored`` counts interrupts that an invocation policy left unanswered (ablation A1,
     fixed goal packet); ``unsolicited`` counts clocked re-plans that answered no interrupt.
+    ``composed`` counts the milestones composed into goal packets and ``retrieved`` those of
+    them whose projected goal fell outside the latent support and was replaced by retrieval
+    (G1): their ratio is the retrieval fallback rate.
     """
 
     requests: int = 0
@@ -73,6 +76,7 @@ class CortexStats:
     acks: int = 0
     nacks: int = 0
     tokens: int = 0
+    composed: int = 0
     retrieved: int = 0
     ignored: int = 0
     unsolicited: int = 0
@@ -218,6 +222,7 @@ class CortexService:
         self._dbus.submit(composed.packet, now_us)
         self.stats.submitted += 1
         self.stats.tokens += plan.response.tokens
+        self.stats.composed += composed.packet.n_milestones
         self.stats.retrieved += len(composed.retrieved)
         if self._traces is not None:
             self._traces.try_push(

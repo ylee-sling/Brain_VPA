@@ -22,14 +22,17 @@ Every raised interrupt carries a :class:`RaiseOrigin` in the decision report (Mi
 hard cause, an LC-NE wake with the cause of its largest term, a fresh interrupt after a refused
 plan (J4, A3), an escalation timeout (milestone dwell, a rule step's dwell, a stall), or link
 loss. The cause on the I-bus is unchanged; the origin is for accounting only. With
-``ladder.t_settle_us > 0`` an interrupt that asks for a replan while the subcortex holds waits,
-for at most that long, until the vehicle is at rest, so that the snapshot the cortex plans on
-is the state its plan will be installed in (stop-then-snapshot).
+``ladder.t_settle_us > 0`` (2 s by default since Milestone 13) an interrupt that asks for a
+replan while the subcortex holds waits, for at most that long, until the vehicle is at rest, so
+that the snapshot the cortex plans on is the state its plan will be installed in
+(stop-then-snapshot); the report of the decision that raises it gives the wait and whether it
+ended at the bound.
 """
 
 from __future__ import annotations
 
 import enum
+import math
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -192,6 +195,19 @@ class DecisionReport:
         gate_price: the price term ``theta_w - theta_0 = kappa_w mu_E E_wake`` of Eq. (27).
         gate_armed: an LC-NE wake at this decision would have escalated (an active plan, the
             ladder below L3, the largest term's condition not already reported).
+
+    Attributes (stop-then-snapshot, Milestone 13):
+        settle_wait_us: for an interrupt raised at this decision after waiting for the vehicle
+            to come to rest, the time from its request to the raise [us]; ``None`` for a
+            decision that raised nothing or raised without waiting (the setting off, no hold,
+            link loss, an embodiment without motion data).
+        settle_capped: that wait ended at ``ladder.t_settle_us`` with the vehicle still moving.
+
+    Attributes (goal latents, Milestone 13):
+        goal_t_snap_us: snapshot time ``t_snap`` of the goal packet whose milestone the gate
+            evaluated at this decision [us]; -1 without one.
+        goal_distance: the gate's latent distance ``||z_t - z_g^(m)||_2`` at this decision
+            (Eq. 28; the milestone current at the start of the step); ``nan`` without one.
     """
 
     tick: int
@@ -213,6 +229,10 @@ class DecisionReport:
     origin: RaiseOrigin | None = None
     gate_price: float = 0.0
     gate_armed: bool = False
+    settle_wait_us: int | None = None
+    settle_capped: bool = False
+    goal_t_snap_us: int = -1
+    goal_distance: float = math.nan
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -301,6 +321,8 @@ class FastLoop:
         self._pending_cause: InterruptCause | None = None
         self._pending_origin: RaiseOrigin | None = None
         self._pending_since_us: int | None = None
+        # (wait [us], ended at the bound) of the stop-then-snapshot decision just taken.
+        self._settle_note: tuple[int, bool] | None = None
         self._stalled_u: int | None = None
         self._backoffs = 0
         # Conditions that have escalated the ladder and have not cleared since (see
@@ -396,21 +418,26 @@ class FastLoop:
         ``t_settle_us`` has passed since it was requested. The interrupt's latent is the snapshot
         the cortex plans on, and a plan made while the vehicle still decelerates is refused as
         stale (J4) once it stops. Link loss, an interrupt without a hold, and an embodiment that
-        reports no motion are raised at once."""
+        reports no motion are raised at once. A decision taken by the wait (at rest, or at the
+        bound) is noted for the report as ``(wait [us], ended at the bound)``."""
+        self._settle_note = None
         cfg = self._ladder_cfg
         origin = self._pending_origin
         if cfg.t_settle_us == 0 or not self._waiting or origin is None:
             return True
         if origin.kind is RaiseKind.LINK:
             return True
-        since = now_us if self._pending_since_us is None else self._pending_since_us
-        if now_us - since >= cfg.t_settle_us:
-            return True
         motion = self._embodiment.motion(obs)
         if motion is None:
             return True
+        since = now_us if self._pending_since_us is None else self._pending_since_us
+        waited = now_us - since
         speed, yaw_rate = motion
-        return speed <= cfg.settle_speed_mps and yaw_rate <= cfg.settle_yaw_rate_rps
+        at_rest = speed <= cfg.settle_speed_mps and yaw_rate <= cfg.settle_yaw_rate_rps
+        if at_rest or waited >= cfg.t_settle_us:
+            self._settle_note = (waited, not at_rest)
+            return True
+        return False
 
     def _start_rule(
         self,
@@ -501,9 +528,11 @@ class FastLoop:
         hard_origin: RaiseOrigin | None = None
         at_least: Level | None = None
         active = fsm is not None and not self._terminal and not self._complete
+        goal_t_snap_us, goal_distance = -1, math.nan
         if fsm is not None and active:
             in_rule = self._resume is not None
             step = fsm.step(z64, state, now_us)
+            goal_t_snap_us, goal_distance = int(fsm.goal.t_snap_us), step.distance
             if not in_rule:
                 # Progress events count the plan's own progress only (Proposition 10); the
                 # steps of a recovery rule do not reset the ladder.
@@ -614,6 +643,8 @@ class FastLoop:
         )
         raised: InterruptCause | None = None
         origin: RaiseOrigin | None = None
+        settle_wait_us: int | None = None
+        settle_capped = False
         trigger: RaiseOrigin | None = None
         # The price term of theta_w, and whether a wake here would escalate: the statistic
         # whose per-flight maximum calibrates theta_0 (Milestone 12).
@@ -688,6 +719,8 @@ class FastLoop:
             raised, origin = self._pending_cause, self._pending_origin
             self._pending_cause = self._pending_origin = self._pending_since_us = None
             flags |= StepFlags.INTERRUPT
+            if self._settle_note is not None:
+                settle_wait_us, settle_capped = self._settle_note
 
         # An episode stays on record from the first sign of trouble until progress resumes
         # (Section 3.1, "tagging while awake"), plus a short tail that shows the outcome.
@@ -746,6 +779,10 @@ class FastLoop:
             origin=origin,
             gate_price=price,
             gate_armed=armed,
+            settle_wait_us=settle_wait_us,
+            settle_capped=settle_capped,
+            goal_t_snap_us=goal_t_snap_us,
+            goal_distance=goal_distance,
         )
         if self._trace is not None:
             elapsed = time.perf_counter_ns() - started_ns

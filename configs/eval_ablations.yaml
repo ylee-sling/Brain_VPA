@@ -53,6 +53,7 @@ scenario:
   waypoint_clearance_m: 1.2
   altitude_m: 1.5
   instruction: fly to the waypoints
+  renderer: 2               # camera: 2 textured (M13), 1 column renderer of M1-M12 checkpoints
 
 stack_overrides: {}         # dotted StackConfig overrides for every arm
 runtime: {}                 # base RuntimeOptions for every arm (arms override fields)

@@ -1,0 +1,32 @@
+# Goal projector P_down on frozen Stage 1 latents (brain_vpa.training.common.PdownConfig).
+# brain-vpa-train-pdown --stage1 runs/stage1/best.pt --data DATA --out runs/pdown
+embodiment: quadrotor_px4_sitl
+model:
+  encoder: reference
+  k1: true
+  k2: false
+  nu: 5
+optim:
+  lr: 1.0e-3
+  weight_decay: 0.05
+  batch_size: 64
+  max_steps: 20000
+  warmup_steps: 500
+  grad_clip: 1.0
+  log_every: 50
+  save_every: 2000
+  keep_checkpoints: 3       # training states kept under checkpoints/ (0: all)
+  seed: 0
+loader:
+  num_workers: null         # null: 0 on the CPU, min(8, cores - 1) on CUDA
+  prefetch_factor: 4
+  pin_memory: null
+  cache_dir: null
+  start_method: forkserver
+validation:
+  fraction: 0.05            # episodes held out by a hash of the file name
+  every: 500
+  batches: 40
+  metric: pdown             # squared error in units of the latent scale (minimised)
+hidden: 512                 # width of P_down's hidden layer
+reach_m: 0.5                # a milestone segment counts as reached within this distance [m]

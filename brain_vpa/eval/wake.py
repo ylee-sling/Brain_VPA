@@ -22,6 +22,34 @@ triggers; by default the expert drives and the geometric milestone gate is used)
 development-split worlds that training, ``brain-vpa-calibrate``'s held-out set and the test
 worlds do not use. The gate is calibrated on the same closed loop it runs in, holds and
 replans around blockers included, not on interrupt-free replays.
+
+The same flights calibrate two more thresholds (Milestone 13):
+
+* ``tau`` of the milestone gate (Lemma 1) on the run-time goal route: the goals the cortex
+  composed (``P_down``, its support fallback, or the oracle with ``--goal oracle``) and the
+  gate's latent distance ``||z_t - z_g^(m)||`` at every decision with a milestone. The decisions
+  farther than ``tolerance_m`` from their milestone's waypoint are the states outside the
+  physical tolerance ball; ``tau`` is the ``k``-th smallest of their ``n`` distances with
+  ``k = floor(eps (n + 1))``, so a new exchangeable such decision passes the latent term with
+  probability at most ``k / (n + 1) <= eps`` (the certified false-pass level, per decision).
+  The arrival power is the share of decisions within ``arrival_m`` of the waypoint whose
+  distance is below ``tau``: how often the latent term holds where the milestone is reached.
+  The geometric gate of the flights moves the pointer, so ``tau`` does not shape its own data.
+  A flight asks the gate hundreds of times per milestone, and the gate fires after ``n_dw``
+  consecutive passes, so a per-decision level says little about a milestone: the same order
+  statistic is also taken over milestone segments (one per milestone of a packet), of each
+  segment's smallest maximum over ``n_dw`` consecutive distances that end outside the ball.
+  A new exchangeable segment then fires falsely with probability at most ``segment_k /
+  (segments + 1) <= eps``. ``tau`` is the smaller of the two thresholds, so both hold.
+* ``kappa_stale`` of Eq. (37): ``D_stale`` of every goal packet the D-bus judged is a draw of
+  the staleness of an in-distribution plan; ``kappa_stale`` is the ``ceil((n + 1)(1 - alpha))``-th
+  smallest of the ``n`` draws, so the D-bus refuses a plan of an exchangeable flight as stale
+  with probability at most ``1 - rank / (n + 1) <= alpha``. The draws include plans made in
+  motion, so the bound says nothing about what Eq. (37) still refuses: the calibration holds
+  ``kappa_stale`` against ``D_stale`` between frames of different held-out worlds
+  (``brain-vpa-calibrate``'s ``stale_reference``). At or above their 5 % quantile a stale
+  snapshot is no longer distinguishable from another world's, and the value is reported but
+  not written (``force_kappa_stale`` writes it).
 """
 
 from __future__ import annotations
@@ -39,16 +67,25 @@ import numpy.typing as npt
 import yaml
 
 from ..app.calibration import CALIBRATION_BANKS, CALIBRATION_YAML
+from ..basal_ganglia.milestone_fsm import conformal_threshold
 from ..config import StackConfig
+from ..embodiments.rendering import RENDERER_VERSION
 from ..training.calibrate import conformal_minimum
 from .runner import EvalConfig, run_paired
 
 __all__ = [
+    "ARRIVAL_M",
     "DEFAULT_FLIGHTS",
     "DEFAULT_SEED_BASE",
     "SHADOW_ARM",
+    "TOLERANCE_M",
+    "GateCalibration",
+    "StaleCalibration",
     "WakeCalibration",
     "calibrate_wake",
+    "debounced_minima",
+    "gate_threshold",
+    "stale_threshold",
     "wake_threshold",
     "write_wake_calibration",
 ]
@@ -62,6 +99,366 @@ SHADOW_ARM = "A1.surprise"
 DEFAULT_SEED_BASE = 600_000
 #: 50 flights put theta_0 above the 49th smallest statistic: level 2/51 = 0.039 at 0.05.
 DEFAULT_FLIGHTS = 50
+#: Physical tolerance ball of Lemma 1 [m]: farther from the waypoint, a milestone must not pass.
+TOLERANCE_M = 1.0
+#: Arrival radius [m] (the geometric gate's): this close, the milestone should pass.
+ARRIVAL_M = 0.5
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class GateCalibration:
+    """``tau`` of the milestone gate from held-out flights (module docstring).
+
+    Attributes:
+        tau: the calibrated threshold, ``min(tau_decision, tau_segment)``, or ``None`` when
+            no positive one follows (too few decisions or segments, or a distance of zero).
+        eps: target false-pass level of both certificates.
+        k, n, level: per decision (Lemma 1): the order statistic, the decisions outside the
+            ball and the certified level ``k / (n + 1)``; tau_decision: that threshold.
+        n_dw: the gate's debounce [decisions].
+        segment_k, segments, segment_level: per milestone segment: the order statistic, the
+            segments flown and the certified level ``segment_k / (segments + 1)`` of a
+            debounced false pass; tau_segment: that threshold.
+        decision_pass_rate: share of decisions outside the ball below ``tau``.
+        tolerance_m, arrival_m: radii of the ball and of arrival [m].
+        arrivals, arrival_power: decisions within ``arrival_m`` and the share of them whose
+            distance is below ``tau``.
+        arrival_segments, segment_arrival_power: segments with ``n_dw`` consecutive decisions
+            ending within ``arrival_m``, and the share of them in which the debounced latent
+            term holds there.
+        route: the goal route the flights composed (``projected`` or ``oracle``).
+        tau_before: the threshold the calibration directory held before (filled in by
+            :func:`write_wake_calibration`).
+        quantiles: of the distances outside the ball and at arrival.
+        warnings: why no threshold was written.
+    """
+
+    tau: float | None
+    eps: float
+    k: int
+    n: int
+    level: float
+    tolerance_m: float
+    arrival_m: float
+    arrivals: int
+    arrival_power: float
+    route: str
+    tau_before: float | None = None
+    quantiles: dict[str, dict[str, float]] = field(default_factory=dict)
+    warnings: tuple[str, ...] = ()
+    tau_decision: float | None = None
+    n_dw: int = 1
+    segments: int = 0
+    segment_k: int = 0
+    segment_level: float = math.nan
+    tau_segment: float | None = None
+    decision_pass_rate: float = math.nan
+    arrival_segments: int = 0
+    segment_arrival_power: float = math.nan
+
+    def summary(self) -> dict[str, Any]:
+        """The ``gate`` block of ``summary.json`` (``None`` for undefined values)."""
+        return {
+            "tau": self.tau,
+            "eps": self.eps,
+            "n_dw": self.n_dw,
+            "segments": self.segments,
+            "segment_k": self.segment_k,
+            "segment_level": _finite(self.segment_level),
+            "tau_segment": self.tau_segment,
+            "k": self.k,
+            "decisions_outside": self.n,
+            "level": _finite(self.level),
+            "tau_decision": self.tau_decision,
+            "decision_pass_rate": _finite(self.decision_pass_rate),
+            "tolerance_m": self.tolerance_m,
+            "arrival_m": self.arrival_m,
+            "decisions_at_arrival": self.arrivals,
+            "arrival_power": _finite(self.arrival_power),
+            "arrival_segments": self.arrival_segments,
+            "segment_arrival_power": _finite(self.segment_arrival_power),
+            "route": self.route,
+            "tau_before": self.tau_before,
+            "quantiles": self.quantiles,
+            "warnings": list(self.warnings),
+        }
+
+
+def _finite(value: float) -> float | None:
+    """``value``, or ``None`` when it is not finite (JSON has no NaN)."""
+    return value if math.isfinite(value) else None
+
+
+def debounced_minima(
+    scores: npt.ArrayLike, ends: npt.ArrayLike, segments: npt.ArrayLike, n_dw: int
+) -> F64:
+    """Per segment, the smallest maximum of ``n_dw`` consecutive ``scores`` over the windows
+    that end at a decision where ``ends`` holds (``+inf`` without such a window): the gate's
+    debounced latent term passes there at a threshold ``tau`` iff the minimum is below
+    ``tau``. ``segments`` numbers consecutive runs of decisions (one entry per decision)."""
+    score = np.asarray(scores, dtype=np.float64).reshape(-1)
+    end = np.asarray(ends, dtype=np.bool_).reshape(-1)
+    segment = np.asarray(segments).reshape(-1)
+    if not score.shape == end.shape == segment.shape:
+        raise ValueError("one end flag and one segment per score")
+    if n_dw < 1:
+        raise ValueError("n_dw must be >= 1")
+    if not score.size:
+        return np.zeros(0, dtype=np.float64)
+    starts = np.flatnonzero(np.concatenate([[True], segment[1:] != segment[:-1]]))
+    stops = np.append(starts[1:], score.shape[0])
+    out = np.full(starts.shape[0], np.inf, dtype=np.float64)
+    for index, (a, b) in enumerate(zip(starts, stops, strict=True)):
+        if b - a < n_dw:
+            continue
+        window = np.lib.stride_tricks.sliding_window_view(score[a:b], n_dw).max(axis=1)
+        valid = end[a + n_dw - 1 : b]
+        if valid.any():
+            out[index] = float(window[valid].min())
+    return out
+
+
+def gate_threshold(
+    scores: npt.ArrayLike,
+    offsets: npt.ArrayLike,
+    *,
+    segments: npt.ArrayLike | None = None,
+    n_dw: int = 1,
+    eps: float = 0.05,
+    tolerance_m: float = TOLERANCE_M,
+    arrival_m: float = ARRIVAL_M,
+    route: str = "projected",
+    tau_before: float | None = None,
+) -> GateCalibration:
+    """``tau`` from per-decision latent distances ``scores``, horizontal distances to the
+    waypoint ``offsets`` [m] and milestone ``segments`` (module docstring).
+
+    Two split-conformal certificates at level ``eps``, both over draws outside the tolerance
+    ball: per decision (Lemma 1: the ``k``-th smallest distance, ``k = floor(eps (n + 1))``)
+    and per milestone segment (the same order statistic over the segments' debounced minima,
+    :func:`debounced_minima` with windows ending outside the ball). ``tau`` is the smaller
+    threshold, so both hold. Without ``segments`` only the per-decision certificate is made.
+    """
+    if not 0.0 < eps < 1.0 or not 0.0 < arrival_m <= tolerance_m:
+        raise ValueError("need 0 < eps < 1 and 0 < arrival_m <= tolerance_m")
+    score = np.asarray(scores, dtype=np.float64).reshape(-1)
+    offset = np.asarray(offsets, dtype=np.float64).reshape(-1)
+    if score.shape != offset.shape:
+        raise ValueError("one waypoint distance per latent distance")
+    segment = (
+        np.arange(score.shape[0], dtype=np.int64)
+        if segments is None
+        else np.asarray(segments, dtype=np.int64).reshape(-1)
+    )
+    if segment.shape != score.shape:
+        raise ValueError("one segment per latent distance")
+    debounce = 1 if segments is None else n_dw
+    outside = np.sort(score[offset > tolerance_m])
+    arrival = score[offset <= arrival_m]
+    n = int(outside.shape[0])
+    k = math.floor(eps * (n + 1) + 1e-12)
+    warnings: list[str] = []
+    tau_decision: float | None = None
+    try:
+        tau_decision = conformal_threshold(outside, eps)
+    except ValueError:
+        warnings.append(
+            f"tau: {n} decisions outside the {tolerance_m:g} m ball, fewer than the "
+            f"{math.ceil(1.0 / eps) - 1} eps = {eps} needs; no threshold written"
+        )
+    # Per segment: a debounced pass outside the ball, at most segment_level of the time.
+    n_segments = segment_k = 0
+    tau_segment: float | None = None
+    if segments is not None:
+        minima = np.sort(debounced_minima(score, offset > tolerance_m, segment, debounce))
+        n_segments = int(minima.shape[0])
+        segment_k = math.floor(eps * (n_segments + 1) + 1e-12)
+        if segment_k >= 1:
+            # +inf: fewer than segment_k segments could pass outside at any threshold.
+            tau_segment = float(minima[segment_k - 1])
+        else:
+            warnings.append(
+                f"tau: {n_segments} milestone segments, fewer than the "
+                f"{math.ceil(1.0 / eps) - 1} eps = {eps} needs to certify a debounced false "
+                "pass"
+            )
+    candidates = [t for t in (tau_decision, tau_segment) if t is not None and math.isfinite(t)]
+    tau = min(candidates) if candidates and tau_decision is not None else None
+    if tau is not None and not tau > 0.0:
+        warnings.append(
+            "tau: the latent distance that bounds the false passes is zero (frames identical "
+            "to their goal); no threshold written"
+        )
+        tau = None
+    # The gate holds strictly below tau (M1), as Lemma 1 assumes.
+    power = float(np.mean(arrival < tau)) if tau is not None and arrival.size else math.nan
+    reached = (
+        debounced_minima(score, offset <= arrival_m, segment, debounce)
+        if segments is not None
+        else np.zeros(0, dtype=np.float64)
+    )
+    reached = reached[np.isfinite(reached)]
+    segment_power = float(np.mean(reached < tau)) if tau is not None and reached.size else math.nan
+
+    def quantiles(values: F64) -> dict[str, float]:
+        return {q: float(np.quantile(values, float(q))) for q in ("0.05", "0.5", "0.95")}
+
+    return GateCalibration(
+        tau=tau,
+        eps=eps,
+        k=k,
+        n=n,
+        level=k / (n + 1) if k >= 1 else math.nan,
+        tolerance_m=tolerance_m,
+        arrival_m=arrival_m,
+        arrivals=int(arrival.shape[0]),
+        arrival_power=power,
+        route=route,
+        tau_before=tau_before,
+        quantiles={
+            name: quantiles(values)
+            for name, values in (("outside", outside), ("arrival", arrival))
+            if values.size
+        },
+        warnings=tuple(warnings),
+        tau_decision=tau_decision,
+        n_dw=debounce,
+        segments=n_segments,
+        segment_k=segment_k,
+        segment_level=segment_k / (n_segments + 1) if segment_k >= 1 else math.nan,
+        tau_segment=tau_segment if tau_segment is None or math.isfinite(tau_segment) else None,
+        decision_pass_rate=float(np.mean(outside < tau)) if tau is not None and n else math.nan,
+        arrival_segments=int(reached.shape[0]),
+        segment_arrival_power=segment_power,
+    )
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class StaleCalibration:
+    """``kappa_stale`` from held-out flights (module docstring).
+
+    Attributes:
+        kappa: the calibrated threshold (``None`` with fewer judged packets than ``alpha``
+            needs: the calibration keeps its value).
+        alpha: target refusal level; n, rank, level: the draws, the order statistic and the
+            certified level ``1 - rank / (n + 1)`` (with too few draws, that of their
+            largest, ``1 / (n + 1)``, which is not written).
+        kappa_before: the threshold the flights ran with; refused_before, refused_after: the
+            draws above it and above ``kappa``.
+        quantiles: of the draws.
+        warnings: too few draws for ``alpha``; a ``kappa`` that admits unrelated places.
+        unrelated: quantiles of ``D_stale`` between held-out worlds (``stale_reference``);
+            admits_unrelated: ``kappa`` reaches their 5 % quantile; written: ``kappa`` went
+            into ``calibration.yaml`` (filled in by :func:`write_wake_calibration`).
+    """
+
+    kappa: float | None
+    alpha: float
+    n: int
+    rank: int
+    level: float
+    kappa_before: float
+    refused_before: int
+    refused_after: int
+    quantiles: dict[str, float] = field(default_factory=dict)
+    warnings: tuple[str, ...] = ()
+    unrelated: dict[str, float] = field(default_factory=dict)
+    admits_unrelated: bool = False
+    written: bool = True
+
+    def summary(self) -> dict[str, Any]:
+        """The ``stale`` block of ``summary.json``."""
+        return {
+            "kappa_stale": self.kappa,
+            "alpha": self.alpha,
+            "packets": self.n,
+            "rank": self.rank,
+            "level": _finite(self.level),
+            "kappa_stale_before": self.kappa_before,
+            "refused_before": self.refused_before,
+            "refused_after": self.refused_after,
+            "quantiles": self.quantiles,
+            "unrelated": self.unrelated,
+            "admits_unrelated": self.admits_unrelated,
+            "written": self.written and self.kappa is not None,
+            "warnings": list(self.warnings),
+        }
+
+    def against(self, reference: dict[str, Any] | None, *, force: bool = False) -> StaleCalibration:
+        """This calibration held against ``stale_reference`` of ``brain-vpa-calibrate``. When
+        ``kappa`` reaches the 5 % quantile of ``D_stale`` between held-out worlds, Eq. (37)
+        would admit one in twenty snapshots of another world: the calibration says so and is
+        not written (``admits_unrelated``), unless ``force``."""
+        if not reference or self.kappa is None:
+            return self
+        quantiles = {str(q): float(v) for q, v in dict(reference["unrelated_quantiles"]).items()}
+        warnings = list(self.warnings)
+        floor = quantiles.get("0.05")
+        admits = floor is not None and self.kappa >= floor
+        if admits:
+            warnings.append(
+                f"kappa_stale = {self.kappa:.4g} reaches the 5 % quantile of D_stale between "
+                f"held-out worlds ({floor:.4g}): Eq. (37) would no longer tell a stale snapshot "
+                "from another world's. "
+                + (
+                    "Written as asked (--force-kappa-stale)."
+                    if force
+                    else f"Not written: kappa_stale stays {self.kappa_before:g} "
+                    "(--force-kappa-stale writes it)."
+                )
+            )
+        return dataclasses.replace(
+            self,
+            unrelated=quantiles,
+            warnings=tuple(warnings),
+            admits_unrelated=admits,
+            written=self.kappa is not None and (force or not admits),
+        )
+
+
+def stale_threshold(
+    d_stale: npt.ArrayLike, *, alpha: float = 0.05, kappa_before: float
+) -> StaleCalibration:
+    """Split-conformal ``kappa_stale`` from ``D_stale`` of judged packets (module docstring)."""
+    if not 0.0 < alpha < 1.0:
+        raise ValueError("alpha must lie in (0, 1)")
+    values = np.sort(np.asarray(d_stale, dtype=np.float64).reshape(-1))
+    n = int(values.shape[0])
+    warnings: list[str] = []
+    if n == 0:
+        return StaleCalibration(
+            None, alpha, 0, 0, math.nan, kappa_before, 0, 0, {}, ("kappa_stale: no judged packet",)
+        )
+    rank = math.ceil((n + 1) * (1.0 - alpha))
+    kappa: float | None = None
+    if rank > n:
+        # Their largest draw would bound the refusals by 1/(n+1) only, and a handful of
+        # packets judged at rest would refuse every plan made in motion: keep the old value.
+        rank = n
+        warnings.append(
+            f"kappa_stale: {n} judged packets bound the stale refusals by 1/(n+1) = "
+            f"{1.0 / (n + 1):.3f} at best, above alpha = {alpha}; no threshold written "
+            f"(kappa_stale stays {kappa_before:g}). Judge at least {conformal_minimum(alpha)} "
+            "packets (more flights)."
+        )
+    else:
+        # The D-bus refuses above kappa (D_stale <= kappa passes, Eq. 37) and compares
+        # squares: a relative margin of 1e-9 keeps the order statistic itself admitted
+        # whatever the rounding, and only shrinks the refusal region the level bounds.
+        kappa = max(float(values[rank - 1]) * (1.0 + 1e-9), 1e-6)
+    level = 1.0 - rank / (n + 1)
+    return StaleCalibration(
+        kappa=kappa,
+        alpha=alpha,
+        n=n,
+        rank=rank,
+        level=level,
+        kappa_before=kappa_before,
+        refused_before=int((values > kappa_before).sum()),
+        refused_after=int((values > (kappa_before if kappa is None else kappa)).sum()),
+        quantiles={q: float(np.quantile(values, float(q))) for q in ("0.5", "0.9", "0.99", "1.0")},
+        warnings=tuple(warnings),
+    )
 
 
 def wake_threshold(statistics: npt.ArrayLike, alpha: float) -> tuple[float, int, float, list[str]]:
@@ -123,6 +520,9 @@ class WakeCalibration:
         outcomes: H7 outcomes of the flights.
         execution: workers, threads and wall time of the flights.
         warnings: too few flights for ``alpha``.
+        renderer: renderer of the flights' worlds (``scenario.renderer``).
+        gate, stale: ``tau`` and ``kappa_stale`` from the same flights (Milestone 13), or
+            ``None`` when not asked for.
     """
 
     theta0: float
@@ -138,6 +538,9 @@ class WakeCalibration:
     outcomes: dict[str, int] = field(default_factory=dict)
     execution: dict[str, Any] = field(default_factory=dict)
     warnings: tuple[str, ...] = ()
+    renderer: int = RENDERER_VERSION
+    gate: GateCalibration | None = None
+    stale: StaleCalibration | None = None
 
     def summary(self) -> dict[str, Any]:
         """The ``wake`` block of ``summary.json`` (JSON-ready)."""
@@ -161,6 +564,7 @@ class WakeCalibration:
             "outcomes": dict(self.outcomes),
             "execution": dict(self.execution),
             "warnings": list(self.warnings),
+            "renderer": self.renderer,
         }
 
 
@@ -172,12 +576,18 @@ def calibrate_wake(
     workers: int = 1,
     threads: int | None = None,
     progress: Callable[[str], None] | None = None,
+    tau_eps: float | None = 0.05,
+    tolerance_m: float = TOLERANCE_M,
+    arrival_m: float = ARRIVAL_M,
+    stale_alpha: float | None = 0.05,
 ) -> WakeCalibration:
     """Fly ``cfg.episodes`` missions of ``cfg`` (its split and seeds) with the LC-NE gate
-    recording only, and calibrate ``theta_0`` from their statistics.
+    recording only, and calibrate ``theta_0`` from their statistics, ``tau`` (``tau_eps``) and
+    ``kappa_stale`` (``stale_alpha``) from their decisions and judged packets (``None`` skips
+    either).
 
     ``cfg`` is an evaluation configuration (policy, checkpoint, calibration, bootstrap gate,
-    stop-then-snapshot); its arms are replaced by :data:`SHADOW_ARM`.
+    stop-then-snapshot, goal route); its arms are replaced by :data:`SHADOW_ARM`.
     """
     shadow = dataclasses.replace(
         cfg,
@@ -198,6 +608,30 @@ def calibrate_wake(
     outcomes: dict[str, int] = {}
     for e in episodes:
         outcomes[e.outcome] = outcomes.get(e.outcome, 0) + 1
+    flat = result.stack[SHADOW_ARM]
+    gate = None
+    if tau_eps is not None:
+        # Segment numbers are per flight: offset them so that no two flights share one.
+        offsets = np.cumsum([0] + [int(e.goal_segments.max(initial=-1)) + 1 for e in episodes])
+        gate = gate_threshold(
+            np.concatenate([e.goal_scores for e in episodes]),
+            np.concatenate([e.goal_offsets for e in episodes]),
+            segments=np.concatenate(
+                [e.goal_segments + o for e, o in zip(episodes, offsets, strict=False)]
+            ),
+            n_dw=int(flat["fast.n_dw"]),
+            eps=tau_eps,
+            tolerance_m=tolerance_m,
+            arrival_m=arrival_m,
+            route=str(dict(cfg.runtime).get("goal", "projected")),
+        )
+    stale = None
+    if stale_alpha is not None:
+        stale = stale_threshold(
+            np.concatenate([e.stale_checks for e in episodes]),
+            alpha=stale_alpha,
+            kappa_before=float(flat["bus.kappa_stale"]),
+        )
     return WakeCalibration(
         theta0=theta0,
         statistics=statistics,
@@ -212,13 +646,22 @@ def calibrate_wake(
         outcomes=dict(sorted(outcomes.items())),
         execution=dict(result.execution),
         warnings=tuple(warnings),
+        renderer=cfg.scenario.renderer,
+        gate=gate,
+        stale=stale,
     )
 
 
-def write_wake_calibration(directory: str | Path, wake: WakeCalibration) -> dict[str, Any]:
+def write_wake_calibration(
+    directory: str | Path, wake: WakeCalibration, *, force_kappa_stale: bool = False
+) -> dict[str, Any]:
     """Add the calibration to a directory written by ``brain-vpa-calibrate``: ``lcne.theta0`` in
     ``calibration.yaml`` (other keys kept), the statistics in ``calibration.npz`` (if present)
-    and a ``wake`` block in ``summary.json``. Returns that block."""
+    and a ``wake`` block in ``summary.json``; with the flights' ``tau`` and ``kappa_stale``,
+    ``fast.gate_threshold`` and ``bus.kappa_stale`` (when certified) and the ``gate`` and
+    ``stale`` blocks (``kappa_stale`` held against the calibration's ``stale_reference`` and
+    not written when it would admit unrelated places, unless ``force_kappa_stale``). Returns
+    the ``wake`` block."""
     root = Path(directory)
     yaml_path = root / CALIBRATION_YAML
     if not yaml_path.is_file():
@@ -227,6 +670,23 @@ def write_wake_calibration(directory: str | Path, wake: WakeCalibration) -> dict
     if not isinstance(data, dict):
         raise ValueError(f"{yaml_path}: expected a mapping of configuration sections")
     data["lcne"] = {**dict(data.get("lcne") or {}), "theta0": float(wake.theta0)}
+    gate = wake.gate
+    summary_path = root / "summary.json"
+    summary: dict[str, Any] = {}
+    if summary_path.is_file():
+        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    stale = (
+        wake.stale.against(summary.get("stale_reference"), force=force_kappa_stale)
+        if wake.stale
+        else None
+    )
+    if gate is not None:
+        previous = dict(data.get("fast") or {}).get("gate_threshold")
+        gate = dataclasses.replace(gate, tau_before=None if previous is None else float(previous))
+    if wake.gate is not None and wake.gate.tau is not None:
+        data["fast"] = {**dict(data.get("fast") or {}), "gate_threshold": float(wake.gate.tau)}
+    if stale is not None and stale.kappa is not None and stale.written:
+        data["bus"] = {**dict(data.get("bus") or {}), "kappa_stale": float(stale.kappa)}
     yaml_path.write_text(yaml.safe_dump(data, sort_keys=True), encoding="utf-8")
     banks_path = root / CALIBRATION_BANKS
     if banks_path.is_file():
@@ -242,10 +702,14 @@ def write_wake_calibration(directory: str | Path, wake: WakeCalibration) -> dict
         )
         np.savez(banks_path, **arrays)
     block = wake.summary()
-    summary_path = root / "summary.json"
-    summary: dict[str, Any] = {}
-    if summary_path.is_file():
-        summary = json.loads(summary_path.read_text(encoding="utf-8"))
     summary["wake"] = block
+    if gate is not None:
+        summary["gate"] = gate.summary()
+    if stale is not None:
+        summary["stale"] = stale.summary()
+    # A calibration that recorded no renderer now has one: the flights' (a recorded one
+    # already matches it; the flights refuse another).
+    if summary.get("renderer") is None:
+        summary["renderer"] = wake.renderer
     summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     return block

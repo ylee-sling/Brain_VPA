@@ -20,7 +20,7 @@ import torch
 
 from ..amygdala.attenuation import attenuate
 from ..amygdala.shield import BarrierShield, MonitorShield
-from ..association.composer import GoalComposer
+from ..association.composer import GoalComposer, GoalOracle
 from ..association.projectors import BodyBearing, GoalProjector, LatentSupport
 from ..basal_ganglia.escalation import RuleEngine, StopLine
 from ..brainstem.executor import Executor
@@ -397,12 +397,23 @@ def cortex_service(
     projector: GoalProjector | None = None,
     support: LatentSupport | None = None,
     traces: SpscRing[CorticalTrace] | None = None,
+    oracle: GoalOracle | None = None,
 ) -> CortexService:
-    """Cortex-side endpoint of the D-bus and the I-bus for this stack."""
+    """Cortex-side endpoint of the D-bus and the I-bus for this stack.
+
+    ``P_down`` is ``projector``, else the one the models carry (trained by
+    ``brain-vpa-train-pdown``), else an untrained one (it proposes the snapshot latent). Its
+    waypoint-aware code uses the embodiment's goal feature. ``oracle`` replaces it by goal
+    latents from the simulator (Milestone 13 diagnostic arm).
+    """
     spec = stack.spec
-    p_down = projector if projector is not None else GoalProjector(spec.d_text, spec.d_latent)
+    p_down = projector if projector is not None else stack.models.goal_projector
+    if p_down is None:
+        p_down = GoalProjector(spec.d_text, spec.d_latent, d_goal=spec.d_goal_feature)
     return CortexService(
-        GoalComposer(spec, p_down, support),
+        GoalComposer(
+            spec, p_down, support, goal_feature=stack.embodiment.goal_feature, oracle=oracle
+        ),
         stack.buses.d,
         stack.buses.i.subscribe("cortex"),
         instruction=instruction,
@@ -423,11 +434,18 @@ def attach_cortex(
     traces: SpscRing[CorticalTrace] | None = None,
     base_latency_us: int = 100_000,
     invocation: CortexInvocation | None = None,
+    oracle: GoalOracle | None = None,
 ) -> InlineCortexLink:
     """Attach an in-process cortex for lockstep runs (Stage S0); ``invocation`` selects when
-    it answers (ablation A1; default: every interrupt, at once)."""
+    it answers (ablation A1; default: every interrupt, at once). ``oracle``: see
+    :func:`cortex_service`."""
     service = cortex_service(
-        stack, instruction=instruction, projector=projector, support=support, traces=traces
+        stack,
+        instruction=instruction,
+        projector=projector,
+        support=support,
+        traces=traces,
+        oracle=oracle,
     )
     link = InlineCortexLink(
         service,

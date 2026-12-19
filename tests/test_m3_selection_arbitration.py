@@ -67,7 +67,7 @@ from brain_vpa.verification.source_scan import cross_region_imports, scan_fast_p
 
 FOREST = np.array([[4.0, 0.5], [6.0, -1.5], [3.0, -2.5], [7.5, 2.0], [-3.0, 3.0], [5.0, 4.0]])
 FAST_LADDER = LadderConfig(
-    t_det_us=200_000, n1=1, t1_us=200_000, n2=1, t2_us=200_000, n3=1, t3_us=600_000
+    t_det_us=200_000, n1=1, t1_us=200_000, n2=1, t2_us=200_000, n3=1, t3_us=600_000, t_settle_us=0
 )
 ENVELOPE = AllostaticEnvelope(
     energy_budget_j=2e4, theta_max_c=85.0, v_ref_mps=2.0, time_budget_us=60_000_000
@@ -277,7 +277,14 @@ def _run_ladder(
 
 def test_bounded_escalation_proposition_10() -> None:
     cfg = LadderConfig(
-        t_det_us=300_000, n1=2, t1_us=100_000, n2=3, t2_us=200_000, n3=2, t3_us=500_000
+        t_det_us=300_000,
+        n1=2,
+        t1_us=100_000,
+        n2=3,
+        t2_us=200_000,
+        n3=2,
+        t3_us=500_000,
+        t_settle_us=0,
     )
     assert cfg.t_esc_us == 300_000 + 200_000 + 600_000 + 1_000_000
     trace = _run_ladder(cfg, 10_000, until_us=cfg.t_esc_us + 50_000)
@@ -303,7 +310,9 @@ def test_bounded_escalation_proposition_10() -> None:
             if ladder.update(t, at_least=jump).level is Level.L4:
                 reached = t
         assert reached is not None and reached - cfg.t_esc_us < 90_000
-    skipping = LadderConfig(t_det_us=100_000, n1=0, t1_us=1, n2=0, t2_us=1, n3=1, t3_us=50_000)
+    skipping = LadderConfig(
+        t_det_us=100_000, n1=0, t1_us=1, n2=0, t2_us=1, n3=1, t3_us=50_000, t_settle_us=0
+    )
     assert (
         EscalationLadder(skipping, 0).update(100_000).level is Level.L3
     )  # empty levels are skipped
@@ -311,7 +320,14 @@ def test_bounded_escalation_proposition_10() -> None:
 
 def test_mission_bound_and_counter_reset_control() -> None:
     cfg = LadderConfig(
-        t_det_us=100_000, n1=1, t1_us=100_000, n2=1, t2_us=100_000, n3=1, t3_us=100_000
+        t_det_us=100_000,
+        n1=1,
+        t1_us=100_000,
+        n2=1,
+        t2_us=100_000,
+        n3=1,
+        t3_us=100_000,
+        t_settle_us=0,
     )
     m_max, d0, delta_p = 3, 2.0, 0.5
     budget = m_max * (1 + math.ceil(d0 / delta_p))  # progress events a mission can have
@@ -612,7 +628,8 @@ def test_cortical_replan_with_matching_epoch_resolves_the_interrupt(tiny_cfg: Mo
 
 
 def test_dwell_timeout_raises_dwell_instead_of_stalling(tiny_cfg: ModelConfig) -> None:
-    slow_ladder = LadderConfig(t_det_us=60_000_000)
+    # The raise at the timeout itself, so without stop-then-snapshot (on by default since M13).
+    slow_ladder = LadderConfig(t_det_us=60_000_000, t_settle_us=0)
     stack = _stack(tiny_cfg, ladder=slow_ladder)
     log = stack.buses.i.subscribe("hippocampus")
     far = _z_now(stack) + 100.0

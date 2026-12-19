@@ -557,7 +557,7 @@ def test_stage1_trainer_step_updates_only_what_it_should(
         )
         trainer = train_stage1_jepa.Stage1Trainer(spec, cfg, torch.device("cpu"))
         data = EpisodeSet(synthetic_episodes(spec, n_episodes=2, length=28, seed=0), spec, nu=5)
-        stream = data.batches(8, trainer.rng)
+        stream = data.batches(8, trainer.rng, pairs=cfg.training_pairs())
         before = {k: v.clone() for k, v in trainer.models.state_dict().items()}
         target_before = [p.clone() for p in trainer.target.parameters()]
         metrics = [trainer.step(next(stream)) for _ in range(2)]

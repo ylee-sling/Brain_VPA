@@ -27,10 +27,12 @@ import torch
 from torch.utils.data import DataLoader, Dataset
 
 from ..contracts.packets import InterfaceSpec
-from .data import Batch, Episode, EpisodeSet
+from .data import Batch, Episode, EpisodeSet, GoalFeatures, PairSampling
 from .shards import ShardCache
 
 __all__ = [
+    "LATER_STREAM",
+    "PAIR_STREAM",
     "SCALE_STREAM",
     "TRAIN_STREAM",
     "VALIDATION_STREAM",
@@ -49,6 +51,8 @@ TRAIN_STREAM = 1  # training batches
 VALIDATION_STREAM = 2  # the fixed validation batches
 SCALE_STREAM = 3  # batches of the K2 innovation-scale estimate (stage 2)
 VALIDATION_NOISE = 4  # noise of the validation losses (a fresh generator per pass)
+PAIR_STREAM = 5  # Eq. (30) partners: a fourth seed word after (seed, stream, k)
+LATER_STREAM = 6  # P_down's later decisions (Milestone 13): another fourth seed word
 
 
 class EpisodeSource:
@@ -148,7 +152,11 @@ def split_names(names: Sequence[str], fraction: float) -> tuple[tuple[str, ...],
 
 class StepBatches(Dataset[Batch]):
     """Batch ``k`` = ``batch_size`` usable steps drawn uniformly by the generator seeded with
-    ``(seed, stream, k)``.
+    ``(seed, stream, k)``; with ``pairs``, their Eq. (30) partners are drawn by the generator
+    seeded with ``(seed, stream, k, PAIR_STREAM)``, so the steps are those of a batch without
+    partners; with ``later_goal``, ``P_down``'s later decisions by the generator seeded with
+    ``(seed, stream, k, LATER_STREAM)``. ``goal_features`` (the embodiment's vectorised goal
+    feature) rebuilds run-time goal routes from recorded poses (:mod:`.data`).
 
     The episode set is built lazily in each process that indexes the object and is not
     pickled, so the object travels cheaply to data-loader workers (memory maps reopen there).
@@ -164,18 +172,28 @@ class StepBatches(Dataset[Batch]):
         seed: int,
         stream: int,
         raw_views: bool = True,
+        pairs: PairSampling | None = None,
+        goal_route: bool = False,
+        later_goal: bool = False,
+        goal_features: GoalFeatures | None = None,
     ) -> None:
         if seed < 0 or batch_size < 1:
             raise ValueError("need a non-negative seed and a positive batch size")
         self.source, self.spec, self.nu = source, spec, nu
         self.batch_size, self.seed, self.stream = batch_size, seed, stream
         self.raw_views = raw_views
+        self.pairs = pairs
+        self.goal_route = goal_route
+        self.later_goal = later_goal
+        self.goal_features = goal_features
         self._set: EpisodeSet | None = None
 
     @property
     def episode_set(self) -> EpisodeSet:
         if self._set is None:
-            self._set = EpisodeSet(self.source.episodes(), self.spec, nu=self.nu)
+            self._set = EpisodeSet(
+                self.source.episodes(), self.spec, nu=self.nu, goal_features=self.goal_features
+            )
         return self._set
 
     @property
@@ -188,7 +206,19 @@ class StepBatches(Dataset[Batch]):
         return rng.integers(0, self.usable_steps, size=self.batch_size, dtype=np.int64)
 
     def __getitem__(self, k: int) -> Batch:
-        return self.episode_set.batch(self.picks(int(k)), raw_views=self.raw_views)
+        pair_rng = later_rng = None
+        if self.pairs is not None:
+            pair_rng = np.random.default_rng([self.seed, self.stream, int(k), PAIR_STREAM])
+        if self.later_goal:
+            later_rng = np.random.default_rng([self.seed, self.stream, int(k), LATER_STREAM])
+        return self.episode_set.batch(
+            self.picks(int(k)),
+            raw_views=self.raw_views,
+            pairs=self.pairs,
+            pair_rng=pair_rng,
+            goal_route=self.goal_route,
+            later_rng=later_rng,
+        )
 
     def __getstate__(self) -> dict[str, Any]:
         state = dict(self.__dict__)

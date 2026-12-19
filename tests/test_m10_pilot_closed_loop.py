@@ -522,7 +522,10 @@ def test_stage1_measures_r_y_once_and_keeps_it_across_a_resume(
     r_y = trainer.prepare_bilipschitz(data)
     states = [e.task_state for e in data.episodes]
     assert r_y is not None and r_y == pytest.approx(task_distance_scale(states))
-    batch = data.batch(rng_for(102).integers(0, len(data), size=16))
+    pairs = Stage1Config().training_pairs()
+    batch = data.batch(
+        rng_for(102).integers(0, len(data), size=16), pairs=pairs, pair_rng=rng_for(103)
+    )
     trainer.step(batch)
     continued = Stage1Trainer(spec, Stage1Config(model=tiny_cfg), device)
     continued.load_training_state(trainer.training_state())

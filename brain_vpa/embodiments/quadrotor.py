@@ -6,9 +6,10 @@
 maps the optional goal features of a goal packet into the vehicle frame. ``MockQuadrotor`` is a
 kinematic stand-in for PX4 SITL with the delay model of Proposition 4: commanded velocity
 passes through a dead time and a first-order lag (0.24 s and 0.5 s are the values Aero-VPA
-identified for its simulated vehicle). It renders a procedural RGB-D frame by casting one
-horizontal ray per image column against cylindrical obstacles. It exists to exercise the
-closed loop; it is not a flight simulator.
+identified for its simulated vehicle). It renders a procedural RGB-D frame of a world of
+cylinders on a textured ground (:class:`~brain_vpa.embodiments.rendering.SceneRenderer`,
+renderer 2 since Milestone 13). It exists to exercise the closed loop; it is not a flight
+simulator.
 """
 
 from __future__ import annotations
@@ -24,7 +25,7 @@ import numpy.typing as npt
 from ..contracts.packets import InterfaceSpec
 from ..contracts.world import F64, Observation, Pose, ShieldObservation
 from ..numerics import rot_z, wrap_angle
-from .rendering import depth_columns, render_views, surface_points
+from .rendering import RENDERER_VERSION, RENDERERS, SceneRenderer, surface_points
 
 __all__ = [
     "Embodiment",
@@ -33,9 +34,39 @@ __all__ = [
     "PassthroughEmbodiment",
     "Plant",
     "QuadrotorEmbodiment",
+    "planar_goal_features",
 ]
 
 F32 = npt.NDArray[np.float32]
+
+
+def planar_goal_features(pose: npt.ArrayLike, waypoint: npt.ArrayLike) -> F32:
+    """:meth:`QuadrotorEmbodiment.goal_feature` of many rows at once (training, Milestone 13).
+
+    Args:
+        pose: vehicle poses ``(x, y, z, yaw)`` [m, m, m, rad] in the odometry frame, ``(N, 4)``.
+        waypoint: waypoints ``(x, y, z, yaw)``, ``(N, 4)``; a row that is not finite has no
+            waypoint and gives zeros, as ``goal_feature(pose, None)`` does.
+
+    Returns:
+        ``(N, 4)`` float32: the waypoint's offset in the vehicle's yaw frame and its yaw
+        relative to the vehicle's, wrapped to ``[-pi, pi)`` (equal to ``goal_feature`` row by
+        row up to rounding).
+    """
+    p = np.asarray(pose, dtype=np.float64)
+    w = np.asarray(waypoint, dtype=np.float64)
+    if p.ndim != 2 or p.shape[1] != 4 or w.shape != p.shape:
+        raise ValueError(f"need (N, 4) poses and waypoints, got {p.shape} and {w.shape}")
+    out = np.zeros(p.shape, dtype=np.float64)
+    valid = np.isfinite(w).all(axis=1)
+    yaw = p[valid, 3]
+    cos, sin = np.cos(yaw), np.sin(yaw)
+    dx, dy, dz = (w[valid, :3] - p[valid, :3]).T
+    out[valid, 0] = cos * dx + sin * dy
+    out[valid, 1] = -sin * dx + cos * dy
+    out[valid, 2] = dz
+    out[valid, 3] = (w[valid, 3] - yaw + np.pi) % (2.0 * np.pi) - np.pi
+    return out.astype(np.float32)
 
 
 class Embodiment(Protocol):
@@ -145,6 +176,8 @@ class MockQuadConfig:
         fov_rad: horizontal field of view of the depth camera [rad].
         depth_range_m: depth range [m].
         altitude_m: flight altitude [m].
+        renderer: renderer version (2, or 1 for the column renderer of Milestones 1-12).
+        texture_seed: colours and textures of the world (renderer 2; one seed per world).
     """
 
     t_dead_us: int = 240_000
@@ -153,10 +186,17 @@ class MockQuadConfig:
     fov_rad: float = 1.5
     depth_range_m: float = 8.0
     altitude_m: float = 1.5
+    renderer: int = RENDERER_VERSION
+    texture_seed: int = 0
+
+    def __post_init__(self) -> None:
+        if self.renderer not in RENDERERS:
+            raise ValueError(f"renderer must be one of {RENDERERS}, got {self.renderer}")
 
 
 class MockQuadrotor:
-    """Kinematic quadrotor with dead time and lag, cylinders as obstacles, and a ray-cast camera."""
+    """Kinematic quadrotor with dead time and lag, cylinders as obstacles, and a procedural
+    RGB-D camera."""
 
     def __init__(
         self,
@@ -170,6 +210,15 @@ class MockQuadrotor:
         self._spec = spec
         self.cfg = cfg if cfg is not None else MockQuadConfig()
         self._obstacles = np.asarray(obstacles_xy, dtype=np.float64).reshape(-1, 2)
+        self._camera = SceneRenderer(
+            spec,
+            self._obstacles,
+            radius_m=self.cfg.obstacle_radius_m,
+            fov_rad=self.cfg.fov_rad,
+            depth_range_m=self.cfg.depth_range_m,
+            renderer=self.cfg.renderer,
+            texture_seed=self.cfg.texture_seed,
+        )
         self.position = np.array([start_xy[0], start_xy[1], self.cfg.altitude_m], dtype=np.float64)
         self.yaw = float(yaw_rad)
         self.velocity = np.zeros(3, dtype=np.float64)
@@ -229,16 +278,7 @@ class MockQuadrotor:
         """RGB-D frame ``(B_v, C, H, W)`` in ``[0, 1]`` and the raw state (goal and efference
         slots left at zero for the embodiment adapter)."""
         spec = self._spec
-        depth = depth_columns(
-            self.position,
-            self.yaw,
-            self._obstacles,
-            radius_m=self.cfg.obstacle_radius_m,
-            fov_rad=self.cfg.fov_rad,
-            depth_range_m=self.cfg.depth_range_m,
-            width=spec.obs_shape[2],
-        )
-        views = render_views(spec, depth / self.cfg.depth_range_m)
+        views = self._camera.render(self.position, self.yaw)
         state = np.zeros(spec.d_state, dtype=np.float32)
         if spec.d_state == 17:
             state[0:3] = rot_z(self.yaw).T @ self.velocity

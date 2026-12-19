@@ -26,6 +26,7 @@ scenario:                   # brain_vpa.eval.scenarios.ScenarioConfig
   waypoint_clearance_m: 1.2
   altitude_m: 1.5
   instruction: fly to the waypoints
+  renderer: 2               # camera: 2 textured (M13), 1 column renderer of M1-M12 checkpoints
 
 expert:                     # planning values for the mock and SITL vehicles
   k_p: 0.8                  # position gain [1/s]

@@ -43,7 +43,9 @@ from .data import DTYPES, OPTIONAL, REQUIRED, Episode
 __all__ = ["CACHE_DIR_NAME", "CachedEpisode", "ShardCache", "cached_episodes", "default_cache_dir"]
 
 FORMAT = "brain_vpa.shard_cache"
-VERSION = 1
+# 2 (Milestone 13): the run-time goal route fields (snapshot, pose, waypoint), which a cache
+# of version 1 dropped for its episodes; an older cache is rebuilt once.
+VERSION = 2
 MANIFEST = "manifest.json"
 CACHE_DIR_NAME = ".brain_vpa_cache"
 PER_EPISODE = frozenset({"c_text"})  # one row per episode instead of one per decision

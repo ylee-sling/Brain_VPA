@@ -38,18 +38,20 @@ brain_vpa/
   training/             L3  vicreg.py, losses.py, data.py, shards.py (memory-mapped episode
                             cache), loader.py (split, step-indexed batches, prefetching
                             loader), common.py (configs, resume, fit loop),
-                            train_stage1_jepa.py, train_stage2_flow.py, calibrate.py
+                            train_stage1_jepa.py, train_pdown.py (P_down, G1),
+                            train_stage2_flow.py, calibrate.py
   app/                  L4  assembly.py (composition root), calibration.py (one meaning of
                             --calibration), run_brain_vpa.py, run_px4_sitl.py,
                             consolidate.py, collect_dagger.py, run_eval.py, calibrate_wake.py
   eval/                 L4  stats.py, scenarios.py, registry.py (Table 6), missions.py,
                             runner.py (paired runner, worker processes), report.py,
                             recorder.py, dagger.py, baselines.py, wake.py (theta_0 of
-                            Eq. 27); probe.py and expert.py run inside the brainstem tick
+                            Eq. 27, tau of Lemma 1 and kappa_stale of Eq. 37 from held-out
+                            flights); probe.py and expert.py run inside the brainstem tick
   verification/         L4  source_scan.py, suites.py, report.py
 configs/                    quadrotor_px4_sitl.yaml, sitl_px4.yaml, train_stage1.yaml,
-                            train_stage2.yaml, consolidation.yaml, dagger.yaml,
-                            eval_ablations.yaml
+                            train_pdown.yaml, train_stage2.yaml, consolidation.yaml,
+                            dagger.yaml, eval_ablations.yaml
 scripts/                    run_px4_sitl.py, pilot.sh (the one-day GPU pilot)
 tests/                      one file per milestone, test_px4_adapter.py
 ```
@@ -146,8 +148,11 @@ of the D-bus.
 
 1. Thalamus encodes the views to `z_t` and scores novelty `o_t` (k-NN distance over the
    calibrated scale; NOVEL after five consecutive decisions above 1).
-2. A pending goal packet is validated and swapped in, or refused with a reason.
-3. The milestone gate (Eq. 28) advances the pointer; progress resets the ladder.
+2. A pending goal packet is validated and swapped in, or refused with a reason (staleness
+   against `kappa_stale`, calibrated on held-out flights).
+3. The milestone gate (Eq. 28) advances the pointer; progress resets the ladder. Its latent
+   term uses `tau`, calibrated on held-out flights on the run-time goal route (Lemma 1); the
+   geometric gate (random weights) and the combined gate add the waypoint precondition.
 4. The selector picks `u_t` under the mask; `P_omega` predicts `z_hat` and its dispersion,
    which the filter of Eq. (5) turns into `sigma_bar` (the statistic `sigma_lo` and
    `sigma_crit` are calibrated on); the solver integrates `K` Euler steps to a chunk (absolute
@@ -163,6 +168,21 @@ of the D-bus.
 
 Every brainstem tick, independently: time-index the chunks, cross-fade, attenuate, cap speed,
 apply the stop line, project through the shield, write the actuators.
+
+## The goal route
+
+The cortex answers a request (snapshot latent `z_snap`, the pose at the snapshot) with every
+remaining milestone. The composer projects each with `P_down(c_text, z_snap, g)`, where `g` is
+the milestone waypoint's goal feature at the snapshot pose (`Embodiment.goal_feature`), and
+replaces a goal outside the calibrated latent support by the nearest stored latent (G1,
+`goal_support: retrieval`). Later milestones of a packet are therefore projected from an older
+snapshot than their own segment. Training follows the same route: shards record each
+decision's snapshot frame, pose and waypoint, `brain-vpa-train-pdown` learns `P_down` on
+(instruction, current latent, later milestone latent) triples, and Stage 2 trains the selector
+on the goal the frozen `P_down` composes from each decision's recorded snapshot
+(`training.data.Episode.route_goals`). The calibration's support scale and the flight
+calibration of `tau` use the same goals. `P_down` lives in the model checkpoint next to the
+fast loop's state (not in its `state_dict` or memory budget) and is read by the composer only.
 
 ## Memory lifecycle
 

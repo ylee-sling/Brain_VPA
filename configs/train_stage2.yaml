@@ -36,3 +36,5 @@ fel_knots: 3
 fade_us: 10000
 ell_max_us: 45000
 scale_batches: 8            # batches used to estimate the K2 innovation scale
+goal_source: auto           # selector goal: pdown (the run-time P_down goal; M13), milestone
+                            # (hindsight frame), auto (pdown when --stage1 carries a P_down)

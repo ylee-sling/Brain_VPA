@@ -140,6 +140,39 @@ def _alarm_rates(episodes: Sequence[EpisodeMetrics], confidence: float) -> dict[
     return out
 
 
+def _settle(episodes: Sequence[EpisodeMetrics]) -> dict[str, Any]:
+    """Stop-then-snapshot waits pooled over the arm's flights: how many interrupts waited, the
+    median, 95th percentile and largest wait [ms], and how many waits ended at the bound."""
+    waits = np.array([w for e in episodes for w in e.settle_waits_ms], dtype=np.float64)
+    capped = sum(e.settle_capped for e in episodes)
+    return {
+        "n": int(waits.size),
+        "median_ms": float(np.median(waits)) if waits.size else math.nan,
+        "p95_ms": float(np.percentile(waits, 95)) if waits.size else math.nan,
+        "max_ms": float(waits.max()) if waits.size else math.nan,
+        "capped": capped,
+        "capped_share": capped / waits.size if waits.size else math.nan,
+    }
+
+
+def _goals(episodes: Sequence[EpisodeMetrics]) -> dict[str, Any]:
+    """Goal latents pooled over the arm's flights (Milestone 13): milestones composed, those
+    replaced by retrieval (the fallback rate, G1), gate firings and false passes (firings more
+    than ``false_pass_radius_m`` from the waypoint)."""
+    composed = sum(e.goals_composed for e in episodes)
+    retrieved = sum(e.goals_retrieved for e in episodes)
+    firings = sum(e.gate_firings for e in episodes)
+    false = sum(e.false_passes for e in episodes)
+    return {
+        "composed": composed,
+        "retrieved": retrieved,
+        "fallback_rate": retrieved / composed if composed else math.nan,
+        "gate_firings": firings,
+        "false_passes": false,
+        "false_pass_share": false / firings if firings else math.nan,
+    }
+
+
 def _summarize(episodes: Sequence[EpisodeMetrics], confidence: float) -> dict[str, Any]:
     out: dict[str, Any] = {"n": len(episodes)}
     out["outcomes"] = dict(Counter(e.outcome for e in episodes))
@@ -148,6 +181,8 @@ def _summarize(episodes: Sequence[EpisodeMetrics], confidence: float) -> dict[st
     out["interrupts_by_kind"] = {kind: kinds.get(kind, 0.0) for kind in _KINDS}
     out["interrupts_by_origin"] = _per_mission(episodes, "interrupts_by_origin")
     out["alarms"] = _alarm_rates(episodes, confidence)
+    out["settle"] = _settle(episodes)
+    out["goals"] = _goals(episodes)
     for name in BINARY_METRICS:
         k = sum(bool(getattr(e, name)) for e in episodes)
         ci = wilson_interval(k, len(episodes), confidence=confidence)
@@ -294,6 +329,21 @@ def _pct(entry: dict[str, Any]) -> str:
     return f"{100 * rate:.1f} [{100 * lo:.1f}, {100 * hi:.1f}]"
 
 
+def _pct_value(value: Any) -> str:
+    if value is None or (isinstance(value, float) and math.isnan(value)):
+        return "-"
+    return f"{100.0 * float(value):.0f} %"
+
+
+def _settle_cell(settle: dict[str, Any]) -> str:
+    if not settle["n"]:
+        return "- | -"
+    return (
+        f"{_num(settle['median_ms'], 4)} / {_num(settle['p95_ms'], 4)} | "
+        f"{settle['capped']}/{settle['n']}"
+    )
+
+
 def _num(value: Any, digits: int = 3) -> str:
     if value is None:
         return "-"
@@ -333,11 +383,14 @@ def to_markdown(report: dict[str, Any]) -> str:
         "Interrupts per mission by kind, and the share of flights each trigger alarmed at "
         "least once (Wilson intervals); gate peak: median per flight of the largest "
         "`s_LC - kappa_w mu_E E_wake` while a wake would escalate (a flight wakes the cortex "
-        "on Eq. 27 when it reaches `theta_0`).",
+        "on Eq. 27 when it reaches `theta_0`); settle: waits of the interrupts that waited for "
+        "the vehicle to come to rest (stop-then-snapshot), median / 95th percentile [ms], and "
+        "the waits that ended at the bound.",
         "",
         "| arm | interrupts | hard | gate | refusal | timeout | link "
-        "| alarmed: hard UNCERTAINTY % | hard NOVEL % | gate % | gate peak |",
-        "|---|---|---|---|---|---|---|---|---|---|---|",
+        "| alarmed: hard UNCERTAINTY % | hard NOVEL % | gate % | gate peak | settle ms "
+        "| settle capped |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for arm_id, s in report["arms"].items():
         kinds, alarms = s["interrupts_by_kind"], s["alarms"]
@@ -346,7 +399,26 @@ def to_markdown(report: dict[str, Any]) -> str:
             + " | ".join(_num(kinds[k]) for k in _KINDS)
             + " | "
             + " | ".join(_pct(alarms[t]) for t in ALARM_TRIGGERS)
-            + f" | {_num(s['gate_peak']['median'])} |"
+            + f" | {_num(s['gate_peak']['median'])} | {_settle_cell(s['settle'])} |"
+        )
+    lines += [
+        "",
+        "## Goal latents",
+        "",
+        "Milestones composed by the cortex and those whose projected goal fell outside the "
+        "latent support and was replaced by retrieval (G1: the fallback rate); milestone-gate "
+        "firings and false passes (firings farther than the false-pass radius from the "
+        "waypoint).",
+        "",
+        "| arm | goals composed | retrieved (fallback) | gate firings | false passes |",
+        "|---|---|---|---|---|",
+    ]
+    for arm_id, s in report["arms"].items():
+        g = s["goals"]
+        lines.append(
+            f"| {arm_id} | {g['composed']} | {g['retrieved']} ({_pct_value(g['fallback_rate'])}) "
+            f"| {g['gate_firings']} | {g['false_passes']} "
+            f"({_pct_value(g['false_pass_share'])}) |"
         )
     execution = report.get("execution") or {}
     if execution:

@@ -72,6 +72,10 @@ class RuntimeOptions:
         goal_support: ``"none"`` or ``"retrieval"``: goals outside the latent support are
             replaced by the nearest admissible stored latent (A10).
         admissibility: the D-bus refuses goals outside the latent support (G1, A10).
+        goal: where goal latents come from: ``"projected"`` (``P_down``, the system) or
+            ``"oracle"``, the encoded view at each milestone's waypoint pose, rendered by the
+            simulator (a diagnostic of the latent gate without the projection's error;
+            Milestone 13, mock plant only).
     """
 
     cortex: str = "surprise"
@@ -85,8 +89,11 @@ class RuntimeOptions:
     precondition_radius_m: float = 1.0
     goal_support: str = "none"
     admissibility: bool = False
+    goal: str = "projected"
 
     def __post_init__(self) -> None:
+        if self.goal not in ("projected", "oracle"):
+            raise ValueError(f"unknown goal source {self.goal!r}")
         if self.cortex not in ("surprise", "clocked", "fixed"):
             raise ValueError(f"unknown cortex mode {self.cortex!r}")
         if self.governor not in ("allostatic", "reactive", "fixed", "none"):

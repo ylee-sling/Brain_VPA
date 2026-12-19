@@ -38,9 +38,11 @@ from torch import Tensor, nn
 
 from ..config import from_mapping, load_yaml, to_mapping
 from ..contracts.packets import InterfaceSpec, quadrotor_px4_sitl_spec
+from ..embodiments.quadrotor import planar_goal_features
+from ..embodiments.rendering import require_renderer
 from ..models import TINY_MODEL, ModelConfig, SubcorticalModels
 from ..torch_utils import backward
-from .data import Batch, synthetic_episodes
+from .data import Batch, GoalFeatures, PairSampling, dataset_renderer, synthetic_episodes
 from .loader import (
     TRAIN_STREAM,
     VALIDATION_NOISE,
@@ -60,17 +62,21 @@ __all__ = [
     "RESUME_AUTO",
     "LoaderConfig",
     "OptimConfig",
+    "PdownConfig",
     "Stage1Config",
     "Stage2Config",
     "SyntheticConfig",
     "TrainerCore",
     "TrainingData",
     "ValidationConfig",
+    "adopt_renderer",
     "base_parser",
     "cosine_lr",
+    "data_renderer",
     "fit",
     "load_config",
     "open_training_data",
+    "resolve_goal_features",
     "resolve_resume",
     "resolve_spec",
     "resume",
@@ -82,7 +88,8 @@ __all__ = [
 
 STATE_VERSION = 1
 RESUME_AUTO = "auto"
-MAXIMISED = frozenset({"rank", "selector_acc"})  # validation metrics where higher is better
+# Validation metrics where higher is better.
+MAXIMISED = frozenset({"rank", "selector_acc", "stretch_min"})
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -199,6 +206,12 @@ class Stage1Config:
         lambda_pred: weight of the latent prediction loss.
         lambda_reg, mu0, l0, nuisance_scale: bi-Lipschitz regulariser of Eq. (30); used only
             when the data carries simulator task states.
+        bilipschitz_pairs: the pairs of Eq. (30). ``"episode"`` (default since Milestone 13):
+            each sample with a partner frame from its own episode (:attr:`pairs`), encoded
+            outside the VICReg batch. ``"batch"``: a random permutation of the batch, mostly
+            pairs across worlds (Milestones 1-12; the control arm).
+        pairs: near and far partners for ``"episode"``. Validation draws them in both modes,
+            for the M3 stretch metrics.
         bilipschitz_units: units of ``mu0`` and ``l0``. ``"scaled"`` (default): the M3 ratio
             ``sqrt(2 d) gamma_bar / r_y``, with the running latent scale ``gamma_bar`` and
             the task-state spread ``r_y`` of the training data (``sqrt(2 tr Cov(y))``), so the
@@ -225,13 +238,26 @@ class Stage1Config:
     l0: float = 4.0
     nuisance_scale: float = 0.05
     bilipschitz_units: str = "scaled"
+    bilipschitz_pairs: str = "episode"
+    pairs: PairSampling = field(default_factory=PairSampling)
     lambda_aux: float = 0.5
 
     def __post_init__(self) -> None:
         if self.bilipschitz_units not in ("scaled", "raw"):
             raise ValueError("bilipschitz_units must be 'scaled' or 'raw'")
+        if self.bilipschitz_pairs not in ("episode", "batch"):
+            raise ValueError("bilipschitz_pairs must be 'episode' or 'batch'")
         if not 0.0 <= self.mu0 <= self.l0:
             raise ValueError("need 0 <= mu0 <= l0")
+
+    def training_pairs(self) -> PairSampling | None:
+        """Partners the training batches carry: in ``"episode"`` mode with Eq. (30) on."""
+        on = self.bilipschitz_pairs == "episode" and self.lambda_reg > 0.0
+        return self.pairs if on else None
+
+    def validation_pairs(self) -> PairSampling | None:
+        """Partners of the validation batches: in both modes, for the M3 stretch metrics."""
+        return self.pairs if self.lambda_reg > 0.0 else None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -248,6 +274,11 @@ class Stage2Config:
             (docs/DECISIONS.md D5). The arms that keep K5 set ``0.05`` (T5).
         fade_us, ell_max_us: cross-fade window and largest chunk age, which place ``T_tail``.
         scale_batches: batches used to estimate the innovation scale ``s_Delta`` (K2).
+        goal_source: the goal latent the selector is trained on. ``"pdown"``: the goal the
+            runtime composes, ``P_down(c_text, goal feature at the snapshot, z_snap)``, with
+            the frozen ``P_down`` the Stage 1 checkpoint carries (``brain-vpa-train-pdown``);
+            ``"milestone"``: the encoded milestone frame (hindsight, Milestones 1-12);
+            ``"auto"``: ``pdown`` when the checkpoint carries a ``P_down``, else ``milestone``.
     """
 
     embodiment: str = "quadrotor_px4_sitl"
@@ -264,6 +295,48 @@ class Stage2Config:
     fade_us: int = 10_000
     ell_max_us: int = 45_000
     scale_batches: int = 8
+    goal_source: str = "auto"
+
+    def __post_init__(self) -> None:
+        if self.goal_source not in ("auto", "pdown", "milestone"):
+            raise ValueError("goal_source must be 'auto', 'pdown' or 'milestone'")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class PdownConfig:
+    """Goal projector ``P_down`` on frozen Stage 1 latents (Milestone 13).
+
+    Attributes:
+        hidden: width of ``P_down``'s hidden layer.
+        reach_m: a milestone segment counts as reached when its hindsight milestone frame lies
+            within this horizontal distance of the waypoint [m]; only steps of reached
+            segments are trained on (G1: successful episodes).
+    """
+
+    embodiment: str = "quadrotor_px4_sitl"
+    model: ModelConfig = field(default_factory=ModelConfig)
+    optim: OptimConfig = field(
+        default_factory=lambda: OptimConfig(
+            lr=1.0e-3, max_steps=20_000, warmup_steps=500, save_every=2_000
+        )
+    )
+    synthetic: SyntheticConfig = field(default_factory=SyntheticConfig)
+    loader: LoaderConfig = field(default_factory=LoaderConfig)
+    validation: ValidationConfig = field(
+        default_factory=lambda: ValidationConfig(every=500, metric="pdown")
+    )
+    hidden: int = 512
+    reach_m: float = 0.5
+
+    def __post_init__(self) -> None:
+        if self.hidden < 1 or self.reach_m <= 0.0:
+            raise ValueError("need hidden >= 1 and reach_m > 0")
+
+
+def resolve_goal_features(embodiment: str) -> GoalFeatures:
+    """The vectorised goal feature of an embodiment preset (run-time goal routes)."""
+    resolve_spec(embodiment)
+    return planar_goal_features
 
 
 def resolve_spec(embodiment: str) -> InterfaceSpec:
@@ -327,6 +400,34 @@ class TrainingData:
     train: StepBatches
     val: StepBatches | None
     lines: list[str]  # what was opened, for the console
+    renderer: int | None = None  # renderer of the frames (None: not recorded, e.g. synthetic)
+
+
+def data_renderer(*directories: Path | None) -> int | None:
+    """The renderer of the shards under ``directories`` (their JSON sidecars), one for all."""
+    paths = [p for d in directories if d is not None for p in sorted(Path(d).glob("*.npz"))]
+    try:
+        return dataset_renderer(paths)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
+
+
+def adopt_renderer(models: SubcorticalModels, renderer: int | None, *, source: str) -> None:
+    """Record the renderer of the training frames on ``models``, after refusing weights
+    (``source``: a training state or a Stage 1 checkpoint) trained on another renderer's.
+    Without a recorded renderer (synthetic data) the models keep theirs."""
+    if renderer is None:
+        return
+    try:
+        require_renderer(
+            models.renderer,
+            renderer,
+            source=source,
+            remedy="train on frames of one renderer (start a new run directory for new imagery)",
+        )
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
+    models.renderer = renderer
 
 
 def _cached(
@@ -352,11 +453,21 @@ def open_training_data(
     loader: LoaderConfig,
     validation: ValidationConfig,
     log: Callable[[str], None] = print,
+    train_pairs: PairSampling | None = None,
+    val_pairs: PairSampling | None = None,
+    goal_route: bool = False,
+    later_goal: bool = False,
+    goal_features: GoalFeatures | None = None,
 ) -> TrainingData:
     """Open ``--data`` (through its memory-mapped cache) or synthetic episodes, and split
-    off the validation episodes (``--val-data``, else a hash split by file name)."""
+    off the validation episodes (``--val-data``, else a hash split by file name).
+    ``train_pairs`` and ``val_pairs`` add Eq. (30) partners to the training and validation
+    batches, ``goal_route`` the snapshot frames and goal features of the run-time goal, and
+    ``later_goal`` ``P_down``'s triples; ``goal_features`` is the embodiment's vectorised goal
+    feature (:func:`resolve_goal_features`), which both need for recorded poses."""
     source: EpisodeSource
     held_out: EpisodeSource | None = None
+    renderer: int | None = None
     if args.synthetic:
         episodes = synthetic_episodes(
             spec, n_episodes=synthetic.n_episodes, length=synthetic.length, seed=optim.seed
@@ -368,6 +479,7 @@ def open_training_data(
         source = _cached(args.data, None if cache_dir is None else Path(cache_dir), spec, log)
         if getattr(args, "val_data", None) is not None:
             held_out = _cached(args.val_data, None, spec, log)
+        renderer = data_renderer(Path(args.data), getattr(args, "val_data", None))
     else:
         raise SystemExit("pass --data DIR (mounted episodes) or --synthetic")
     if held_out is None:
@@ -376,20 +488,32 @@ def open_training_data(
             held_out = source.subset(val_names)
             source = source.subset(train_names)
 
-    def batches(episodes: EpisodeSource, stream: int) -> StepBatches:
+    def batches(episodes: EpisodeSource, stream: int, pairs: PairSampling | None) -> StepBatches:
         return StepBatches(
-            episodes, spec, nu=nu, batch_size=optim.batch_size, seed=optim.seed, stream=stream
+            episodes,
+            spec,
+            nu=nu,
+            batch_size=optim.batch_size,
+            seed=optim.seed,
+            stream=stream,
+            pairs=pairs,
+            goal_route=goal_route,
+            later_goal=later_goal,
+            goal_features=goal_features,
         )
 
-    train = batches(source, TRAIN_STREAM)
-    lines = [f"train: {source.describe()}, {train.usable_steps} usable steps"]
+    train = batches(source, TRAIN_STREAM, train_pairs)
+    lines = [
+        f"train: {source.describe()}, {train.usable_steps} usable steps, frames of "
+        + ("no recorded renderer" if renderer is None else f"renderer {renderer}")
+    ]
     val = None
     if held_out is not None:
-        val = batches(held_out, VALIDATION_STREAM)
+        val = batches(held_out, VALIDATION_STREAM, val_pairs)
         lines.append(f"validation: {held_out.describe()}, {val.usable_steps} usable steps")
     else:
         lines.append("validation: off (no held-out episodes)")
-    return TrainingData(train=train, val=val, lines=lines)
+    return TrainingData(train=train, val=val, lines=lines, renderer=renderer)
 
 
 # ---------------------------------------------------------------------------
@@ -614,8 +738,9 @@ class TrainerCore:
         return path
 
     def offer_best(self, metric: str, metrics: dict[str, float], step: int) -> bool:
-        """Record ``metrics[metric]`` at ``step`` if it beats the best so far."""
-        value = metrics[metric]
+        """Record ``metrics[metric]`` at ``step`` if it beats the best so far (a metric
+        without an estimate this time, such as a stretch without pairs, never does)."""
+        value = metrics.get(metric, math.nan)
         if not math.isfinite(value):
             return False
         best = self.best

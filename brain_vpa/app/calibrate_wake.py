@@ -13,8 +13,20 @@ Eq. (27) by ``--alpha`` (see :mod:`brain_vpa.eval.wake`)::
         --calibration runs/it0/calibration --flights 50 --workers 8
 
 The expert drives and the geometric milestone gate is used unless ``--policy learner`` or
-``--no-bootstrap`` is given. Pass the same ``--settle-us`` as the evaluations that will use
-the calibration.
+``--gate`` / ``--no-bootstrap`` is given. Pass the same ``--settle-us``,
+``--uncertainty-sustain``, ``--renderer``, ``--goal`` and ``--goal-support`` as the
+evaluations that will use the calibration.
+
+The same flights calibrate ``tau`` of the milestone gate (``fast.gate_threshold``, Lemma 1:
+latent distances of the decisions farther than ``--tolerance-m`` from their milestone's
+waypoint, false-pass level ``--tau-eps`` per decision and per milestone segment with the
+gate's debounce; the arrival power within ``--arrival-m`` is reported)
+on the goal route of ``--goal``, and ``kappa_stale`` (``bus.kappa_stale``, Eq. 37: ``D_stale`` of
+the judged goal packets, level ``--stale-alpha``). ``--no-tau`` and ``--no-kappa-stale`` keep
+the calibration's values. A ``kappa_stale`` at or above the 5 % quantile of ``D_stale``
+between held-out worlds (``brain-vpa-calibrate``) is reported but not written, unless
+``--force-kappa-stale``. Calibrate the oracle route (``--goal oracle``) into its own
+calibration directory: ``tau`` belongs to the goal route it was calibrated on.
 """
 
 from __future__ import annotations
@@ -26,9 +38,19 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from ..eval.wake import DEFAULT_FLIGHTS, DEFAULT_SEED_BASE, calibrate_wake, write_wake_calibration
+from ..eval.wake import (
+    ARRIVAL_M,
+    DEFAULT_FLIGHTS,
+    DEFAULT_SEED_BASE,
+    TOLERANCE_M,
+    calibrate_wake,
+    write_wake_calibration,
+)
 from .run_eval import (
+    add_goal_arguments,
     add_parallel_arguments,
+    add_renderer_argument,
+    add_uncertainty_sustain_argument,
     apply_shared_options,
     load_eval_config,
     stack_config_from_args,
@@ -67,20 +89,61 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--bootstrap",
         action=argparse.BooleanOptionalAction,
-        default=True,
-        help="geometric milestone gate (default), as in the expert and geometric evaluations",
+        default=None,
+        help="geometric milestone gate (the default without --gate), as in the expert and "
+        "geometric evaluations",
+    )
+    parser.add_argument(
+        "--tau-eps",
+        type=float,
+        default=0.05,
+        help="false-pass level of tau outside the tolerance ball (Lemma 1)",
+    )
+    parser.add_argument(
+        "--tolerance-m",
+        type=float,
+        default=TOLERANCE_M,
+        help="radius of the physical tolerance ball [m] (horizontal distance to the waypoint)",
+    )
+    parser.add_argument(
+        "--arrival-m",
+        type=float,
+        default=ARRIVAL_M,
+        help="radius within which a milestone counts as reached, for the arrival power [m]",
+    )
+    parser.add_argument(
+        "--stale-alpha",
+        type=float,
+        default=0.05,
+        help="bound on the share of in-distribution goal packets refused as stale (Eq. 37)",
+    )
+    parser.add_argument("--no-tau", action="store_true", help="keep the calibration's tau")
+    parser.add_argument(
+        "--no-kappa-stale", action="store_true", help="keep the calibration's kappa_stale"
+    )
+    parser.add_argument(
+        "--force-kappa-stale",
+        action="store_true",
+        help="write kappa_stale even where it reaches the 5 %% quantile of D_stale between "
+        "held-out worlds (Eq. 37 would no longer tell a stale snapshot from another world's)",
     )
     parser.add_argument(
         "--settle-us",
         type=int,
         metavar="US",
-        help="stop-then-snapshot at L3, as in the evaluations (ladder.t_settle_us)",
+        help="stop-then-snapshot at L3, as in the evaluations (ladder.t_settle_us; 2 s by "
+        "default, 0 turns it off)",
     )
+    add_uncertainty_sustain_argument(parser)
+    add_renderer_argument(parser)
+    add_goal_arguments(parser)
     parser.add_argument("--config", type=Path, help="evaluation YAML (mission and worlds)")
     parser.add_argument("--stack-config", type=Path, help="stack YAML")
     parser.add_argument("--tiny", action="store_true", help="tiny random models (smoke runs)")
     parser.add_argument("--allow-untrained", action="store_true", help="plumbing runs only")
     add_parallel_arguments(parser)
+    # Without --gate or --bootstrap: the geometric gate, as the expert and geometric evaluations.
+    parser.set_defaults(default_gate="geometric")
     return parser
 
 
@@ -104,8 +167,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         workers=args.workers,
         threads=args.threads,
         progress=print,
+        tau_eps=None if args.no_tau else args.tau_eps,
+        tolerance_m=args.tolerance_m,
+        arrival_m=args.arrival_m,
+        stale_alpha=None if args.no_kappa_stale else args.stale_alpha,
     )
-    block = write_wake_calibration(args.calibration, wake)
+    block = write_wake_calibration(args.calibration, wake, force_kappa_stale=args.force_kappa_stale)
     for warning in wake.warnings:
         print(f"warning: {warning}", file=sys.stderr)
     print(json.dumps(block, indent=2))
@@ -114,6 +181,49 @@ def main(argv: Sequence[str] | None = None) -> int:
         f"{wake.flights_waking_before} of {len(wake.seeds)} held-out flights; now "
         f"{wake.flights_waking}, level {wake.level:.3f}) written to {args.calibration}"
     )
+    summary = json.loads((args.calibration / "summary.json").read_text(encoding="utf-8"))
+    gate, stale = summary.get("gate"), summary.get("stale")
+    if gate is not None:
+        for warning in gate["warnings"]:
+            print(f"warning: {warning}", file=sys.stderr)
+        if gate["tau"] is not None:
+            per_segment = (
+                f"{gate['segment_level']:.4f} per milestone segment (k = {gate['segment_k']} of "
+                f"{gate['segments']}, debounced over {gate['n_dw']} decisions) and "
+                if gate["segment_level"] is not None
+                else ""
+            )
+            print(
+                f"tau = {gate['tau']:.4f} on the {gate['route']} goal route: false-pass level "
+                f"{per_segment}{gate['level']:.4f} per decision (k = {gate['k']} of "
+                f"{gate['decisions_outside']} outside {gate['tolerance_m']:g} m; "
+                f"{gate['decision_pass_rate']:.4f} pass at tau); arrival power "
+                f"{gate['arrival_power']:.3f} per decision ({gate['decisions_at_arrival']} within "
+                f"{gate['arrival_m']:g} m)"
+                + (
+                    f", {gate['segment_arrival_power']:.3f} per segment "
+                    f"({gate['arrival_segments']} segments)"
+                    if gate["segment_arrival_power"] is not None
+                    else ""
+                )
+            )
+    if stale is not None:
+        for warning in stale["warnings"]:
+            print(f"warning: {warning}", file=sys.stderr)
+        if stale["kappa_stale"] is not None:
+            unrelated = stale["unrelated"].get("0.05")
+            print(
+                f"kappa_stale = {stale['kappa_stale']:.4f} "
+                + ("written" if stale["written"] else "not written")
+                + f" (was {stale['kappa_stale_before']:g}: refused {stale['refused_before']} of "
+                f"{stale['packets']} judged packets; at the calibrated value "
+                f"{stale['refused_after']})"
+                + (
+                    ""
+                    if unrelated is None
+                    else f"; D_stale between held-out worlds, 5 %: {unrelated:.4f}"
+                )
+            )
     return 0
 
 

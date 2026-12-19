@@ -323,6 +323,8 @@ def test_stage1_resume_continues_the_interrupted_run_bit_for_bit(tmp_path: Path)
         loader=cfg.loader,
         validation=cfg.validation,
         log=lambda _: None,
+        train_pairs=cfg.training_pairs(),
+        val_pairs=cfg.validation_pairs(),
     )
     partial = train_stage1_jepa.Stage1Trainer(spec, cfg, torch.device("cpu"))
     partial.models.load_checkpoint(torch.load(snapshot, weights_only=True)["models"])
@@ -407,7 +409,8 @@ def test_a_non_finite_loss_stops_the_run_before_it_overwrites_a_state(tmp_path: 
     cfg = Stage1Config(model=tiny, optim=cfg.optim)
     data = open_training_data(
         spec, args, nu=5, optim=cfg.optim, synthetic=cfg.synthetic, loader=cfg.loader,
-        validation=cfg.validation, log=lambda _: None,
+        validation=cfg.validation, log=lambda _: None, train_pairs=cfg.training_pairs(),
+        val_pairs=cfg.validation_pairs(),
     )  # fmt: skip
     trainer = train_stage1_jepa.Stage1Trainer(spec, cfg, torch.device("cpu"))
     honest = trainer.step
@@ -683,6 +686,9 @@ def test_training_losses_stay_on_the_device_under_fake_tensors(
             shield=zeros(size, dtype=torch.bool),
             geometry=zeros(size, 3 + spec.n_sectors),
             task_state=zeros(size, 3),
+            views_pair=zeros(*frames, dtype=torch.uint8),  # Eq. (30) partners (M13)
+            task_state_pair=zeros(size, 3),
+            pair_near=zeros(size, dtype=torch.bool),
         )
 
     cpu = torch.device("cpu")

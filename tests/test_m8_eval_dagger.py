@@ -816,12 +816,12 @@ def test_dagger_collection_through_the_px4_adapter_feeds_the_trainers(
     trainer.calibrate_innovation_scale(data)
     metrics = trainer.step(next(data.batches(8, trainer.rng)))
     assert all(math.isfinite(v) for v in metrics.values())
-    stage1 = train_stage1_jepa.Stage1Trainer(
-        spec,
-        Stage1Config(model=tiny_cfg, optim=OptimConfig(batch_size=8, max_steps=1, warmup_steps=1)),
-        torch.device("cpu"),
+    stage1_cfg = Stage1Config(
+        model=tiny_cfg, optim=OptimConfig(batch_size=8, max_steps=1, warmup_steps=1)
     )
-    assert all(math.isfinite(v) for v in stage1.step(next(data.batches(8, stage1.rng))).values())
+    stage1 = train_stage1_jepa.Stage1Trainer(spec, stage1_cfg, torch.device("cpu"))
+    batch = next(data.batches(8, stage1.rng, pairs=stage1_cfg.training_pairs()))
+    assert all(math.isfinite(v) for v in stage1.step(batch).values())
 
 
 # ===========================================================================
@@ -892,6 +892,7 @@ def _metrics(arm_id: str, seed: int, outcome: Outcome, **values: Any) -> Episode
         interrupts_by_origin={},
         triggers={},
         gate_peak=math.nan,
+        settle_waits_ms=(),
         level_histogram=(0, 0, 0, 0, 0),
         mode_time_s={},
     )

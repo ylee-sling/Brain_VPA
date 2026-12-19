@@ -5,9 +5,9 @@
 MAVLink carries the vehicle's state, not its camera. Two sources are provided:
 
 * :class:`KnownMapPerception` renders the RGB-D views and senses obstacle points from a list
-  of cylinders and the pose PX4 reports, with the renderer of the mock plant. It is meant for
-  Stage S0 runs in a simulator world whose obstacles are known; the cylinders must match the
-  world.
+  of cylinders and the pose PX4 reports, with the renderer of the mock plant (the same
+  renderer version and texture seed give the same frames). It is meant for Stage S0 runs in
+  a simulator world whose obstacles are known; the cylinders must match the world.
 * :class:`ExternalPerception` takes frames and points that a bridge thread publishes (for
   example from a Gazebo or ROS 2 camera). The bridge is not part of this package.
 
@@ -24,7 +24,7 @@ import numpy.typing as npt
 from ...contracts.buses import LatestValue
 from ...contracts.packets import InterfaceSpec
 from ...contracts.world import Pose
-from ..rendering import depth_columns, render_views, surface_points
+from ..rendering import SceneRenderer, surface_points
 from .config import PerceptionConfig
 
 __all__ = [
@@ -61,22 +61,22 @@ class KnownMapPerception:
         self._spec = spec
         self._cfg = cfg
         self._obstacles: F64 = np.asarray(cfg.obstacles_xy, dtype=np.float64).reshape(-1, 2)
+        self._camera = SceneRenderer(
+            spec,
+            self._obstacles,
+            radius_m=cfg.obstacle_radius_m,
+            fov_rad=cfg.fov_rad,
+            depth_range_m=cfg.depth_range_m,
+            renderer=cfg.renderer,
+            texture_seed=cfg.texture_seed,
+        )
 
     @property
     def obstacles_xy(self) -> F64:
         return self._obstacles.copy()
 
     def views(self, pose: Pose, t_us: int) -> tuple[int, F32]:
-        depth = depth_columns(
-            pose.position_m,
-            pose.yaw_rad,
-            self._obstacles,
-            radius_m=self._cfg.obstacle_radius_m,
-            fov_rad=self._cfg.fov_rad,
-            depth_range_m=self._cfg.depth_range_m,
-            width=self._spec.obs_shape[2],
-        )
-        return t_us, render_views(self._spec, depth / self._cfg.depth_range_m)
+        return t_us, self._camera.render(pose.position_m, pose.yaw_rad)
 
     def obstacles(self, pose: Pose) -> F64:
         return surface_points(

@@ -28,6 +28,14 @@ Launch::
 
 ``--resume auto`` continues an interrupted run from ``runs/stage2/stage2.pt`` (the frozen
 first stage and the K2 scale come from the state; ``--stage1`` is then not needed).
+
+Goal latents (Milestone 13). With a ``--stage1`` checkpoint that carries ``P_down`` (written by
+``brain-vpa-train-pdown``), the selector is trained on the goal the runtime composes,
+``P_down(c_text, g, z_snap)`` with the snapshot of the goal packet that was active at each step
+and ``g`` the goal feature of the step's milestone waypoint at the snapshot pose (rebuilt from
+the recorded poses; :meth:`brain_vpa.training.data.Episode.route_goals`), instead of the
+encoded milestone frame (``goal_source``). The frozen ``P_down`` stays in every checkpoint of
+this stage, so the runtime composes the goals the selector was trained on.
 """
 
 from __future__ import annotations
@@ -42,17 +50,20 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
+from ..association.projectors import on_the_bus
 from ..contracts.packets import InterfaceSpec
 from ..models import SubcorticalModels
 from .common import (
     Stage2Config,
     TrainerCore,
+    adopt_renderer,
     base_parser,
     dump_config,
     fit,
     load_config,
     open_training_data,
     require_metric,
+    resolve_goal_features,
     resolve_resume,
     resolve_spec,
     resume,
@@ -117,6 +128,26 @@ class Stage2Trainer(TrainerCore):
         if not 0 <= self.tail_start < spec.horizon_knots:
             raise ValueError("the cross-fade window covers the whole chunk: no tail to penalise")
         self.stage1_source = None if stage1 is None else str(stage1)
+        self._goal_idx = list(spec.goal_state_idx)
+        self.goal_route = False
+        self.select_goal_source()
+
+    def select_goal_source(self) -> str:
+        """Apply ``goal_source`` to the models as they are now (after a resume, again): the
+        frozen ``P_down`` they carry, on the device, or the milestone frame. Returns the
+        source in use, ``"pdown"`` or ``"milestone"``."""
+        projector = self.models.goal_projector
+        if self.cfg.goal_source == "pdown" and projector is None:
+            raise ValueError(
+                "goal_source 'pdown' needs a Stage 1 checkpoint with P_down: train it with "
+                "brain-vpa-train-pdown and pass its best.pt as --stage1"
+            )
+        self.goal_route = self.cfg.goal_source != "milestone" and projector is not None
+        if self.goal_route and projector is not None:
+            projector.to(self.device).eval()
+            for parameter in projector.parameters():
+                parameter.requires_grad_(False)
+        return "pdown" if self.goal_route else "milestone"
 
     def _modes(self, *, training: bool) -> None:
         """Trained parts in ``training`` mode; the frozen first stage always in eval mode."""
@@ -144,13 +175,29 @@ class Stage2Trainer(TrainerCore):
             return None
         return state[:, list(self.spec.goal_state_idx)]
 
+    def _goal_latent(self, batch: Batch) -> Tensor:
+        """The goal the selector sees: ``P_down``'s run-time goal or the milestone frame."""
+        models = self.models
+        if not self.goal_route:
+            z_goal, _ = models.encode(batch.views_goal)
+            return z_goal
+        projector = models.goal_projector
+        if projector is None or batch.views_snap is None or batch.goal_snap is None:
+            raise ValueError(
+                "Stage 2 on the P_down goal needs batches with snapshots (goal_route=True)"
+            )
+        z_snap, _ = models.encode(batch.views_snap)
+        # As at run time: the snapshot reaches P_down, and the goal the selector, as FP16.
+        goal: Tensor = projector(batch.c_text, on_the_bus(z_snap, self.spec), batch.goal_snap)
+        return on_the_bus(goal, self.spec)
+
     def losses(self, batch: Batch, *, generator: torch.Generator | None = None) -> Stage2Terms:
         """The objective on one batch (already on the device), with no side effects."""
         cfg, models = self.cfg, self.models
         stream = self.generator if generator is None else generator
         with torch.no_grad():
             z, _ = models.encode(batch.views)
-            z_goal, _ = models.encode(batch.views_goal)
+            z_goal = self._goal_latent(batch)
         logits: Tensor = models.selector(z, z_goal, batch.c_text, self._goal_feature(batch.state))
         common: dict[str, Any] = {
             "z": z,
@@ -243,6 +290,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     state = resolve_resume(args.resume, args.out, Stage2Trainer.kind)
     if state is None and args.stage1 is None and not args.synthetic:
         raise SystemExit("pass --stage1 runs/stage1/models.pt (or --synthetic for a smoke run)")
+    if state is not None and args.stage1 is not None:
+        print("resuming: E_psi, P_omega and s_Delta come from the training state; --stage1 ignored")
+    try:
+        trainer = Stage2Trainer(spec, cfg, device, None if state is not None else args.stage1)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
+    if state is not None:
+        resume(trainer, state, args.out)
+    source = trainer.select_goal_source()
     data = open_training_data(
         spec,
         args,
@@ -251,14 +307,30 @@ def main(argv: Sequence[str] | None = None) -> int:
         synthetic=cfg.synthetic,
         loader=cfg.loader,
         validation=cfg.validation,
+        goal_route=trainer.goal_route,
+        goal_features=resolve_goal_features(cfg.embodiment),
     )
-    if state is not None and args.stage1 is not None:
-        print("resuming: E_psi, P_omega and s_Delta come from the training state; --stage1 ignored")
-    trainer = Stage2Trainer(spec, cfg, device, None if state is not None else args.stage1)
     if data.val is not None:
         require_metric(cfg.validation.metric, trainer.validation_metrics(data.val.episode_set))
+    adopt_renderer(
+        trainer.models,
+        data.renderer,
+        source="the training state being resumed"
+        if state is not None
+        else "the Stage 1 checkpoint",
+    )
+    print(
+        "selector goal: "
+        + (
+            "the run-time goal of the frozen P_down (c_text, the latent of each step's "
+            "snapshot and its milestone waypoint's goal feature at the snapshot pose)"
+            if source == "pdown"
+            else "the encoded milestone frame (no P_down in the Stage 1 checkpoint)"
+            if cfg.goal_source == "auto"
+            else "the encoded milestone frame (goal_source: milestone)"
+        )
+    )
     if state is not None:
-        resume(trainer, state, args.out)
         scale = trainer.models.codec.scale.cpu()
     else:
         scale = trainer.calibrate_innovation_scale(data.train.episode_set)

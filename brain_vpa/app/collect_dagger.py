@@ -29,6 +29,7 @@ from typing import Any
 from ..config import StackConfig, from_mapping, load_yaml
 from ..eval.dagger import BOOTSTRAP_RUNTIME, BOOTSTRAP_STACK, DaggerConfig, collect
 from ..models import TINY_MODEL, ModelConfig
+from .run_eval import add_renderer_argument
 
 __all__ = ["load_dagger_config", "main"]
 
@@ -59,6 +60,7 @@ def _parser() -> argparse.ArgumentParser:
         "brain-vpa-run",
     )
     parser.add_argument("--tiny", action="store_true", help="tiny random models (smoke runs)")
+    add_renderer_argument(parser)
     parser.add_argument(
         "--bootstrap",
         action=argparse.BooleanOptionalAction,
@@ -81,6 +83,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         changes["mixing"] = dataclasses.replace(cfg.mixing, beta=args.beta)
     if args.calibration is not None:
         changes["calibration"] = str(args.calibration)
+    if args.renderer is not None:
+        changes["scenario"] = dataclasses.replace(cfg.scenario, renderer=args.renderer)
     if args.bootstrap is True:
         changes["stack_overrides"] = {**cfg.stack_overrides, **BOOTSTRAP_STACK}
         changes["runtime"] = {**cfg.runtime, **BOOTSTRAP_RUNTIME}

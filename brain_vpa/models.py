@@ -20,6 +20,11 @@ import torch
 from torch import Tensor, nn
 
 from .association.callosum import ViewFusion
+from .association.projectors import (
+    GoalProjector,
+    goal_projector_from_payload,
+    goal_projector_payload,
+)
 from .basal_ganglia.selector import PrimitiveSelector
 from .cerebellum.forward import ForwardPredictor, dispersion, ensemble_mean
 from .cerebellum.inverse import ActionCodec, FlowSolver, build_conditioning
@@ -31,6 +36,7 @@ from .diencephalon.thalamus.encoder import (
     ViTBackbone,
     load_backbone_weights,
 )
+from .embodiments.rendering import LEGACY_RENDERER, RENDERERS
 
 __all__ = [
     "LEGACY_ROUTING",
@@ -39,6 +45,7 @@ __all__ = [
     "ActOutput",
     "ModelConfig",
     "SubcorticalModels",
+    "checkpoint_renderer",
     "checkpoint_routing",
     "count_parameters",
 ]
@@ -122,6 +129,23 @@ ROUTING_KEYS: tuple[str, ...] = ("k1", "k2")
 LEGACY_ROUTING: dict[str, bool] = {"k1": True, "k2": True}
 
 
+def checkpoint_renderer(payload: Mapping[str, Any]) -> int | None:
+    """The renderer version of the frames a checkpoint was trained on (Milestone 13).
+
+    ``None`` means frames of no recorded renderer: synthetic or external data, or untrained
+    weights. A checkpoint without a record predates it and was trained on frames of
+    :data:`~brain_vpa.embodiments.rendering.LEGACY_RENDERER`.
+    """
+    if "renderer" not in payload:
+        return LEGACY_RENDERER
+    value = payload["renderer"]
+    if value is None:
+        return None
+    if int(value) not in RENDERERS:
+        raise ValueError(f"unknown renderer {value!r} in the checkpoint")
+    return int(value)
+
+
 def checkpoint_routing(payload: Mapping[str, Any]) -> dict[str, bool]:
     """The routing switches (``k1``, ``k2``) a checkpoint was trained with.
 
@@ -159,6 +183,12 @@ class SubcorticalModels(nn.Module):
         super().__init__()
         self.spec = spec
         self.cfg = cfg if cfg is not None else ModelConfig()
+        #: Renderer of the frames these weights were trained on (``None``: untrained, or
+        #: frames of no recorded renderer); set by the trainers and by :meth:`load_checkpoint`.
+        self.renderer: int | None = None
+        # P_down (Milestone 13) travels with the models but is no submodule: the stages'
+        # optimisers, the state dict and the parameter budget of the fast loop leave it out.
+        self._goal: dict[str, GoalProjector] = {}
         cfg = self.cfg
         channels, height, width_px = spec.obs_shape
         backbone = ViTBackbone(
@@ -309,14 +339,39 @@ class SubcorticalModels(nn.Module):
         """The routing switches these models are built with (see :data:`ROUTING_KEYS`)."""
         return {key: bool(getattr(self.cfg, key)) for key in ROUTING_KEYS}
 
+    def __setattr__(self, name: str, value: Any) -> None:
+        # nn.Module would register an assigned module as a submodule and bypass the property.
+        if name == "goal_projector":
+            type(self).goal_projector.__set__(self, value)  # type: ignore[attr-defined]
+            return
+        super().__setattr__(name, value)
+
+    @property
+    def goal_projector(self) -> GoalProjector | None:
+        """``P_down`` trained for these weights (``brain-vpa-train-pdown``), or ``None``."""
+        return self._goal.get("p_down")
+
+    @goal_projector.setter
+    def goal_projector(self, projector: GoalProjector | None) -> None:
+        if projector is None:
+            self._goal.pop("p_down", None)
+            return
+        if projector.d_latent != self.spec.d_latent or projector.d_cortex != self.spec.d_text:
+            raise ValueError("P_down does not match the latent and text widths of these models")
+        self._goal["p_down"] = projector
+
     def checkpoint(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "state": self.state_dict(),
             "n_primitives": self.n_primitives,
             "n_base": self.n_base,
             "spec_name": self.spec.name,
             "routing": self.routing,
+            "renderer": self.renderer,
         }
+        if self.goal_projector is not None:
+            payload["p_down"] = goal_projector_payload(self.goal_projector)
+        return payload
 
     def load_checkpoint(self, payload: dict[str, Any], *, check_routing: bool = True) -> None:
         """Restore weights, growing the vocabulary first if the checkpoint has more primitives.
@@ -327,6 +382,10 @@ class SubcorticalModels(nn.Module):
                 the solver's output is an innovation and under no K2 a chunk, with the same
                 shapes, so a mismatch would load and run without error and act wrongly. Only a
                 caller that retrains the solver (Stage 2 from a Stage 1 checkpoint) skips it.
+
+        The renderer record is restored too (:func:`checkpoint_renderer`); a caller that
+        flies the models compares it with its plant's renderer
+        (:func:`~brain_vpa.embodiments.rendering.require_renderer`).
         """
         if check_routing:
             trained, built = checkpoint_routing(payload), self.routing
@@ -340,3 +399,6 @@ class SubcorticalModels(nn.Module):
         while self.n_primitives < int(payload["n_primitives"]):
             self.add_primitive()
         self.load_state_dict(payload["state"])
+        self.renderer = checkpoint_renderer(payload)
+        p_down = payload.get("p_down")
+        self.goal_projector = None if p_down is None else goal_projector_from_payload(p_down)

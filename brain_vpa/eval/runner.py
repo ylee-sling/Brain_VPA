@@ -51,6 +51,7 @@ from .missions import (
     MissionConfig,
     MissionResult,
     Outcome,
+    check_renderers,
     corridor_support,
     fly,
     mission_stack,
@@ -156,6 +157,25 @@ class EvalConfig:
         return self.references.get(family, FAMILIES[family].reference)
 
 
+def _empty() -> npt.NDArray[np.float64]:
+    return np.zeros(0, dtype=np.float64)
+
+
+#: Per-decision arrays of :class:`EpisodeMetrics`: pooled by the report, never exported.
+_ARRAY_FIELDS = frozenset(
+    {
+        "sigma_bar",
+        "ood",
+        "danger",
+        "latents",
+        "goal_scores",
+        "goal_offsets",
+        "goal_segments",
+        "stale_checks",
+    }
+)
+
+
 @dataclass(frozen=True, slots=True, eq=False)
 class EpisodeMetrics:
     """Section 4.5 metrics of one episode (``nan`` where a metric does not apply).
@@ -167,6 +187,20 @@ class EpisodeMetrics:
     ``gate_peak`` is the largest ``s_LC - kappa_w mu_E E_wake`` over the decisions at which a
     wake would have escalated, so the episode wakes the cortex on Eq. (27) exactly when it
     reaches ``theta_0`` (``nan`` without such a decision).
+
+    Stop-then-snapshot (Milestone 13): ``settle_waits_ms`` holds, per interrupt raised after
+    waiting for the vehicle to come to rest, the wait from its request [ms];
+    ``settle_capped`` counts the waits that ended at ``ladder.t_settle_us`` instead.
+
+    Goal latents (Milestone 13): ``goals_composed`` counts the milestones the cortex composed
+    and ``goals_retrieved`` those whose projected goal fell outside the latent support and was
+    replaced by retrieval (G1). The arrays ``goal_scores`` and ``goal_offsets`` hold, for every
+    decision with a milestone, the gate's latent distance ``||z_t - z_g^(m)||`` and the
+    horizontal distance to that milestone's waypoint [m] (the data of the flight calibration
+    of ``tau``), and ``goal_segments`` the milestone segment of each such decision (a run of
+    consecutive decisions on one milestone of one packet, over which the gate's debounce
+    counts; numbered from 0 within the flight); ``stale_checks`` holds ``D_stale`` (Eq. 37) of
+    every goal packet the D-bus judged (that of ``kappa_stale``).
 
     The arrays at the end feed pooled metrics (AUROC, effective rank) and are not exported.
     """
@@ -205,6 +239,8 @@ class EpisodeMetrics:
     interrupts_by_origin: dict[str, int]
     triggers: dict[str, int]
     gate_peak: float
+    settle_waits_ms: tuple[float, ...]
+    settle_capped: int
     max_level: int
     level_histogram: tuple[int, ...]
     latency_ms_p50: float
@@ -221,12 +257,20 @@ class EpisodeMetrics:
     ood: npt.NDArray[np.float64] = field(repr=False)
     danger: npt.NDArray[np.bool_] = field(repr=False)
     latents: npt.NDArray[np.float32] = field(repr=False)
+    goals_composed: int = 0
+    goals_retrieved: int = 0
+    goal_scores: npt.NDArray[np.float64] = field(default_factory=_empty, repr=False)
+    goal_offsets: npt.NDArray[np.float64] = field(default_factory=_empty, repr=False)
+    goal_segments: npt.NDArray[np.int64] = field(
+        default_factory=lambda: np.zeros(0, dtype=np.int64), repr=False
+    )
+    stale_checks: npt.NDArray[np.float64] = field(default_factory=_empty, repr=False)
 
     def export(self) -> dict[str, Any]:
         """JSON-ready scalars and small mappings (the arrays are left out)."""
         out: dict[str, Any] = {}
         for f in dataclasses.fields(self):
-            if f.name in ("sigma_bar", "ood", "danger", "latents"):
+            if f.name in _ARRAY_FIELDS:
                 continue
             value = getattr(self, f.name)
             if isinstance(value, float) and math.isnan(value):
@@ -369,6 +413,24 @@ def episode_metrics(
         if cfg.latent_stride > 0
         else np.zeros((0, d.z.shape[1] if d.z.ndim == 2 else 0), dtype=np.float32)
     )
+    # Flight calibration data: the gate's latent distance and the distance to the waypoint
+    # at every decision with a milestone; D_stale of every packet the D-bus judged.
+    with_goal = np.isfinite(d.goal_distance) & ~np.isnan(d.waypoint).any(axis=1)
+    offsets = np.hypot(*(d.pose[with_goal, :2] - d.waypoint[with_goal, :2]).T)
+    # A segment ends where the packet or the milestone pointer changes, or decisions skip.
+    rows = np.flatnonzero(with_goal)
+    fresh = np.ones(rows.shape[0], dtype=np.bool_)
+    fresh[1:] = (
+        (np.diff(rows) != 1)
+        | (d.goal_t_snap_us[rows][1:] != d.goal_t_snap_us[rows][:-1])
+        | (d.m[rows][1:] != d.m[rows][:-1])
+    )
+    segments = np.cumsum(fresh) - 1
+    stale = [
+        float(fb.d_stale)
+        for fb in (service.feedback if service is not None else ())
+        if fb.d_stale is not None
+    ]
     return EpisodeMetrics(
         arm=arm_id,
         seed=scenario.seed,
@@ -404,6 +466,8 @@ def episode_metrics(
         interrupts_by_origin=dict(sorted(origins.items())),
         triggers=dict(sorted(triggers.items())),
         gate_peak=gate_peak(log),
+        settle_waits_ms=tuple(float(w) / 1e3 for w in d.settle_wait_us[d.settle_wait_us >= 0]),
+        settle_capped=int(d.settle_capped.sum()),
         max_level=int(d.level.max()) if len(d) else 0,
         level_histogram=tuple(int(x) for x in levels),
         latency_ms_p50=p50,
@@ -420,6 +484,12 @@ def episode_metrics(
         ood=d.ood.copy(),
         danger=danger,
         latents=latents,
+        goals_composed=stats.composed if stats is not None else 0,
+        goals_retrieved=stats.retrieved if stats is not None else 0,
+        goal_scores=d.goal_distance[with_goal].astype(np.float64),
+        goal_offsets=np.asarray(offsets, dtype=np.float64),
+        goal_segments=segments.astype(np.int64),
+        stale_checks=np.asarray(stale, dtype=np.float64),
     )
 
 
@@ -479,6 +549,13 @@ class _PairedFlights:
         )
         base = stack_cfg if self.calibration is None else self.calibration.apply(stack_cfg)
         self.configs = {item.arm_id: _arm_stack(item, base, cfg) for item in self.arms}
+        # The checkpoints and the calibration must come from frames of the worlds' renderer.
+        check_renderers(
+            cfg.scenario.renderer,
+            checkpoints=[c.checkpoint for c in self.configs.values() if c.checkpoint is not None],
+            calibration_renderer=None if self.calibration is None else self.calibration.renderer,
+            calibration=cfg.calibration,
+        )
         self.spec: InterfaceSpec = stack_cfg.spec()
         self.text = HashTextEncoder(self.spec.d_text)
         self.base_runtime = cfg.base_runtime()
@@ -493,6 +570,7 @@ class _PairedFlights:
                 key = (repr(config.model), config.checkpoint)
                 if key not in cache:
                     cache[key] = seeded_models(self.spec, config)
+                    check_renderers(self.cfg.scenario.renderer, models=cache[key])
                 self._models[name] = cache[key]
         return self._models[arm_id]
 

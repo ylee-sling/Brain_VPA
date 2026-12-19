@@ -100,8 +100,11 @@ def _fly(
     tiny_cfg: ModelConfig, seed: int, overrides: dict[str, Any], *, duration_s: float = 12.0
 ) -> Flight:
     """One expert-driven test mission on tiny random weights with the geometric gate, recorded
-    decision by decision, with every interrupt packet the I-bus carried."""
-    cfg = apply_overrides(StackConfig(model=tiny_cfg), {**BOOTSTRAP_STACK, **overrides})
+    decision by decision, with every interrupt packet the I-bus carried. These tests were
+    written for Milestone 12, when interrupts left at once: stop-then-snapshot (the default since
+    Milestone 13) is off unless ``overrides`` sets ``ladder.t_settle_us``."""
+    settle = {"ladder.t_settle_us": 0}
+    cfg = apply_overrides(StackConfig(model=tiny_cfg), {**BOOTSTRAP_STACK, **settle, **overrides})
     spec = cfg.spec()
     scenario = make_scenario(seed, ScenarioConfig())
     plant = mock_plant(spec, scenario, ScenarioConfig().altitude_m)
@@ -285,7 +288,7 @@ def _episode(arm: str, seed: int, triggers: dict[str, int], kinds: dict[str, int
         timeout=False, terminal=False, completion_s=1.0, refusal_rate=math.nan,
         interrupts_by_cause={}, refusals_by_reason={}, interrupts_by_kind=kinds,
         interrupts_by_origin={f"{k}:X": v for k, v in kinds.items()}, triggers=triggers,
-        gate_peak=1.5, level_histogram=(0, 0, 0, 0, 0), mode_time_s={},
+        gate_peak=1.5, settle_waits_ms=(), level_histogram=(0, 0, 0, 0, 0), mode_time_s={},
     )  # fmt: skip
     return EpisodeMetrics(
         **values,
@@ -455,7 +458,9 @@ def test_wake_calibration_writes_a_theta0_that_the_runtime_loads(
 def test_calibrate_wake_command_uses_the_evaluation_protocol() -> None:
     args = calibrate_wake_app._parser().parse_args(["--calibration", "c", "--checkpoint", "m"])
     assert (args.flights, args.alpha, args.seed_base) == (50, 0.05, 600_000)
-    assert args.policy == "expert" and args.bootstrap is True and args.workers == 1
+    assert args.policy == "expert" and args.workers == 1
+    # The geometric gate unless --gate or --bootstrap says otherwise (Milestone 13).
+    assert args.gate is None and args.bootstrap is None and args.default_gate == "geometric"
     cfg = run_eval.apply_shared_options(EvalConfig(), args)
     assert cfg.policy == "expert" and cfg.checkpoints == {"*": "m"} and cfg.calibration == "c"
     assert all(cfg.stack_overrides[k] == v for k, v in BOOTSTRAP_STACK.items())
@@ -481,8 +486,8 @@ def test_gate_peak_needs_a_gate_record(tiny_cfg: ModelConfig) -> None:
 # ===========================================================================
 def test_stop_then_snapshot_raises_at_rest_within_its_bound(tiny_cfg: ModelConfig) -> None:
     low = {**NO_DISPERSION, "lcne.theta0": 0.15}
-    # Negative control (the default, t_settle_us = 0): the interrupt and its snapshot leave at
-    # the waking decision, in mid-flight.
+    # Negative control (t_settle_us = 0, the default before Milestone 13): the interrupt and
+    # its snapshot leave at the waking decision, in mid-flight.
     now = _fly(tiny_cfg, CLEAR, low)
     wake = now.first("trigger", "gate:DWELL")
     assert now.log.decisions.origin[wake] == "gate:DWELL" and now.speed[wake] > 0.5
@@ -507,7 +512,8 @@ def test_stop_then_snapshot_raises_at_rest_within_its_bound(tiny_cfg: ModelConfi
 
 
 def test_settle_bound_leaves_t_esc_unchanged_and_is_validated(spec: InterfaceSpec) -> None:
-    assert LadderConfig(t_settle_us=2_000_000).t_esc_us == LadderConfig().t_esc_us
+    assert LadderConfig().t_settle_us == 2_000_000  # the default since Milestone 13
+    assert LadderConfig().t_esc_us == LadderConfig(t_settle_us=0).t_esc_us
     with pytest.raises(ValueError, match="t3_us"):
         LadderConfig(t_settle_us=LadderConfig().t3_us)
     with pytest.raises(ValueError):
@@ -529,7 +535,7 @@ def test_settle_bound_leaves_t_esc_unchanged_and_is_validated(spec: InterfaceSpe
 
 def test_stack_yaml_states_the_new_defaults() -> None:
     data = yaml.safe_load((REPO / "configs" / "quadrotor_px4_sitl.yaml").read_text())
-    assert data["ladder"]["t_settle_us"] == 0 and data["lcne"]["shadow"] is False
+    assert data["ladder"]["t_settle_us"] == 2_000_000 and data["lcne"]["shadow"] is False
 
 
 # ===========================================================================

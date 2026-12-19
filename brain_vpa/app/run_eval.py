@@ -16,6 +16,14 @@ cerebellum and the geometric milestone gate::
 
     brain-vpa-eval --out runs/eval-s0 --tiny --policy expert --bootstrap --episodes 10
 
+Milestone gates and goal routes (Milestone 13): ``--gate geometric`` (the waypoint within
+0.5 m, the old ``--bootstrap``), ``--gate latent`` (the calibrated ``tau`` alone, the old
+``--no-bootstrap``) or ``--gate combined`` (the calibrated ``tau`` and the waypoint within
+``--combined-radius-m``, the conjunctive gate of Eq. 28); ``--goal projected`` (``P_down``) or
+``--goal oracle`` (the simulator's view at the waypoint, a diagnostic); ``--goal-support
+retrieval`` replaces goals outside the calibrated latent support by retrieval (G1) and
+reports the fallback rate.
+
 Missions fly in parallel with ``--workers N`` (spawned processes; ``N x threads`` never exceeds
 the CPUs, ``--threads`` sets the torch threads per worker) and come back in seed order, with
 the episodes one process flies at the same thread count. ``--settle-us T`` turns on the
@@ -32,19 +40,26 @@ from pathlib import Path
 from typing import Any
 
 from ..config import StackConfig, from_mapping, load_yaml
+from ..embodiments.rendering import LEGACY_RENDERER, RENDERER_VERSION, RENDERERS
 from ..eval.dagger import BOOTSTRAP_RUNTIME, BOOTSTRAP_STACK
 from ..eval.registry import ARMS, FAMILIES
 from ..eval.report import write_report
 from ..eval.runner import EvalConfig, run_paired
 from ..models import TINY_MODEL, ModelConfig
+from .calibration import calibrated_uncertainty_sustain
 
 __all__ = [
+    "GATES",
+    "add_goal_arguments",
     "add_parallel_arguments",
+    "add_renderer_argument",
+    "add_uncertainty_sustain_argument",
     "apply_shared_options",
     "load_eval_config",
     "main",
     "registry_table",
     "stack_config_from_args",
+    "uncertainty_sustain",
 ]
 
 
@@ -96,9 +111,88 @@ def _parser() -> argparse.ArgumentParser:
         type=int,
         metavar="US",
         help="stop-then-snapshot at L3: wait up to US microseconds for the held vehicle to "
-        "come to rest before raising (ladder.t_settle_us; 0 turns it off)",
+        "come to rest before raising (ladder.t_settle_us; 2 s by default, 0 turns it off)",
     )
+    add_uncertainty_sustain_argument(parser)
+    add_renderer_argument(parser)
+    add_goal_arguments(parser)
     return parser
+
+
+#: Gate modes of ``--gate``: the stack overrides they set and the runtime options.
+GATES = ("geometric", "latent", "combined")
+
+
+def add_goal_arguments(parser: argparse.ArgumentParser) -> None:
+    """``--gate``, ``--combined-radius-m``, ``--goal`` and ``--goal-support`` (shared with
+    ``brain-vpa-calibrate-wake``)."""
+    parser.add_argument(
+        "--gate",
+        choices=GATES,
+        help="milestone gate: geometric (waypoint within 0.5 m; = --bootstrap), latent "
+        "(calibrated tau; = --no-bootstrap) or combined (tau and the waypoint within "
+        "--combined-radius-m)",
+    )
+    parser.add_argument(
+        "--combined-radius-m",
+        type=float,
+        default=1.0,
+        metavar="M",
+        help="radius of the geometric term of the combined gate (default 1.0 m, the tolerance "
+        "ball of tau's calibration)",
+    )
+    parser.add_argument(
+        "--goal",
+        choices=("projected", "oracle"),
+        help="goal latents: projected by P_down (default) or the oracle's rendered view at "
+        "each waypoint (simulation only)",
+    )
+    parser.add_argument(
+        "--goal-support",
+        choices=("none", "retrieval"),
+        help="retrieval: projected goals outside the calibrated latent support are replaced "
+        "by the nearest stored latent (G1); reports the fallback rate",
+    )
+
+
+def add_renderer_argument(parser: argparse.ArgumentParser) -> None:
+    """``--renderer`` (shared by the commands that fly missions)."""
+    parser.add_argument(
+        "--renderer",
+        type=int,
+        choices=RENDERERS,
+        help=f"how the worlds look to the camera (scenario.renderer): {RENDERER_VERSION}, the "
+        f"textured renderer (default since Milestone 13), or {LEGACY_RENDERER} for checkpoints "
+        "and calibrations made before it; a mismatch with them is refused",
+    )
+
+
+def add_uncertainty_sustain_argument(parser: argparse.ArgumentParser) -> None:
+    """``--uncertainty-sustain`` (shared with ``brain-vpa-calibrate-wake``)."""
+    parser.add_argument(
+        "--uncertainty-sustain",
+        metavar="N|calibrated",
+        help="decisions sigma_bar must stay at or above sigma_crit to raise UNCERTAINTY "
+        "(fast.sustain): a number, or 'calibrated' for the per-flight sustain that "
+        "brain-vpa-calibrate reported for --calibration (Milestone 13 A/B)",
+    )
+
+
+def uncertainty_sustain(value: str, calibration: Path | None) -> int:
+    """Resolve ``--uncertainty-sustain``: a positive number of decisions, or ``calibrated``."""
+    if value == "calibrated":
+        if calibration is None:
+            raise SystemExit("--uncertainty-sustain calibrated needs --calibration")
+        return calibrated_uncertainty_sustain(calibration)
+    try:
+        sustain = int(value)
+    except ValueError:
+        raise SystemExit(
+            f"--uncertainty-sustain: expected a number or 'calibrated', got {value!r}"
+        ) from None
+    if sustain < 1:
+        raise SystemExit("--uncertainty-sustain must be at least 1")
+    return sustain
 
 
 def add_parallel_arguments(parser: argparse.ArgumentParser) -> None:
@@ -119,7 +213,8 @@ def add_parallel_arguments(parser: argparse.ArgumentParser) -> None:
 
 def apply_shared_options(cfg: EvalConfig, args: argparse.Namespace) -> EvalConfig:
     """The options that ``brain-vpa-eval`` and ``brain-vpa-calibrate-wake`` share: policy,
-    checkpoint, calibration, the bootstrap gate and the stop-then-snapshot."""
+    checkpoint, calibration, the bootstrap gate, the stop-then-snapshot, the UNCERTAINTY
+    sustain and the renderer."""
     changes: dict[str, Any] = {}
     if args.policy is not None:
         changes["policy"] = args.policy
@@ -130,14 +225,39 @@ def apply_shared_options(cfg: EvalConfig, args: argparse.Namespace) -> EvalConfi
     if args.allow_untrained or args.tiny:
         changes["allow_untrained"] = True
     overrides, runtime = dict(cfg.stack_overrides), dict(cfg.runtime)
-    if args.bootstrap is True:
+    gate = getattr(args, "gate", None)
+    if gate is None and args.bootstrap is None:
+        gate = getattr(args, "default_gate", None)  # brain-vpa-calibrate-wake: geometric
+    if args.bootstrap is not None:
+        implied = "geometric" if args.bootstrap else "latent"
+        if gate is not None and gate != implied:
+            raise SystemExit(
+                f"--gate {gate} contradicts --{'' if args.bootstrap else 'no-'}bootstrap"
+            )
+        gate = implied
+    if gate == "geometric":
         overrides.update(BOOTSTRAP_STACK)
         runtime.update(BOOTSTRAP_RUNTIME)
-    elif args.bootstrap is False:
+    elif gate in ("latent", "combined"):
         overrides = {k: v for k, v in overrides.items() if k not in BOOTSTRAP_STACK}
         runtime = {k: v for k, v in runtime.items() if k not in BOOTSTRAP_RUNTIME}
+        if gate == "combined":
+            if not args.combined_radius_m > 0.0:
+                raise SystemExit("--combined-radius-m must be positive")
+            runtime.update(preconditions=True, precondition_radius_m=args.combined_radius_m)
+    if getattr(args, "goal", None) is not None:
+        runtime["goal"] = args.goal
+    if getattr(args, "goal_support", None) is not None:
+        runtime["goal_support"] = args.goal_support
     if args.settle_us is not None:
         overrides["ladder.t_settle_us"] = args.settle_us
+    if args.uncertainty_sustain is not None:
+        calibration = changes.get("calibration", cfg.calibration)
+        overrides["fast.sustain"] = uncertainty_sustain(
+            args.uncertainty_sustain, None if calibration is None else Path(calibration)
+        )
+    if args.renderer is not None:
+        changes["scenario"] = dataclasses.replace(cfg.scenario, renderer=args.renderer)
     return dataclasses.replace(cfg, stack_overrides=overrides, runtime=runtime, **changes)
 
 
