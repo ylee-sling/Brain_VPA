@@ -74,7 +74,8 @@ def _parser() -> argparse.ArgumentParser:
         "--settle-us",
         type=int,
         metavar="US",
-        help="stop-then-snapshot at L3, as in the evaluations (ladder.t_settle_us)",
+        help="stop-then-snapshot at L3, as in the evaluations (ladder.t_settle_us; 2 s by "
+        "default, 0 turns it off)",
     )
     parser.add_argument("--config", type=Path, help="evaluation YAML (mission and worlds)")
     parser.add_argument("--stack-config", type=Path, help="stack YAML")

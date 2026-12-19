@@ -168,6 +168,10 @@ class EpisodeMetrics:
     wake would have escalated, so the episode wakes the cortex on Eq. (27) exactly when it
     reaches ``theta_0`` (``nan`` without such a decision).
 
+    Stop-then-snapshot (Milestone 13): ``settle_waits_ms`` holds, per interrupt raised after
+    waiting for the vehicle to come to rest, the wait from its request [ms];
+    ``settle_capped`` counts the waits that ended at ``ladder.t_settle_us`` instead.
+
     The arrays at the end feed pooled metrics (AUROC, effective rank) and are not exported.
     """
 
@@ -205,6 +209,8 @@ class EpisodeMetrics:
     interrupts_by_origin: dict[str, int]
     triggers: dict[str, int]
     gate_peak: float
+    settle_waits_ms: tuple[float, ...]
+    settle_capped: int
     max_level: int
     level_histogram: tuple[int, ...]
     latency_ms_p50: float
@@ -404,6 +410,8 @@ def episode_metrics(
         interrupts_by_origin=dict(sorted(origins.items())),
         triggers=dict(sorted(triggers.items())),
         gate_peak=gate_peak(log),
+        settle_waits_ms=tuple(float(w) / 1e3 for w in d.settle_wait_us[d.settle_wait_us >= 0]),
+        settle_capped=int(d.settle_capped.sum()),
         max_level=int(d.level.max()) if len(d) else 0,
         level_histogram=tuple(int(x) for x in levels),
         latency_ms_p50=p50,

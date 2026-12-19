@@ -96,7 +96,7 @@ def _parser() -> argparse.ArgumentParser:
         type=int,
         metavar="US",
         help="stop-then-snapshot at L3: wait up to US microseconds for the held vehicle to "
-        "come to rest before raising (ladder.t_settle_us; 0 turns it off)",
+        "come to rest before raising (ladder.t_settle_us; 2 s by default, 0 turns it off)",
     )
     return parser
 

@@ -731,7 +731,14 @@ def test_full_stack_flies_px4_and_lands_after_the_cortex_dies(
     cfg = StackConfig(
         model=tiny_cfg,
         ladder=LadderConfig(
-            t_det_us=2_000_000, n1=1, t1_us=300_000, n2=1, t2_us=300_000, n3=1, t3_us=300_000
+            t_det_us=2_000_000,
+            n1=1,
+            t1_us=300_000,
+            n2=1,
+            t2_us=300_000,
+            n3=1,
+            t3_us=300_000,
+            t_settle_us=0,
         ),
         bus=BusConfig(refractory_us=100_000, cortex_timeout_us=1_000_000),
     )
