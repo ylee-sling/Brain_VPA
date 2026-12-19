@@ -43,6 +43,7 @@ from ..models import SubcorticalModels
 from .common import (
     Stage1Config,
     TrainerCore,
+    adopt_renderer,
     base_parser,
     dump_config,
     fit,
@@ -334,6 +335,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     state = resolve_resume(args.resume, args.out, trainer.kind)
     if state is not None:
         resume(trainer, state, args.out)
+    adopt_renderer(trainer.models, data.renderer, source="the training state being resumed")
     task_scale = trainer.prepare_bilipschitz(data.train.episode_set)
     dump_config(cfg, args.out / "config.json")
     floor_note = "split-batch estimator" if cfg.vicreg.mode == "split" else cfg.vicreg.mode

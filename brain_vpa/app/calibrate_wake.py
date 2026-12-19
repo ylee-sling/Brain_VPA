@@ -13,8 +13,8 @@ Eq. (27) by ``--alpha`` (see :mod:`brain_vpa.eval.wake`)::
         --calibration runs/it0/calibration --flights 50 --workers 8
 
 The expert drives and the geometric milestone gate is used unless ``--policy learner`` or
-``--no-bootstrap`` is given. Pass the same ``--settle-us`` and ``--uncertainty-sustain``
-as the evaluations that will use the calibration.
+``--no-bootstrap`` is given. Pass the same ``--settle-us``, ``--uncertainty-sustain`` and
+``--renderer`` as the evaluations that will use the calibration.
 """
 
 from __future__ import annotations
@@ -29,6 +29,7 @@ from pathlib import Path
 from ..eval.wake import DEFAULT_FLIGHTS, DEFAULT_SEED_BASE, calibrate_wake, write_wake_calibration
 from .run_eval import (
     add_parallel_arguments,
+    add_renderer_argument,
     add_uncertainty_sustain_argument,
     apply_shared_options,
     load_eval_config,
@@ -79,6 +80,7 @@ def _parser() -> argparse.ArgumentParser:
         "default, 0 turns it off)",
     )
     add_uncertainty_sustain_argument(parser)
+    add_renderer_argument(parser)
     parser.add_argument("--config", type=Path, help="evaluation YAML (mission and worlds)")
     parser.add_argument("--stack-config", type=Path, help="stack YAML")
     parser.add_argument("--tiny", action="store_true", help="tiny random models (smoke runs)")

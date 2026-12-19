@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Any
 
 from ..config import StackConfig, from_mapping, load_yaml
+from ..embodiments.rendering import LEGACY_RENDERER, RENDERER_VERSION, RENDERERS
 from ..eval.dagger import BOOTSTRAP_RUNTIME, BOOTSTRAP_STACK
 from ..eval.registry import ARMS, FAMILIES
 from ..eval.report import write_report
@@ -41,6 +42,7 @@ from .calibration import calibrated_uncertainty_sustain
 
 __all__ = [
     "add_parallel_arguments",
+    "add_renderer_argument",
     "add_uncertainty_sustain_argument",
     "apply_shared_options",
     "load_eval_config",
@@ -102,7 +104,20 @@ def _parser() -> argparse.ArgumentParser:
         "come to rest before raising (ladder.t_settle_us; 2 s by default, 0 turns it off)",
     )
     add_uncertainty_sustain_argument(parser)
+    add_renderer_argument(parser)
     return parser
+
+
+def add_renderer_argument(parser: argparse.ArgumentParser) -> None:
+    """``--renderer`` (shared by the commands that fly missions)."""
+    parser.add_argument(
+        "--renderer",
+        type=int,
+        choices=RENDERERS,
+        help=f"how the worlds look to the camera (scenario.renderer): {RENDERER_VERSION}, the "
+        f"textured renderer (default since Milestone 13), or {LEGACY_RENDERER} for checkpoints "
+        "and calibrations made before it; a mismatch with them is refused",
+    )
 
 
 def add_uncertainty_sustain_argument(parser: argparse.ArgumentParser) -> None:
@@ -151,8 +166,8 @@ def add_parallel_arguments(parser: argparse.ArgumentParser) -> None:
 
 def apply_shared_options(cfg: EvalConfig, args: argparse.Namespace) -> EvalConfig:
     """The options that ``brain-vpa-eval`` and ``brain-vpa-calibrate-wake`` share: policy,
-    checkpoint, calibration, the bootstrap gate, the stop-then-snapshot and the UNCERTAINTY
-    sustain."""
+    checkpoint, calibration, the bootstrap gate, the stop-then-snapshot, the UNCERTAINTY
+    sustain and the renderer."""
     changes: dict[str, Any] = {}
     if args.policy is not None:
         changes["policy"] = args.policy
@@ -176,6 +191,8 @@ def apply_shared_options(cfg: EvalConfig, args: argparse.Namespace) -> EvalConfi
         overrides["fast.sustain"] = uncertainty_sustain(
             args.uncertainty_sustain, None if calibration is None else Path(calibration)
         )
+    if args.renderer is not None:
+        changes["scenario"] = dataclasses.replace(cfg.scenario, renderer=args.renderer)
     return dataclasses.replace(cfg, stack_overrides=overrides, runtime=runtime, **changes)
 
 

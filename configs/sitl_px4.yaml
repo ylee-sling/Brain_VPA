@@ -41,3 +41,5 @@ perception:
   obstacle_radius_m: 0.3
   fov_rad: 1.5
   depth_range_m: 8.0
+  renderer: 2                   # known_map camera: 2 textured (M13), 1 for M1-M12 checkpoints
+  texture_seed: 0               # colours and textures of the known_map world

@@ -120,6 +120,8 @@ def build_sitl_runtime(args: argparse.Namespace) -> SitlRuntime:
         )
         perception_cfg = dataclasses.replace(perception_cfg, obstacles_xy=centres)
     sitl = dataclasses.replace(sitl, link=link_cfg, perception=perception_cfg)
+    if perception_cfg.source == "known_map":  # frames of a bridge carry no renderer record
+        inputs.require_renderer(perception_cfg.renderer)
     spec = cfg.spec()
     device = device_profile(args.device_profile)
     report = models.parameter_report()

@@ -23,11 +23,17 @@ key                 shape, dtype            meaning
 Frames are consecutive decisions at the decision period. The goal latent of a sample is the
 encoding of the milestone frame (hindsight goals), so no goal images need to be stored.
 Mount a directory of such files and pass it as ``--data``.
+
+A shard written by ``brain-vpa-collect`` has a JSON sidecar (``<name>.json``) whose
+``scenario.renderer`` names the renderer of its frames; a sidecar from before Milestone 13
+has none and means renderer 1. :func:`dataset_renderer` reads them, and the trainers record
+the result in the checkpoint.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+import json
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any
@@ -38,12 +44,15 @@ import torch
 from torch import Tensor
 
 from ..contracts.packets import InterfaceSpec
+from ..embodiments.rendering import LEGACY_RENDERER, RENDERERS
 
 __all__ = [
     "Batch",
     "Episode",
     "EpisodeSet",
+    "dataset_renderer",
     "load_episodes",
+    "shard_renderer",
     "synthetic_episode",
     "synthetic_episodes",
     "write_synthetic_dataset",
@@ -290,6 +299,38 @@ class EpisodeSet:
         """Endless stream of uniformly sampled batches."""
         while True:
             yield self.batch(rng.integers(0, len(self), size=batch_size))
+
+
+def shard_renderer(path: str | Path) -> int | None:
+    """Renderer of one shard's frames, from its JSON sidecar: the scenario's ``renderer``,
+    :data:`~brain_vpa.embodiments.rendering.LEGACY_RENDERER` for a sidecar written before
+    Milestone 13, and ``None`` without a sidecar or a scenario (synthetic or external data)."""
+    sidecar = Path(path).with_suffix(".json")
+    try:
+        meta = json.loads(sidecar.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    scenario = meta.get("scenario") if isinstance(meta, dict) else None
+    if not isinstance(scenario, dict):
+        return None
+    version = int(scenario.get("renderer", LEGACY_RENDERER))
+    if version not in RENDERERS:
+        raise ValueError(f"{sidecar}: unknown renderer {version}")
+    return version
+
+
+def dataset_renderer(paths: Iterable[str | Path]) -> int | None:
+    """The one renderer of a set of shards (``None`` if none records one); shards of two
+    renderers are refused, since a model must learn one camera."""
+    found: dict[int, str] = {}
+    for path in paths:
+        version = shard_renderer(path)
+        if version is not None:
+            found.setdefault(version, Path(path).name)
+    if len(found) > 1:
+        example = ", ".join(f"{name} (renderer {v})" for v, name in sorted(found.items()))
+        raise ValueError(f"the episodes mix frames of different renderers: {example}")
+    return next(iter(found), None)
 
 
 def load_episodes(root: str | Path, *, limit: int | None = None) -> list[Episode]:

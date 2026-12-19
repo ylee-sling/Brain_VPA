@@ -66,6 +66,7 @@ from .missions import (
     MissionConfig,
     MissionPlant,
     MissionResult,
+    check_renderers,
     fly,
     mission_stack,
     mock_plant,
@@ -361,6 +362,8 @@ def _px4_loopback(
             source="known_map",
             obstacles_xy=tuple((float(x), float(y)) for x, y in scenario.obstacles_xy),
             obstacle_radius_m=scenario.obstacle_radius_m,
+            renderer=scenario.renderer,
+            texture_seed=scenario.seed,
         ),
     )
     clock = ManualClock()
@@ -391,6 +394,14 @@ def collect(
     stack_config = apply_overrides(base, cfg.stack_overrides)
     spec = stack_config.spec()
     fast_models = models if models is not None else seeded_models(spec, stack_config)
+    # The learner's checkpoint and the calibration must come from frames of the worlds'
+    # renderer (Milestone 13); the expert's iteration-0 collection has neither.
+    check_renderers(
+        cfg.scenario.renderer,
+        calibration_renderer=None if calibration is None else calibration.renderer,
+        calibration=cfg.calibration,
+        models=fast_models,
+    )
     encoder = text if text is not None else HashTextEncoder(spec.d_text)
     options = cfg.runtime_options()
     support = None

@@ -47,6 +47,7 @@ from ..models import SubcorticalModels
 from .common import (
     Stage2Config,
     TrainerCore,
+    adopt_renderer,
     base_parser,
     dump_config,
     fit,
@@ -259,6 +260,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         require_metric(cfg.validation.metric, trainer.validation_metrics(data.val.episode_set))
     if state is not None:
         resume(trainer, state, args.out)
+    adopt_renderer(
+        trainer.models,
+        data.renderer,
+        source="the training state being resumed"
+        if state is not None
+        else "the Stage 1 checkpoint",
+    )
+    if state is not None:
         scale = trainer.models.codec.scale.cpu()
     else:
         scale = trainer.calibrate_innovation_scale(data.train.episode_set)

@@ -51,6 +51,7 @@ from .missions import (
     MissionConfig,
     MissionResult,
     Outcome,
+    check_renderers,
     corridor_support,
     fly,
     mission_stack,
@@ -487,6 +488,13 @@ class _PairedFlights:
         )
         base = stack_cfg if self.calibration is None else self.calibration.apply(stack_cfg)
         self.configs = {item.arm_id: _arm_stack(item, base, cfg) for item in self.arms}
+        # The checkpoints and the calibration must come from frames of the worlds' renderer.
+        check_renderers(
+            cfg.scenario.renderer,
+            checkpoints=[c.checkpoint for c in self.configs.values() if c.checkpoint is not None],
+            calibration_renderer=None if self.calibration is None else self.calibration.renderer,
+            calibration=cfg.calibration,
+        )
         self.spec: InterfaceSpec = stack_cfg.spec()
         self.text = HashTextEncoder(self.spec.d_text)
         self.base_runtime = cfg.base_runtime()
@@ -501,6 +509,7 @@ class _PairedFlights:
                 key = (repr(config.model), config.checkpoint)
                 if key not in cache:
                     cache[key] = seeded_models(self.spec, config)
+                    check_renderers(self.cfg.scenario.renderer, models=cache[key])
                 self._models[name] = cache[key]
         return self._models[arm_id]
 

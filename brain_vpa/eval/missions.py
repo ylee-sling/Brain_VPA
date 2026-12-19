@@ -19,9 +19,10 @@ from __future__ import annotations
 import dataclasses
 import itertools
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from enum import Enum
+from pathlib import Path
 from typing import Any, Protocol
 
 import numpy as np
@@ -47,7 +48,8 @@ from ..diencephalon.hypothalamus.governor import Governor
 from ..diencephalon.hypothalamus.profiles import planning_profiles
 from ..diencephalon.thalamus.ood import OodMonitor
 from ..embodiments.quadrotor import MockQuadConfig, MockQuadrotor, Plant, QuadrotorEmbodiment
-from ..models import SubcorticalModels
+from ..embodiments.rendering import require_renderer
+from ..models import SubcorticalModels, checkpoint_renderer
 from ..numerics import KnnScore
 from ..platform.jetson import ORIN_NANO_SUPER_8GB, DeviceProfile
 from ..runtime.cortex_link import CortexInvocation
@@ -62,6 +64,7 @@ __all__ = [
     "MissionResult",
     "Outcome",
     "PreconditionPlanner",
+    "check_renderers",
     "corridor_support",
     "fly",
     "goal_precondition",
@@ -136,11 +139,17 @@ class MissionResult:
 
 
 def mock_plant(spec: InterfaceSpec, scenario: Scenario, altitude_m: float = 1.5) -> MockQuadrotor:
-    """The mock vehicle in ``scenario``'s world."""
+    """The mock vehicle in ``scenario``'s world, seen with the world's renderer and its seed
+    as the texture seed."""
     return MockQuadrotor(
         spec,
         scenario.obstacles_xy,
-        MockQuadConfig(obstacle_radius_m=scenario.obstacle_radius_m, altitude_m=altitude_m),
+        MockQuadConfig(
+            obstacle_radius_m=scenario.obstacle_radius_m,
+            altitude_m=altitude_m,
+            renderer=scenario.renderer,
+            texture_seed=scenario.seed,
+        ),
         start_xy=scenario.start_xy,
         yaw_rad=scenario.start_yaw_rad,
     )
@@ -343,6 +352,33 @@ def fly(
         the_runner.step()
         ticks += 1
     return MissionResult(outcome, duration, completion, final, ticks, the_runner.summary)
+
+
+def check_renderers(
+    renderer: int,
+    *,
+    checkpoints: Iterable[str | Path] = (),
+    calibration_renderer: int | None = None,
+    calibration: str | Path | None = None,
+    models: SubcorticalModels | None = None,
+) -> None:
+    """Refuse checkpoints, a calibration or models made from frames of another renderer than
+    the one the worlds render with (``scenario.renderer``; Milestone 13).
+
+    A checkpoint's record is read without loading its tensors (memory-mapped).
+    """
+    for path in sorted({str(p) for p in checkpoints}):
+        try:
+            payload = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+        except RuntimeError:  # written without the zip format: no memory map
+            payload = torch.load(path, map_location="cpu", weights_only=True)
+        require_renderer(checkpoint_renderer(payload), renderer, source=f"the checkpoint {path}")
+    if calibration is not None:
+        require_renderer(
+            calibration_renderer, renderer, source=f"the calibration {Path(calibration)}"
+        )
+    if models is not None:
+        require_renderer(models.renderer, renderer, source="the models")
 
 
 def seeded_models(spec: InterfaceSpec, cfg: StackConfig) -> SubcorticalModels:

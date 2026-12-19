@@ -40,6 +40,7 @@ import yaml
 
 from ..app.calibration import CALIBRATION_BANKS, CALIBRATION_YAML
 from ..config import StackConfig
+from ..embodiments.rendering import RENDERER_VERSION
 from ..training.calibrate import conformal_minimum
 from .runner import EvalConfig, run_paired
 
@@ -123,6 +124,7 @@ class WakeCalibration:
         outcomes: H7 outcomes of the flights.
         execution: workers, threads and wall time of the flights.
         warnings: too few flights for ``alpha``.
+        renderer: renderer of the flights' worlds (``scenario.renderer``).
     """
 
     theta0: float
@@ -138,6 +140,7 @@ class WakeCalibration:
     outcomes: dict[str, int] = field(default_factory=dict)
     execution: dict[str, Any] = field(default_factory=dict)
     warnings: tuple[str, ...] = ()
+    renderer: int = RENDERER_VERSION
 
     def summary(self) -> dict[str, Any]:
         """The ``wake`` block of ``summary.json`` (JSON-ready)."""
@@ -161,6 +164,7 @@ class WakeCalibration:
             "outcomes": dict(self.outcomes),
             "execution": dict(self.execution),
             "warnings": list(self.warnings),
+            "renderer": self.renderer,
         }
 
 
@@ -212,6 +216,7 @@ def calibrate_wake(
         outcomes=dict(sorted(outcomes.items())),
         execution=dict(result.execution),
         warnings=tuple(warnings),
+        renderer=cfg.scenario.renderer,
     )
 
 
@@ -247,5 +252,9 @@ def write_wake_calibration(directory: str | Path, wake: WakeCalibration) -> dict
     if summary_path.is_file():
         summary = json.loads(summary_path.read_text(encoding="utf-8"))
     summary["wake"] = block
+    # A calibration that recorded no renderer now has one: the flights' (a recorded one
+    # already matches it; the flights refuse another).
+    if summary.get("renderer") is None:
+        summary["renderer"] = wake.renderer
     summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     return block

@@ -58,11 +58,12 @@ from ..amygdala.attenuation import AttenuationConfig
 from ..basal_ganglia.milestone_fsm import conformal_threshold
 from ..cerebellum.forward import dispersion, filter_dispersion
 from ..diencephalon.thalamus.ood import NOVEL_SUSTAIN
+from ..embodiments.rendering import require_renderer
 from ..models import TINY_MODEL, ModelConfig, SubcorticalModels, checkpoint_routing
 from ..numerics import KnnScore
 from ..runtime.fast_loop import FastLoopConfig
 from .common import resolve_spec
-from .data import Episode, EpisodeSet, synthetic_episodes
+from .data import Episode, EpisodeSet, dataset_renderer, synthetic_episodes
 from .shards import cached_episodes
 
 __all__ = [
@@ -843,7 +844,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     if payload is not None:
         models.load_checkpoint(payload)
     models.to(torch.device(args.device)).eval()
-    summary: dict[str, Any] = {}
+    # The renderer of the held-out frames (shard sidecars) must be the checkpoint's: the
+    # thresholds and banks below hold only for the frames the models were trained on.
+    renderer = models.renderer
+    if args.data is not None:
+        try:
+            held_out = dataset_renderer(sorted(Path(args.data).glob("*.npz")))
+            if held_out is not None:
+                require_renderer(
+                    models.renderer,
+                    held_out,
+                    source="the checkpoint",
+                    remedy="calibrate on held-out episodes collected with its renderer",
+                )
+                renderer = held_out
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from None
+    summary: dict[str, Any] = {"renderer": renderer}
     if args.delay_log is not None:
         with np.load(args.delay_log) as log:
             delay = identify_delay(log["t_us"], log["command"], log["response"])

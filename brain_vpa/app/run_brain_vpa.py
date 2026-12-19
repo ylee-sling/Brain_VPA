@@ -38,7 +38,13 @@ from ..cortex.backends import LlamaCppBackend, LlmBackend, LlmPlanner, OpenAICom
 from ..cortex.planner import MockCortex, Planner
 from ..cortex.prompt import PlanDefaults
 from ..diencephalon.thalamus.ood import OodMonitor
-from ..embodiments.quadrotor import MockQuadrotor
+from ..embodiments.quadrotor import MockQuadConfig, MockQuadrotor
+from ..embodiments.rendering import (
+    LEGACY_RENDERER,
+    RENDERER_VERSION,
+    RENDERERS,
+    require_renderer,
+)
 from ..hippocampus.swr.registry import Registry
 from ..models import TINY_MODEL, SubcorticalModels
 from ..platform.jetson import CortexFootprint, device_profile, online_memory_plan
@@ -91,6 +97,17 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--device-profile", default="jetson-orin-nano-super-8gb")
     parser.add_argument("--tiny", action="store_true", help="tiny random models, for smoke tests")
     parser.add_argument("--seed", type=int, help="override the configured seed")
+    parser.add_argument(
+        "--renderer",
+        type=int,
+        choices=RENDERERS,
+        default=RENDERER_VERSION,
+        help=f"camera renderer of the mock world (default {RENDERER_VERSION}; "
+        f"{LEGACY_RENDERER} for checkpoints trained before Milestone 13)",
+    )
+    parser.add_argument(
+        "--texture-seed", type=int, default=0, help="colours and textures of the mock world"
+    )
     parser.add_argument("--json", type=Path, help="write the run summary to this file")
     return parser
 
@@ -126,6 +143,16 @@ class StackInputs:
     rules: RuleEngine | None
     support: LatentSupport | None
     ood: OodMonitor | None
+    calibration_renderer: int | None = None
+
+    def require_renderer(self, renderer: int) -> None:
+        """Refuse models or a calibration made from frames of another renderer than the
+        camera's."""
+        try:
+            require_renderer(self.models.renderer, renderer, source="the checkpoint")
+            require_renderer(self.calibration_renderer, renderer, source="the calibration")
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from None
 
 
 def load_stack_inputs(args: argparse.Namespace) -> StackInputs:
@@ -152,7 +179,8 @@ def load_stack_inputs(args: argparse.Namespace) -> StackInputs:
         rules = RuleEngine(registry.rules())
     support = None if calibration is None else calibration.support()
     ood = None if calibration is None else calibration.ood_monitor()
-    return StackInputs(cfg, models, rules, support, ood)
+    renderer = None if calibration is None else calibration.renderer
+    return StackInputs(cfg, models, rules, support, ood, renderer)
 
 
 def build_runtime(args: argparse.Namespace) -> tuple[Stack, dict[str, Any]]:
@@ -178,7 +206,10 @@ def build_runtime(args: argparse.Namespace) -> tuple[Stack, dict[str, Any]]:
     obstacles = np.array(
         [[float(v) for v in item.split(",")] for item in args.obstacles.split(";") if item]
     ).reshape(-1, 2)
-    plant = MockQuadrotor(spec, obstacles)
+    inputs.require_renderer(args.renderer)
+    plant = MockQuadrotor(
+        spec, obstacles, MockQuadConfig(renderer=args.renderer, texture_seed=args.texture_seed)
+    )
     stack = build_stack(
         cfg,
         plant,

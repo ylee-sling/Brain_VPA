@@ -38,9 +38,10 @@ from torch import Tensor, nn
 
 from ..config import from_mapping, load_yaml, to_mapping
 from ..contracts.packets import InterfaceSpec, quadrotor_px4_sitl_spec
+from ..embodiments.rendering import require_renderer
 from ..models import TINY_MODEL, ModelConfig, SubcorticalModels
 from ..torch_utils import backward
-from .data import Batch, synthetic_episodes
+from .data import Batch, dataset_renderer, synthetic_episodes
 from .loader import (
     TRAIN_STREAM,
     VALIDATION_NOISE,
@@ -66,8 +67,10 @@ __all__ = [
     "TrainerCore",
     "TrainingData",
     "ValidationConfig",
+    "adopt_renderer",
     "base_parser",
     "cosine_lr",
+    "data_renderer",
     "fit",
     "load_config",
     "open_training_data",
@@ -327,6 +330,34 @@ class TrainingData:
     train: StepBatches
     val: StepBatches | None
     lines: list[str]  # what was opened, for the console
+    renderer: int | None = None  # renderer of the frames (None: not recorded, e.g. synthetic)
+
+
+def data_renderer(*directories: Path | None) -> int | None:
+    """The renderer of the shards under ``directories`` (their JSON sidecars), one for all."""
+    paths = [p for d in directories if d is not None for p in sorted(Path(d).glob("*.npz"))]
+    try:
+        return dataset_renderer(paths)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
+
+
+def adopt_renderer(models: SubcorticalModels, renderer: int | None, *, source: str) -> None:
+    """Record the renderer of the training frames on ``models``, after refusing weights
+    (``source``: a training state or a Stage 1 checkpoint) trained on another renderer's.
+    Without a recorded renderer (synthetic data) the models keep theirs."""
+    if renderer is None:
+        return
+    try:
+        require_renderer(
+            models.renderer,
+            renderer,
+            source=source,
+            remedy="train on frames of one renderer (start a new run directory for new imagery)",
+        )
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
+    models.renderer = renderer
 
 
 def _cached(
@@ -357,6 +388,7 @@ def open_training_data(
     off the validation episodes (``--val-data``, else a hash split by file name)."""
     source: EpisodeSource
     held_out: EpisodeSource | None = None
+    renderer: int | None = None
     if args.synthetic:
         episodes = synthetic_episodes(
             spec, n_episodes=synthetic.n_episodes, length=synthetic.length, seed=optim.seed
@@ -368,6 +400,7 @@ def open_training_data(
         source = _cached(args.data, None if cache_dir is None else Path(cache_dir), spec, log)
         if getattr(args, "val_data", None) is not None:
             held_out = _cached(args.val_data, None, spec, log)
+        renderer = data_renderer(Path(args.data), getattr(args, "val_data", None))
     else:
         raise SystemExit("pass --data DIR (mounted episodes) or --synthetic")
     if held_out is None:
@@ -382,14 +415,17 @@ def open_training_data(
         )
 
     train = batches(source, TRAIN_STREAM)
-    lines = [f"train: {source.describe()}, {train.usable_steps} usable steps"]
+    lines = [
+        f"train: {source.describe()}, {train.usable_steps} usable steps, frames of "
+        + ("no recorded renderer" if renderer is None else f"renderer {renderer}")
+    ]
     val = None
     if held_out is not None:
         val = batches(held_out, VALIDATION_STREAM)
         lines.append(f"validation: {held_out.describe()}, {val.usable_steps} usable steps")
     else:
         lines.append("validation: off (no held-out episodes)")
-    return TrainingData(train=train, val=val, lines=lines)
+    return TrainingData(train=train, val=val, lines=lines, renderer=renderer)
 
 
 # ---------------------------------------------------------------------------

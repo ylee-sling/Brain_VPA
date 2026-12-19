@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from ..rendering import RENDERER_VERSION, RENDERERS
+
 __all__ = ["PerceptionConfig", "Px4LinkConfig", "Px4SitlConfig", "SafetyEnvelope"]
 
 
@@ -143,6 +145,8 @@ class PerceptionConfig:
         obstacles_xy: cylinder centres in the ENU world frame [m].
         obstacle_radius_m, fov_rad, depth_range_m: cylinder radius, camera field of view and
             depth range, as in the mock plant.
+        renderer, texture_seed: renderer version and the world's texture seed, as in the mock
+            plant (renderer 1 for checkpoints trained before Milestone 13).
     """
 
     source: str = "known_map"
@@ -150,10 +154,14 @@ class PerceptionConfig:
     obstacle_radius_m: float = 0.3
     fov_rad: float = 1.5
     depth_range_m: float = 8.0
+    renderer: int = RENDERER_VERSION
+    texture_seed: int = 0
 
     def __post_init__(self) -> None:
         if self.source not in ("known_map", "external"):
             raise ValueError("perception source must be 'known_map' or 'external'")
+        if self.renderer not in RENDERERS:
+            raise ValueError(f"perception renderer must be one of {RENDERERS}")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
