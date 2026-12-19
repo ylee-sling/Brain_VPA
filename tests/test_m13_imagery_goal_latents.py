@@ -11,6 +11,8 @@
 * F3 Renderer 2: a textured, place-dependent world whose frames move continuously with the
   pose (no flips), the same in every process and in both plants; checkpoints, calibrations
   and shards record the renderer of their frames, and a mismatch is refused.
+* F4 Eq. (30) on pairs from each sample's own episode (near and far), encoded outside the
+  VICReg batch, with the M3 stretch reported on held-out pairs.
 """
 
 from __future__ import annotations
@@ -75,11 +77,19 @@ from brain_vpa.training.calibrate import (
     conformal_minimum,
     longest_run,
 )
+from brain_vpa.training.common import OptimConfig, Stage1Config
 from brain_vpa.training.data import (
     EpisodeSet,
+    PairSampling,
     dataset_renderer,
     shard_renderer,
     synthetic_episodes,
+)
+from brain_vpa.training.loader import MemorySource, StepBatches
+from brain_vpa.training.losses import (
+    bilipschitz_loss,
+    bilipschitz_pair_loss,
+    stretch_metrics,
 )
 
 REPO = Path(__file__).resolve().parents[1]
@@ -519,3 +529,124 @@ def test_configurations_state_the_renderer(spec: InterfaceSpec) -> None:
     sitl = yaml.safe_load((REPO / "configs" / "sitl_px4.yaml").read_text())["perception"]
     assert sitl["renderer"] == 2 and sitl["texture_seed"] == 0
     assert MockQuadrotor(spec, np.zeros((0, 2))).cfg.renderer == RENDERER_VERSION
+
+
+# ===========================================================================
+# F4. Eq. (30) on same-episode pairs
+# ===========================================================================
+def test_pair_sampling_stays_inside_each_episode() -> None:
+    sampling = PairSampling(near_probability=0.5, near_steps=4)
+    rng = np.random.default_rng(0)
+    lengths = rng.integers(2, 30, size=5000)
+    steps = rng.integers(0, lengths)
+    partner, near = sampling.draw(lengths, steps, rng)
+    assert ((partner >= 0) & (partner < lengths)).all() and (partner != steps).all()
+    assert (np.abs(partner - steps)[near] <= 4).all()
+    assert 0.45 < near.mean() < 0.55
+    again = sampling.draw(lengths, steps, np.random.default_rng(1))
+    assert np.array_equal(again[0], sampling.draw(lengths, steps, np.random.default_rng(1))[0])
+    with pytest.raises(ValueError):
+        PairSampling(near_steps=0)
+
+
+def test_batches_carry_partners_from_the_same_episode_and_the_same_samples(
+    spec: InterfaceSpec,
+) -> None:
+    episodes = synthetic_episodes(spec, n_episodes=3, length=30, seed=2)
+    source = MemorySource(episodes, ["a", "b", "c"])
+    options = {"nu": 5, "batch_size": 16, "seed": 3, "stream": 1}
+    plain = StepBatches(source, spec, **options)
+    paired = StepBatches(source, spec, pairs=PairSampling(), **options)
+    a, b = plain[4], paired[4]
+    assert a.views_pair is None and b.views_pair is not None and b.task_state_pair is not None
+    assert torch.equal(a.views, b.views) and torch.equal(a.task_state, b.task_state)  # type: ignore[arg-type]
+    for i in range(16):  # each partner's task state is a row of the sample's own episode
+        row = b.task_state[i].numpy()  # type: ignore[index]
+        owner = next(e for e in episodes if (e.task_state == row).all(axis=1).any())  # type: ignore[union-attr]
+        assert (owner.task_state == b.task_state_pair[i].numpy()).all(axis=1).any()  # type: ignore[union-attr]
+    assert torch.equal(b.views_pair, paired[4].views_pair)  # type: ignore[arg-type]
+
+
+def test_pair_loss_is_eq30_and_the_batch_mode_keeps_its_permutation() -> None:
+    generator = torch.Generator().manual_seed(0)
+    z, y = torch.randn(32, 8, generator=generator), torch.randn(32, 5, generator=generator)
+    z2, y2 = torch.randn(32, 8, generator=generator), torch.randn(32, 5, generator=generator)
+    dz, dy = (z - z2).norm(dim=1) / 2.0, (y - y2).norm(dim=1)
+    by_hand = (
+        torch.relu(0.5 * dy / 3.0 - dz) ** 2 * (dy > 0.05) + torch.relu(dz - 4.0 * dy / 3.0) ** 2
+    ).mean()
+    value = bilipschitz_pair_loss(
+        z, z2, y, y2, mu0=0.5, l0=4.0, nuisance_scale=0.05, z_scale=2.0, y_scale=3.0
+    )
+    assert torch.allclose(value, by_hand)
+    seed = torch.Generator().manual_seed(9)
+    partner = torch.randperm(32, generator=torch.Generator().manual_seed(9))
+    batch_mode = bilipschitz_loss(z, y, mu0=0.5, l0=4.0, nuisance_scale=0.05, generator=seed)
+    assert torch.equal(
+        batch_mode,
+        bilipschitz_pair_loss(z, z[partner], y, y[partner], mu0=0.5, l0=4.0, nuisance_scale=0.05),
+    )
+    with pytest.raises(ValueError):
+        bilipschitz_pair_loss(z, z2, y, y2, mu0=5.0, l0=4.0, nuisance_scale=0.05)
+
+
+def test_stretch_metrics_estimate_the_m3_constants() -> None:
+    rng = np.random.default_rng(0)
+    dy = rng.uniform(0.1, 2.0, size=4000)
+    near = np.arange(4000) < 2000
+    dz = np.where(near, 2.0 * dy, 0.7 * dy)
+    dz[:50] = 3.0 * dy[:50]  # a few near pairs stretched more: the 99th percentile sees them
+    out = stretch_metrics(dz, dy, dy, near, nuisance_scale=0.05)
+    assert out["stretch_local"] == pytest.approx(3.0) and out["stretch_min"] == pytest.approx(0.7)
+    assert out["stretch_ratio"] == pytest.approx(3.0 / 0.7) and math.isnan(out["hover_dstale"])
+    hover = stretch_metrics(
+        [0.01, 0.2], [0.001, 0.002], [0.001, 0.002], [True, True], nuisance_scale=0.05
+    )
+    assert hover["hover_dstale"] == pytest.approx(0.2, rel=0.02) and hover["pairs_hover"] == 2
+    assert math.isnan(hover["stretch_local"]) and math.isnan(hover["stretch_min"])
+
+
+def test_stage1_trains_on_episode_pairs_and_reports_the_stretch(
+    spec: InterfaceSpec, tiny_cfg: ModelConfig
+) -> None:
+    data = EpisodeSet(synthetic_episodes(spec, n_episodes=3, length=40, seed=1), spec, nu=5)
+    for mode in ("episode", "batch"):
+        cfg = Stage1Config(
+            model=tiny_cfg,
+            optim=OptimConfig(batch_size=8, max_steps=2, warmup_steps=1),
+            bilipschitz_pairs=mode,
+        )
+        assert (cfg.training_pairs() is not None) == (mode == "episode")
+        assert cfg.validation_pairs() is not None  # both modes measure the stretch
+        trainer = train_stage1_jepa.Stage1Trainer(spec, cfg, torch.device("cpu"))
+        trainer.prepare_bilipschitz(data)
+        rng = np.random.default_rng(0)
+        batch = next(data.batches(8, rng, pairs=cfg.training_pairs()))
+        terms = trainer.losses(batch)
+        assert (terms.z_pair is not None) == (mode == "episode")
+        if terms.z_pair is not None:
+            assert terms.z_pair.requires_grad  # the partner trains the online encoder too
+        assert math.isfinite(float(trainer.step(batch)["bilipschitz"]))
+        validation = [
+            data.batch(
+                rng.integers(0, len(data), size=8), pairs=cfg.validation_pairs(), pair_rng=rng
+            )
+            for _ in range(4)
+        ]
+        scores = trainer.validate(validation)
+        assert {"stretch_local", "stretch_min", "stretch_ratio"} <= set(scores)
+        assert all(math.isfinite(scores[k]) for k in ("stretch_local", "stretch_min"))
+        assert {"stretch_local", "hover_dstale"} <= trainer.validation_metrics(data)
+    # Negative control: the episode mode refuses a batch without partners.
+    cfg = Stage1Config(model=tiny_cfg, optim=OptimConfig(batch_size=8))
+    trainer = train_stage1_jepa.Stage1Trainer(spec, cfg, torch.device("cpu"))
+    with pytest.raises(ValueError, match="partners"):
+        trainer.losses(next(data.batches(8, np.random.default_rng(0))))
+
+
+def test_stage1_yaml_states_the_new_defaults() -> None:
+    data = yaml.safe_load((REPO / "configs" / "train_stage1.yaml").read_text())
+    assert data["bilipschitz_pairs"] == "episode" == Stage1Config().bilipschitz_pairs
+    assert data["pairs"] == dataclasses.asdict(PairSampling())
+    with pytest.raises(ValueError, match="bilipschitz_pairs"):
+        Stage1Config(bilipschitz_pairs="world")

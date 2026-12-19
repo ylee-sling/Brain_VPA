@@ -24,6 +24,11 @@ Frames are consecutive decisions at the decision period. The goal latent of a sa
 encoding of the milestone frame (hindsight goals), so no goal images need to be stored.
 Mount a directory of such files and pass it as ``--data``.
 
+Eq. (30) pairs (Milestone 13). With a :class:`PairSampling`, every sample also gets a partner
+frame from its own episode, so from the same world: a near partner a few decisions away, or a
+far one anywhere else in the episode. The partners are extra frames, outside the batch that
+VICReg's split-batch estimator sees (Proposition 7 needs an i.i.d. batch).
+
 A shard written by ``brain-vpa-collect`` has a JSON sidecar (``<name>.json``) whose
 ``scenario.renderer`` names the renderer of its frames; a sidecar from before Milestone 13
 has none and means renderer 1. :func:`dataset_renderer` reads them, and the trainers record
@@ -50,6 +55,7 @@ __all__ = [
     "Batch",
     "Episode",
     "EpisodeSet",
+    "PairSampling",
     "dataset_renderer",
     "load_episodes",
     "shard_renderer",
@@ -146,7 +152,49 @@ class Episode:
         return Episode(**arrays)
 
 
-VIEW_FIELDS = ("views", "views_next", "views_goal")
+VIEW_FIELDS = ("views", "views_next", "views_goal", "views_pair")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class PairSampling:
+    """Partners of Eq. (30) inside each sample's own episode (Milestone 13).
+
+    Attributes:
+        near_probability: share of near partners, ``1 .. near_steps`` decisions before or
+            after the sample (reflected at the episode's ends): they measure the local stretch
+            of ``E_psi`` (Eq. 30's upper term, and hover sensitivity).
+        near_steps: largest offset of a near partner [decisions].
+
+    The other partners are uniform over the episode's other frames: the same world, another
+    place, for Eq. 30's lower term. Pairs across worlds, which a batch permutation mostly
+    gives, compare task states whose frames have no relation.
+    """
+
+    near_probability: float = 0.5
+    near_steps: int = 10
+
+    def __post_init__(self) -> None:
+        if not 0.0 <= self.near_probability <= 1.0 or self.near_steps < 1:
+            raise ValueError("need 0 <= near_probability <= 1 and near_steps >= 1")
+
+    def draw(
+        self, lengths: npt.NDArray[np.int64], steps: npt.NDArray[np.int64], rng: np.random.Generator
+    ) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.bool_]]:
+        """Partner frame of each sample (``steps`` in episodes of ``lengths`` >= 2 frames),
+        never the sample itself, and whether it was drawn near."""
+        n = steps.shape[0]
+        near: npt.NDArray[np.bool_] = np.asarray(rng.random(n) < self.near_probability)
+        offset = rng.integers(1, self.near_steps + 1, size=n)
+        sign = np.where(rng.random(n) < 0.5, -1, 1)
+        far = rng.integers(0, lengths - 1)  # uniform over the other frames
+        far = far + (far >= steps)
+        close = steps + sign * offset
+        outside = (close < 0) | (close >= lengths)
+        close = np.where(outside, steps - sign * offset, close)  # reflect at the ends
+        close = np.clip(close, 0, lengths - 1)
+        close = np.where(close == steps, np.where(steps > 0, steps - 1, steps + 1), close)
+        partners = np.where(near, close, far).astype(np.int64)
+        return partners, near
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -165,6 +213,9 @@ class Batch:
         u: ``(B,)`` int64; c_text: ``(B, d_c)``.
         shield: ``(B,)`` bool; geometry: ``(B, 3 + n_sec)`` or ``None``;
         task_state: ``(B, d_y)`` or ``None``.
+        views_pair, task_state_pair: the Eq. (30) partner of each sample, from its own
+            episode (``(B, B_v, C, H, W)``, ``(B, d_y)``), and pair_near: ``(B,)`` bool, drawn
+            near; ``None`` without a :class:`PairSampling` or task states.
     """
 
     views: Tensor
@@ -179,6 +230,9 @@ class Batch:
     shield: Tensor
     geometry: Tensor | None
     task_state: Tensor | None
+    views_pair: Tensor | None = None
+    task_state_pair: Tensor | None = None
+    pair_near: Tensor | None = None
 
     def _map(self, function: Any) -> Batch:
         values: dict[str, Any] = {}
@@ -248,15 +302,24 @@ class EpisodeSet:
         frames = torch.from_numpy(np.stack([self._episodes[i].views[t + offset] for i, t in pairs]))
         return frames if raw else frames.float().div_(255.0)
 
-    def batch(self, picks: npt.NDArray[np.int64], *, raw_views: bool = False) -> Batch:
+    def batch(
+        self,
+        picks: npt.NDArray[np.int64],
+        *,
+        raw_views: bool = False,
+        pairs: PairSampling | None = None,
+        pair_rng: np.random.Generator | None = None,
+    ) -> Batch:
         """Assemble the samples with indices ``picks`` into the usable-step index.
 
         ``raw_views`` keeps the frames as ``uint8`` (the transport form of :class:`Batch`).
+        With ``pairs`` (and task states), each sample also gets its Eq. (30) partner from its
+        own episode, drawn with ``pair_rng``.
         """
-        pairs = self._index[picks]
+        index = self._index[picks]
         horizon = self.spec.horizon_knots
-        episodes = [self._episodes[i] for i, _ in pairs]
-        steps = [int(t) for _, t in pairs]
+        episodes = [self._episodes[i] for i, _ in index]
+        steps = [int(t) for _, t in index]
         samples = list(zip(episodes, steps, strict=True))
 
         def rows(name: str) -> Tensor:
@@ -280,9 +343,29 @@ class EpisodeSet:
             bool(e.shield_active[t]) if e.shield_active is not None else False for e, t in samples
         ]
         goal = torch.from_numpy(np.stack([e.views[int(e.milestone[t])] for e, t in samples]))
+        views_pair = task_state_pair = pair_near = None
+        if pairs is not None and self.has_task_state:
+            if pair_rng is None:
+                raise ValueError("pair sampling needs a random generator")
+            lengths = np.array([len(e) for e in episodes], dtype=np.int64)
+            partner, near = pairs.draw(lengths, np.asarray(steps, dtype=np.int64), pair_rng)
+            frames = torch.from_numpy(
+                np.stack([e.views[int(p)] for e, p in zip(episodes, partner, strict=True)])
+            )
+            views_pair = frames if raw_views else frames.float().div_(255.0)
+            task_state_pair = torch.from_numpy(
+                np.stack(
+                    [
+                        e.task_state[int(p)]
+                        for e, p in zip(episodes, partner, strict=True)
+                        if e.task_state is not None
+                    ]
+                )
+            )
+            pair_near = torch.from_numpy(near)
         return Batch(
-            views=self._frames(pairs, 0, raw=raw_views),
-            views_next=self._frames(pairs, self.nu, raw=raw_views),
+            views=self._frames(index, 0, raw=raw_views),
+            views_next=self._frames(index, self.nu, raw=raw_views),
             views_goal=goal if raw_views else goal.float().div_(255.0),
             state=rows("state"),
             a_bar=rows("action"),
@@ -293,12 +376,19 @@ class EpisodeSet:
             shield=torch.tensor(shield, dtype=torch.bool),
             geometry=rows("geometry") if self.has_geometry else None,
             task_state=rows("task_state") if self.has_task_state else None,
+            views_pair=views_pair,
+            task_state_pair=task_state_pair,
+            pair_near=pair_near,
         )
 
-    def batches(self, batch_size: int, rng: np.random.Generator) -> Iterator[Batch]:
-        """Endless stream of uniformly sampled batches."""
+    def batches(
+        self, batch_size: int, rng: np.random.Generator, *, pairs: PairSampling | None = None
+    ) -> Iterator[Batch]:
+        """Endless stream of uniformly sampled batches (with Eq. 30 partners drawn by the
+        same generator if ``pairs`` is given)."""
         while True:
-            yield self.batch(rng.integers(0, len(self), size=batch_size))
+            picks = rng.integers(0, len(self), size=batch_size)
+            yield self.batch(picks, pairs=pairs, pair_rng=rng if pairs is not None else None)
 
 
 def shard_renderer(path: str | Path) -> int | None:

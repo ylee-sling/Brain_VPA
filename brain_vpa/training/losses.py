@@ -22,13 +22,16 @@ from ..cerebellum.forward import ensemble_mean
 from ..models import SubcorticalModels
 
 __all__ = [
+    "HOVER_SCALE",
     "bilipschitz_loss",
+    "bilipschitz_pair_loss",
     "copycat_swap_test",
     "euler_chunk",
     "fel_loss",
     "flow_matching_loss",
     "innovation_scale",
     "perturb_command",
+    "stretch_metrics",
     "swap_loss",
     "tail_start_knot",
     "task_distance_scale",
@@ -46,7 +49,7 @@ def bilipschitz_loss(
     z_scale: float | Tensor = 1.0,
     y_scale: float | Tensor = 1.0,
 ) -> Tensor:
-    """Eq. (30) on random pairs of the batch.
+    """Eq. (30) on random pairs of the batch (Milestones 1-12; ``bilipschitz_pairs: batch``).
 
     ``E[(mu0 ||y - y'|| - ||z - z'||)_+^2 + (||z - z'|| - L0 ||y - y'||)_+^2]`` with the first
     term applied only to pairs whose task states differ by more than ``nuisance_scale``.
@@ -66,19 +69,100 @@ def bilipschitz_loss(
         z_scale, y_scale: units of the latent and task-state distances (positive; a tensor
             unit is used as is, without a host check).
     """
+    partner = torch.randperm(z.shape[0], generator=generator, device="cpu").to(z.device)
+    return bilipschitz_pair_loss(
+        z,
+        z[partner],
+        y,
+        y[partner],
+        mu0=mu0,
+        l0=l0,
+        nuisance_scale=nuisance_scale,
+        z_scale=z_scale,
+        y_scale=y_scale,
+    )
+
+
+def bilipschitz_pair_loss(
+    z: Tensor,
+    z_pair: Tensor,
+    y: Tensor,
+    y_pair: Tensor,
+    *,
+    mu0: float,
+    l0: float,
+    nuisance_scale: float,
+    z_scale: float | Tensor = 1.0,
+    y_scale: float | Tensor = 1.0,
+) -> Tensor:
+    """Eq. (30) on given pairs ``(z, z_pair)`` with task states ``(y, y_pair)``, in the units
+    of :func:`bilipschitz_loss`. Since Milestone 13 the partners come from each sample's own
+    episode (:class:`~brain_vpa.training.data.PairSampling`), so every pair shares a world."""
     if mu0 > l0:
         raise ValueError("need mu0 <= l0")
     for unit in (z_scale, y_scale):  # a tensor unit stays on its device, unchecked
         if not isinstance(unit, Tensor) and not unit > 0.0:
             raise ValueError("the distance units must be positive")
-    partner = torch.randperm(z.shape[0], generator=generator, device="cpu").to(z.device)
-    dz = torch.linalg.vector_norm(z - z[partner], dim=-1) / z_scale
-    dy_raw = torch.linalg.vector_norm(y - y[partner], dim=-1)
+    dz = torch.linalg.vector_norm(z - z_pair, dim=-1) / z_scale
+    dy_raw = torch.linalg.vector_norm(y - y_pair, dim=-1)
     dy = dy_raw / y_scale
     lower = torch.relu(mu0 * dy - dz) ** 2 * (dy_raw > nuisance_scale)
     upper = torch.relu(dz - l0 * dy) ** 2
     loss: Tensor = (lower + upper).mean()
     return loss
+
+
+#: Task-state distance below which a pair counts as hovering (M3 hover sensitivity) [m].
+HOVER_SCALE = 0.005
+
+
+def stretch_metrics(
+    dz: npt.ArrayLike,
+    dy_raw: npt.ArrayLike,
+    dy: npt.ArrayLike,
+    near: npt.ArrayLike,
+    *,
+    nuisance_scale: float,
+    hover_scale: float = HOVER_SCALE,
+) -> dict[str, float]:
+    """M3 estimates from same-world pairs, distances in M3 units (``dz`` over
+    ``sqrt(2 d) gamma_bar``, ``dy`` over ``r_y``; ``dy_raw`` in the units of ``y``):
+
+    * ``stretch_local``: 99th percentile of ``dz / dy`` over near pairs beyond the nuisance
+      scale, the local Lipschitz constant ``L_E`` (Eq. 30 asks at most ``L0``);
+    * ``stretch_min``: 1st percentile of ``dz / dy`` over far pairs beyond the nuisance scale,
+      the minimum stretch ``mu_E`` (Eq. 30 asks at least ``mu0``);
+    * ``stretch_ratio``: their ratio, the distortion of the latent map;
+    * ``hover_dstale``: 99th percentile of ``dz`` over pairs closer than ``hover_scale``, which
+      is ``D_stale`` of Eq. (37) between two frames of a hovering vehicle (compare with
+      ``kappa_stale``).
+
+    ``nan`` where no pair qualifies; ``pairs_near``, ``pairs_far`` and ``pairs_hover`` count
+    the pairs behind each estimate.
+    """
+    dz_a = np.asarray(dz, dtype=np.float64)
+    raw = np.asarray(dy_raw, dtype=np.float64)
+    dy_a = np.asarray(dy, dtype=np.float64)
+    is_near = np.asarray(near, dtype=bool)
+    moving = raw > nuisance_scale
+    ratio = np.divide(dz_a, dy_a, out=np.full_like(dz_a, np.nan), where=dy_a > 0.0)
+    local = ratio[is_near & moving]
+    spread = ratio[~is_near & moving]
+    hover = dz_a[raw < hover_scale]
+
+    def quantile(values: npt.NDArray[np.float64], q: float) -> float:
+        return float(np.quantile(values, q)) if values.size else math.nan
+
+    lip, mu = quantile(local, 0.99), quantile(spread, 0.01)
+    return {
+        "stretch_local": lip,
+        "stretch_min": mu,
+        "stretch_ratio": lip / mu if mu > 0.0 else math.nan,
+        "hover_dstale": quantile(hover, 0.99),
+        "pairs_near": float(local.size),
+        "pairs_far": float(spread.size),
+        "pairs_hover": float(hover.size),
+    }
 
 
 def task_distance_scale(task_states: Sequence[npt.ArrayLike]) -> float:

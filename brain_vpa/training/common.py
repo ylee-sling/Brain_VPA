@@ -41,7 +41,7 @@ from ..contracts.packets import InterfaceSpec, quadrotor_px4_sitl_spec
 from ..embodiments.rendering import require_renderer
 from ..models import TINY_MODEL, ModelConfig, SubcorticalModels
 from ..torch_utils import backward
-from .data import Batch, dataset_renderer, synthetic_episodes
+from .data import Batch, PairSampling, dataset_renderer, synthetic_episodes
 from .loader import (
     TRAIN_STREAM,
     VALIDATION_NOISE,
@@ -85,7 +85,8 @@ __all__ = [
 
 STATE_VERSION = 1
 RESUME_AUTO = "auto"
-MAXIMISED = frozenset({"rank", "selector_acc"})  # validation metrics where higher is better
+# Validation metrics where higher is better.
+MAXIMISED = frozenset({"rank", "selector_acc", "stretch_min"})
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -202,6 +203,12 @@ class Stage1Config:
         lambda_pred: weight of the latent prediction loss.
         lambda_reg, mu0, l0, nuisance_scale: bi-Lipschitz regulariser of Eq. (30); used only
             when the data carries simulator task states.
+        bilipschitz_pairs: the pairs of Eq. (30). ``"episode"`` (default since Milestone 13):
+            each sample with a partner frame from its own episode (:attr:`pairs`), encoded
+            outside the VICReg batch. ``"batch"``: a random permutation of the batch, mostly
+            pairs across worlds (Milestones 1-12; the control arm).
+        pairs: near and far partners for ``"episode"``. Validation draws them in both modes,
+            for the M3 stretch metrics.
         bilipschitz_units: units of ``mu0`` and ``l0``. ``"scaled"`` (default): the M3 ratio
             ``sqrt(2 d) gamma_bar / r_y``, with the running latent scale ``gamma_bar`` and
             the task-state spread ``r_y`` of the training data (``sqrt(2 tr Cov(y))``), so the
@@ -228,13 +235,26 @@ class Stage1Config:
     l0: float = 4.0
     nuisance_scale: float = 0.05
     bilipschitz_units: str = "scaled"
+    bilipschitz_pairs: str = "episode"
+    pairs: PairSampling = field(default_factory=PairSampling)
     lambda_aux: float = 0.5
 
     def __post_init__(self) -> None:
         if self.bilipschitz_units not in ("scaled", "raw"):
             raise ValueError("bilipschitz_units must be 'scaled' or 'raw'")
+        if self.bilipschitz_pairs not in ("episode", "batch"):
+            raise ValueError("bilipschitz_pairs must be 'episode' or 'batch'")
         if not 0.0 <= self.mu0 <= self.l0:
             raise ValueError("need 0 <= mu0 <= l0")
+
+    def training_pairs(self) -> PairSampling | None:
+        """Partners the training batches carry: in ``"episode"`` mode with Eq. (30) on."""
+        on = self.bilipschitz_pairs == "episode" and self.lambda_reg > 0.0
+        return self.pairs if on else None
+
+    def validation_pairs(self) -> PairSampling | None:
+        """Partners of the validation batches: in both modes, for the M3 stretch metrics."""
+        return self.pairs if self.lambda_reg > 0.0 else None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -383,9 +403,13 @@ def open_training_data(
     loader: LoaderConfig,
     validation: ValidationConfig,
     log: Callable[[str], None] = print,
+    train_pairs: PairSampling | None = None,
+    val_pairs: PairSampling | None = None,
 ) -> TrainingData:
     """Open ``--data`` (through its memory-mapped cache) or synthetic episodes, and split
-    off the validation episodes (``--val-data``, else a hash split by file name)."""
+    off the validation episodes (``--val-data``, else a hash split by file name).
+    ``train_pairs`` and ``val_pairs`` add Eq. (30) partners to the training and validation
+    batches."""
     source: EpisodeSource
     held_out: EpisodeSource | None = None
     renderer: int | None = None
@@ -409,19 +433,25 @@ def open_training_data(
             held_out = source.subset(val_names)
             source = source.subset(train_names)
 
-    def batches(episodes: EpisodeSource, stream: int) -> StepBatches:
+    def batches(episodes: EpisodeSource, stream: int, pairs: PairSampling | None) -> StepBatches:
         return StepBatches(
-            episodes, spec, nu=nu, batch_size=optim.batch_size, seed=optim.seed, stream=stream
+            episodes,
+            spec,
+            nu=nu,
+            batch_size=optim.batch_size,
+            seed=optim.seed,
+            stream=stream,
+            pairs=pairs,
         )
 
-    train = batches(source, TRAIN_STREAM)
+    train = batches(source, TRAIN_STREAM, train_pairs)
     lines = [
         f"train: {source.describe()}, {train.usable_steps} usable steps, frames of "
         + ("no recorded renderer" if renderer is None else f"renderer {renderer}")
     ]
     val = None
     if held_out is not None:
-        val = batches(held_out, VALIDATION_STREAM)
+        val = batches(held_out, VALIDATION_STREAM, val_pairs)
         lines.append(f"validation: {held_out.describe()}, {val.usable_steps} usable steps")
     else:
         lines.append("validation: off (no held-out episodes)")
@@ -650,8 +680,9 @@ class TrainerCore:
         return path
 
     def offer_best(self, metric: str, metrics: dict[str, float], step: int) -> bool:
-        """Record ``metrics[metric]`` at ``step`` if it beats the best so far."""
-        value = metrics[metric]
+        """Record ``metrics[metric]`` at ``step`` if it beats the best so far (a metric
+        without an estimate this time, such as a stretch without pairs, never does)."""
+        value = metrics.get(metric, math.nan)
         if not math.isfinite(value):
             return False
         best = self.best

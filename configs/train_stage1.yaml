@@ -41,4 +41,8 @@ mu0: 0.5                    # Eq. (30) targets, in units of sqrt(2 d) gamma_bar 
 l0: 4.0
 nuisance_scale: 0.05        # metres of task state
 bilipschitz_units: scaled   # scaled (M3, follows the VICReg spread) | raw (units of z and y)
+bilipschitz_pairs: episode  # episode (M13: partners from the sample's own world) | batch (M1-M12)
+pairs:                      # Eq. (30) partners in the same episode (validation draws them too)
+  near_probability: 0.5     # near: 1..near_steps decisions away (local stretch, hover)
+  near_steps: 10            # else far: any other frame of the episode (same world)
 lambda_aux: 0.5             # K4 heads; used only if episodes carry geometry
