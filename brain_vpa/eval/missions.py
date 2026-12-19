@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 import numpy as np
+import numpy.typing as npt
 import torch
 
 from ..app.assembly import (
@@ -36,11 +37,12 @@ from ..app.assembly import (
     default_settings,
     load_models,
 )
+from ..association.composer import GoalOracle
 from ..association.projectors import LatentSupport
 from ..config import StackConfig
 from ..contracts.clock import ManualClock
 from ..contracts.packets import InterfaceSpec, SymbolicPrecondition
-from ..contracts.rules import PlanRequest, PlanResponse
+from ..contracts.rules import MilestoneSpec, PlanRequest, PlanResponse
 from ..contracts.world import F64, ComputeConfig
 from ..cortex.planner import MockCortex, Planner
 from ..cortex.text import HashTextEncoder, TextEncoder
@@ -48,7 +50,7 @@ from ..diencephalon.hypothalamus.governor import Governor
 from ..diencephalon.hypothalamus.profiles import planning_profiles
 from ..diencephalon.thalamus.ood import OodMonitor
 from ..embodiments.quadrotor import MockQuadConfig, MockQuadrotor, Plant, QuadrotorEmbodiment
-from ..embodiments.rendering import require_renderer
+from ..embodiments.rendering import SceneRenderer, require_renderer
 from ..models import SubcorticalModels, checkpoint_renderer
 from ..numerics import KnnScore
 from ..platform.jetson import ORIN_NANO_SUPER_8GB, DeviceProfile
@@ -70,6 +72,7 @@ __all__ = [
     "goal_precondition",
     "mission_stack",
     "mock_plant",
+    "scene_goal_oracle",
     "seeded_models",
 ]
 
@@ -299,6 +302,7 @@ def mission_stack(
     planner: Planner = MockCortex(
         list(scenario.waypoints), min_free_range_m=cfg.bus.min_free_range_m
     )
+    oracle = scene_goal_oracle(models, plant, scenario) if opts.goal == "oracle" else None
     if opts.preconditions:
         planner = PreconditionPlanner(
             planner, goal_precondition(stack.spec.d_state, opts.precondition_radius_m)
@@ -311,8 +315,39 @@ def mission_stack(
         support=support if opts.goal_support == "retrieval" else None,
         base_latency_us=base_latency_us,
         invocation=CortexInvocation(opts.cortex, opts.cortex_period_us),
+        oracle=oracle,
     )
     return stack
+
+
+def scene_goal_oracle(models: SubcorticalModels, plant: Plant, scenario: Scenario) -> GoalOracle:
+    """Goal latents from the simulator (``RuntimeOptions.goal = "oracle"``): the encoded view
+    at each milestone's waypoint pose ``(x, y, z, yaw)``, rendered with the mock plant's camera
+    in ``scenario``'s world, as the fast loop would see it on arrival."""
+    if not isinstance(plant, MockQuadrotor):
+        raise ValueError("the goal oracle renders with the mock plant's camera")
+    cam = plant.cfg
+    camera = SceneRenderer(
+        models.spec,
+        scenario.obstacles_xy,
+        radius_m=cam.obstacle_radius_m,
+        fov_rad=cam.fov_rad,
+        depth_range_m=cam.depth_range_m,
+        renderer=cam.renderer,
+        texture_seed=cam.texture_seed,
+    )
+
+    def oracle(request: PlanRequest, milestone: MilestoneSpec) -> npt.NDArray[np.float64]:
+        if milestone.waypoint is None:
+            raise ValueError("the goal oracle needs a waypoint for every milestone")
+        w = np.asarray(milestone.waypoint, dtype=np.float64)
+        views = camera.render(w[:3], float(w[3]) if w.shape[0] > 3 else 0.0)
+        with torch.no_grad():
+            z, _ = models.encode(torch.from_numpy(views)[None].to(models.latent_scale.device))
+        latent: npt.NDArray[np.float64] = z[0].double().cpu().numpy()
+        return latent
+
+    return oracle
 
 
 def fly(

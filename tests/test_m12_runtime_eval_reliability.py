@@ -458,7 +458,9 @@ def test_wake_calibration_writes_a_theta0_that_the_runtime_loads(
 def test_calibrate_wake_command_uses_the_evaluation_protocol() -> None:
     args = calibrate_wake_app._parser().parse_args(["--calibration", "c", "--checkpoint", "m"])
     assert (args.flights, args.alpha, args.seed_base) == (50, 0.05, 600_000)
-    assert args.policy == "expert" and args.bootstrap is True and args.workers == 1
+    assert args.policy == "expert" and args.workers == 1
+    # The geometric gate unless --gate or --bootstrap says otherwise (Milestone 13).
+    assert args.gate is None and args.bootstrap is None and args.default_gate == "geometric"
     cfg = run_eval.apply_shared_options(EvalConfig(), args)
     assert cfg.policy == "expert" and cfg.checkpoints == {"*": "m"} and cfg.calibration == "c"
     assert all(cfg.stack_overrides[k] == v for k, v in BOOTSTRAP_STACK.items())

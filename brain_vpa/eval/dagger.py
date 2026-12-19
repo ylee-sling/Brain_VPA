@@ -31,9 +31,15 @@ Stage 2 read these shards unchanged.
   milestone's waypoint. Decisions without a milestone point to themselves.
 * ``task_state`` is ``(x, y, z, cos psi, sin psi)``: position plus heading on a unit circle
   (one metre per radian), the simulator state ``y`` of Eq. (30).
+* Run-time goal routes (Milestone 13). ``snapshot[t]`` is the decision whose latent was the
+  ``z_snap`` of the goal packet active at ``t``; ``pose`` and ``waypoint`` (the vehicle pose and
+  the active milestone's waypoint) let training rebuild the goal feature the composer gave
+  ``P_down`` for each milestone (:meth:`brain_vpa.training.data.Episode.route_goals`).
 
 Each shard also carries arrays prefixed ``x_`` (learner primitive, driving source,
-perturbation, ladder level, pose, waypoint). The training loader ignores them. A JSON
+perturbation, ladder level). The training loader ignores them (shards written before
+Milestone 13 also kept ``x_pose`` and ``x_waypoint`` there, which it reads as ``pose`` and
+``waypoint``). A JSON
 sidecar holds the scenario and the outcome. Bootstrap (random weights): the latent gate
 carries no information, so the default overrides make the milestone gate geometric through a
 symbolic precondition, and push stall detection beyond the mission.
@@ -254,6 +260,14 @@ def assemble_episode(
         np.float32
     )
     code = np.asarray(c_text, dtype=spec.latent_dtype).astype(np.float32).reshape(-1)
+    # The snapshot of the goal packet active at each decision: the latest decision at or
+    # before its snapshot time (the latent the cortex was given), else the decision itself.
+    snapshot = np.arange(t_len, dtype=np.int64)
+    if d.goal_t_snap_us.shape[0] == len(d):
+        t_snap = d.goal_t_snap_us[keep]
+        has = t_snap >= 0
+        index = np.searchsorted(d.t_us[keep], t_snap[has], side="right") - 1
+        snapshot[has] = np.clip(index, 0, t_len - 1)
     episode = Episode(
         views=np.ascontiguousarray(d.views[keep]),
         state=d.state[keep].astype(np.float32),
@@ -265,6 +279,9 @@ def assemble_episode(
         shield_active=k5_count > 0,
         geometry=geometry,
         task_state=task_state,
+        snapshot=snapshot,
+        pose=pose.astype(np.float32),
+        waypoint=waypoint.astype(np.float32),
     )
     episode.check(spec)
     extras: dict[str, npt.NDArray[Any]] = {
@@ -274,8 +291,6 @@ def assemble_episode(
         "x_omega": ticks.omega[aligned].astype(np.float32),
         "x_hold": hold,
         "x_level": d.level[keep].astype(np.int64),
-        "x_pose": pose.astype(np.float32),
-        "x_waypoint": waypoint.astype(np.float32),
         "x_sigma_bar": d.sigma_bar[keep].astype(np.float32),
         "x_shield_ticks": k5_count.astype(np.int64),
     }

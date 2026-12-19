@@ -20,6 +20,11 @@ import torch
 from torch import Tensor, nn
 
 from .association.callosum import ViewFusion
+from .association.projectors import (
+    GoalProjector,
+    goal_projector_from_payload,
+    goal_projector_payload,
+)
 from .basal_ganglia.selector import PrimitiveSelector
 from .cerebellum.forward import ForwardPredictor, dispersion, ensemble_mean
 from .cerebellum.inverse import ActionCodec, FlowSolver, build_conditioning
@@ -181,6 +186,9 @@ class SubcorticalModels(nn.Module):
         #: Renderer of the frames these weights were trained on (``None``: untrained, or
         #: frames of no recorded renderer); set by the trainers and by :meth:`load_checkpoint`.
         self.renderer: int | None = None
+        # P_down (Milestone 13) travels with the models but is no submodule: the stages'
+        # optimisers, the state dict and the parameter budget of the fast loop leave it out.
+        self._goal: dict[str, GoalProjector] = {}
         cfg = self.cfg
         channels, height, width_px = spec.obs_shape
         backbone = ViTBackbone(
@@ -331,8 +339,29 @@ class SubcorticalModels(nn.Module):
         """The routing switches these models are built with (see :data:`ROUTING_KEYS`)."""
         return {key: bool(getattr(self.cfg, key)) for key in ROUTING_KEYS}
 
+    def __setattr__(self, name: str, value: Any) -> None:
+        # nn.Module would register an assigned module as a submodule and bypass the property.
+        if name == "goal_projector":
+            type(self).goal_projector.__set__(self, value)  # type: ignore[attr-defined]
+            return
+        super().__setattr__(name, value)
+
+    @property
+    def goal_projector(self) -> GoalProjector | None:
+        """``P_down`` trained for these weights (``brain-vpa-train-pdown``), or ``None``."""
+        return self._goal.get("p_down")
+
+    @goal_projector.setter
+    def goal_projector(self, projector: GoalProjector | None) -> None:
+        if projector is None:
+            self._goal.pop("p_down", None)
+            return
+        if projector.d_latent != self.spec.d_latent or projector.d_cortex != self.spec.d_text:
+            raise ValueError("P_down does not match the latent and text widths of these models")
+        self._goal["p_down"] = projector
+
     def checkpoint(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "state": self.state_dict(),
             "n_primitives": self.n_primitives,
             "n_base": self.n_base,
@@ -340,6 +369,9 @@ class SubcorticalModels(nn.Module):
             "routing": self.routing,
             "renderer": self.renderer,
         }
+        if self.goal_projector is not None:
+            payload["p_down"] = goal_projector_payload(self.goal_projector)
+        return payload
 
     def load_checkpoint(self, payload: dict[str, Any], *, check_routing: bool = True) -> None:
         """Restore weights, growing the vocabulary first if the checkpoint has more primitives.
@@ -368,3 +400,5 @@ class SubcorticalModels(nn.Module):
             self.add_primitive()
         self.load_state_dict(payload["state"])
         self.renderer = checkpoint_renderer(payload)
+        p_down = payload.get("p_down")
+        self.goal_projector = None if p_down is None else goal_projector_from_payload(p_down)

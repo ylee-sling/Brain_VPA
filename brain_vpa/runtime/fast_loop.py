@@ -32,6 +32,7 @@ ended at the bound.
 from __future__ import annotations
 
 import enum
+import math
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -201,6 +202,12 @@ class DecisionReport:
             decision that raised nothing or raised without waiting (the setting off, no hold,
             link loss, an embodiment without motion data).
         settle_capped: that wait ended at ``ladder.t_settle_us`` with the vehicle still moving.
+
+    Attributes (goal latents, Milestone 13):
+        goal_t_snap_us: snapshot time ``t_snap`` of the goal packet whose milestone the gate
+            evaluated at this decision [us]; -1 without one.
+        goal_distance: the gate's latent distance ``||z_t - z_g^(m)||_2`` at this decision
+            (Eq. 28; the milestone current at the start of the step); ``nan`` without one.
     """
 
     tick: int
@@ -224,6 +231,8 @@ class DecisionReport:
     gate_armed: bool = False
     settle_wait_us: int | None = None
     settle_capped: bool = False
+    goal_t_snap_us: int = -1
+    goal_distance: float = math.nan
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -519,9 +528,11 @@ class FastLoop:
         hard_origin: RaiseOrigin | None = None
         at_least: Level | None = None
         active = fsm is not None and not self._terminal and not self._complete
+        goal_t_snap_us, goal_distance = -1, math.nan
         if fsm is not None and active:
             in_rule = self._resume is not None
             step = fsm.step(z64, state, now_us)
+            goal_t_snap_us, goal_distance = int(fsm.goal.t_snap_us), step.distance
             if not in_rule:
                 # Progress events count the plan's own progress only (Proposition 10); the
                 # steps of a recovery rule do not reset the ladder.
@@ -770,6 +781,8 @@ class FastLoop:
             gate_armed=armed,
             settle_wait_us=settle_wait_us,
             settle_capped=settle_capped,
+            goal_t_snap_us=goal_t_snap_us,
+            goal_distance=goal_distance,
         )
         if self._trace is not None:
             elapsed = time.perf_counter_ns() - started_ns

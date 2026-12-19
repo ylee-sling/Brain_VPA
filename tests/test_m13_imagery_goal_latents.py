@@ -421,7 +421,7 @@ def test_worlds_record_their_renderer_and_milestone_frames_are_unique(
     sidecar = json.loads(path.with_suffix(".json").read_text())
     assert sidecar["scenario"]["renderer"] == RENDERER_VERSION == shard_renderer(path)
     with np.load(path) as z:
-        views, milestone, pose = z["views"], z["milestone"], z["x_pose"]
+        views, milestone, pose = z["views"], z["milestone"], z["pose"]
     for t, m in enumerate(milestone):
         if m != t and np.linalg.norm(pose[t, :3] - pose[m, :3]) > 1.0:
             assert not np.array_equal(views[t], views[m])  # renderer 1 aliased 30 % of these

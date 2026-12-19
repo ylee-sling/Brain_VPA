@@ -17,7 +17,13 @@
   the split-conformal quantile of the held-out episodes' longest runs bounds the share of
   in-distribution flights that raise it. ``sigma_crit`` stays the per-decision quantile (S3,
   Lemma 1), which also sets the brake-and-hold of Eq. (5);
-* k-NN bank for the latent support test (G1);
+* k-NN bank for the latent support test (G1). With a ``P_down`` in the checkpoint (Milestone
+  13) its scale is split conformal for ``P_down``'s goals: the held-out episodes are split
+  into bank episodes, whose frames form the bank, and calibration episodes, whose frames
+  with a milestone are snapshots for ``P_down``; the scale is the ``ceil((n + 1)(1 - eps))``-th
+  smallest k-NN distance of those ``n`` goals, so the composer replaces a goal of an
+  exchangeable flight by retrieval with probability at most ``eps`` (the fallback rate).
+  Without ``P_down`` the scale stays the leave-one-out quantile of sampled frames;
 * thalamic OOD bank and scale (G2), calibrated for the trigger the runtime uses: ``NOVEL``
   fires when ``o_t > 1`` for ``sustain`` decisions in a row. The held-out episodes are split
   into bank episodes and calibration episodes, and the scale is a split-conformal quantile of
@@ -62,16 +68,18 @@ from ..embodiments.rendering import require_renderer
 from ..models import TINY_MODEL, ModelConfig, SubcorticalModels, checkpoint_routing
 from ..numerics import KnnScore
 from ..runtime.fast_loop import FastLoopConfig
-from .common import resolve_spec
-from .data import Episode, EpisodeSet, dataset_renderer, synthetic_episodes
+from .common import resolve_goal_features, resolve_spec
+from .data import Episode, EpisodeSet, GoalFeatures, dataset_renderer, synthetic_episodes
 from .shards import cached_episodes
 
 __all__ = [
     "CalibrationResult",
     "DelayModel",
+    "GoalSupportCalibration",
     "NoveltyCalibration",
     "UncertaintySustain",
     "calibrate_from_episodes",
+    "calibrate_goal_support",
     "calibrate_novelty",
     "calibrate_uncertainty_sustain",
     "dispersion_episodes",
@@ -82,6 +90,7 @@ __all__ = [
     "longest_run",
     "main",
     "profile_latency",
+    "unrelated_staleness",
 ]
 
 F64 = npt.NDArray[np.float64]
@@ -594,6 +603,10 @@ class CalibrationResult:
             decisions profiled, the cap, and the fewest episodes ``ood_eps`` needs.
         uncertainty: the per-flight sustain of UNCERTAINTY (Milestone 13), and whether it was
             written into the overrides (``fast.sustain``).
+        goal_support: the support scale of ``P_down``'s goals, if the models carry one.
+        stale_reference: ``D_stale`` (Eq. 37) between frames of different held-out episodes
+            (:func:`unrelated_staleness`), the reference ``brain-vpa-calibrate-wake`` holds a
+            calibrated ``kappa_stale`` against.
     """
 
     overrides: dict[str, Any]
@@ -602,6 +615,211 @@ class CalibrationResult:
     episodes: dict[str, Any] = field(default_factory=dict)
     uncertainty: UncertaintySustain | None = None
     uncertainty_applied: bool = False
+    goal_support: GoalSupportCalibration | None = None
+    stale_reference: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class GoalSupportCalibration:
+    """Split-conformal scale of the latent support test for ``P_down``'s goals (G1,
+    Milestone 13; see :func:`calibrate_goal_support`).
+
+    Attributes:
+        bank: ``(N, d)`` latents of frames of the bank episodes (the FP16 values the D-bus
+            carries), the support bank.
+        k: neighbour order of the test.
+        scale: the conformal scale: a goal is admitted when its k-NN distance is at most it.
+        statistics: ``(n,)`` k-NN distances of the calibration goals.
+        rank, level: the order statistic used and the certified fallback level
+            ``1 - rank / (n + 1)`` (``nan`` with too few goals).
+        loo_scale: the bank's leave-one-out scale, the test's scale before Milestone 13.
+        admitted, admitted_loo: share of the calibration goals admitted at ``scale`` and at
+            ``loo_scale`` (one minus the fallback rate each gives).
+        goal_admitted: share of the calibration snapshots' milestone frames (the goals as
+            seen on arrival) admitted at ``scale``.
+        bank_episodes, calibration_episodes: the split.
+        warnings: too few goals for ``eps``.
+    """
+
+    bank: F64
+    k: int
+    scale: float
+    statistics: F64
+    rank: int
+    level: float
+    loo_scale: float
+    admitted: float
+    admitted_loo: float
+    goal_admitted: float
+    bank_episodes: int
+    calibration_episodes: int
+    warnings: tuple[str, ...] = ()
+
+    def summary(self) -> dict[str, Any]:
+        """The ``support`` block of ``summary.json``."""
+        return {
+            "route": "P_down",
+            "scale": self.scale,
+            "k": self.k,
+            "goals": int(self.statistics.shape[0]),
+            "rank": self.rank,
+            "level": self.level,
+            "bank": int(self.bank.shape[0]),
+            "bank_episodes": self.bank_episodes,
+            "calibration_episodes": self.calibration_episodes,
+            "admitted": self.admitted,
+            "fallback": 1.0 - self.admitted,
+            "loo_scale": self.loo_scale,
+            "admitted_at_loo_scale": self.admitted_loo,
+            "milestone_frames_admitted": self.goal_admitted,
+            "warnings": list(self.warnings),
+        }
+
+
+@torch.no_grad()
+def _encode_frames(
+    models: SubcorticalModels, frames: npt.NDArray[np.uint8], batch_size: int
+) -> F64:
+    """Latents ``(N, d)`` float64 of uint8 frames ``(N, B_v, C, H, W)``."""
+    device = models.latent_scale.device
+    out = []
+    for i in range(0, frames.shape[0], batch_size):
+        views = torch.from_numpy(np.ascontiguousarray(frames[i : i + batch_size]))
+        z, _ = models.encode(views.to(device).float().div_(255.0))
+        out.append(_host(z.double()))
+    return np.concatenate(out) if out else np.zeros((0, models.spec.d_latent))
+
+
+@torch.no_grad()
+def unrelated_staleness(
+    models: SubcorticalModels,
+    episodes: Sequence[Episode],
+    *,
+    pairs: int = 512,
+    seed: int = 0,
+    batch_size: int = 64,
+) -> F64:
+    """``D_stale`` (Eq. 37) between a random frame of one held-out episode and one of another
+    (another world): how stale a snapshot of an unrelated place looks, ``(pairs,)``. A
+    ``kappa_stale`` near its lower quantiles no longer separates a stale snapshot from a
+    fresh one."""
+    if len(episodes) < 2:
+        raise ValueError("unrelated places need two held-out episodes")
+    rng = np.random.default_rng([seed, 37])
+    first = rng.integers(0, len(episodes), size=pairs)
+    second = (first + rng.integers(1, len(episodes), size=pairs)) % len(episodes)
+    frames = [
+        episodes[int(i)].views[int(rng.integers(0, len(episodes[int(i)])))]
+        for i in np.concatenate([first, second])
+    ]
+    z = _encode_frames(models, np.stack(frames), batch_size)
+    z = z.astype(models.spec.latent_dtype).astype(np.float64)  # snapshots travel as FP16
+    unit = math.sqrt(2.0 * models.spec.d_latent) * float(models.latent_scale.item())
+    return np.asarray(np.linalg.norm(z[:pairs] - z[pairs:], axis=1) / unit, dtype=np.float64)
+
+
+@torch.no_grad()
+def calibrate_goal_support(
+    models: SubcorticalModels,
+    episodes: Sequence[Episode],
+    *,
+    k: int = 5,
+    eps: float = 0.05,
+    bank_frames: int = 4096,
+    goals: int = 4096,
+    seed: int = 0,
+    batch_size: int = 64,
+    goal_features: GoalFeatures | None = None,
+) -> GoalSupportCalibration:
+    """Split-conformal support scale for ``P_down``'s goals (module docstring).
+
+    Episodes are split at random into bank episodes, whose frames (at most ``bank_frames``)
+    form the bank, and calibration episodes, whose decisions with a milestone (at most
+    ``goals``) give the goals as the composer proposes them at run time:
+    ``P_down(c_text, g, z_snap)`` on each decision's goal route (its packet's snapshot and the
+    goal feature of its milestone waypoint at the snapshot pose,
+    :meth:`~brain_vpa.training.data.Episode.route_goals` with ``goal_features``). No goal is
+    compared with frames of its own episode.
+    """
+    projector = models.goal_projector
+    if projector is None:
+        raise ValueError("the models carry no P_down")
+    n = len(episodes)
+    if n < 2:
+        raise ValueError("the support needs two held-out episodes: one bank, one to calibrate")
+    if not 0.0 < eps < 1.0 or k < 1 or bank_frames <= k or goals < 1:
+        raise ValueError("need 0 < eps < 1, k >= 1, bank_frames > k and goals >= 1")
+    spec = models.spec
+    goal_idx = list(spec.goal_state_idx)
+    rng = np.random.default_rng([seed, 13])
+    order = rng.permutation(n)
+    split = (n + 1) // 2
+    bank_ids, calibration_ids = np.sort(order[:split]), np.sort(order[split:])
+    pool = [(int(i), t) for i in bank_ids for t in range(len(episodes[i]))]
+    pick = np.sort(rng.choice(len(pool), size=min(bank_frames, len(pool)), replace=False))
+    frames = np.stack([episodes[pool[j][0]].views[pool[j][1]] for j in pick])
+    # Goal latents travel as FP16; the bank holds the same values (a retrieval is an entry).
+    bank = _encode_frames(models, frames, batch_size).astype(spec.latent_dtype).astype(np.float64)
+    if bank.shape[0] <= k:
+        raise ValueError(f"the bank holds {bank.shape[0]} frames, need more than k = {k}")
+    candidates: list[tuple[int, int, int]] = []
+    features: list[npt.NDArray[np.float32]] = []
+    for i in calibration_ids:
+        episode = episodes[int(i)]
+        steps = np.arange(len(episode), dtype=np.int64)
+        snap, feature = episode.route_goals(steps, goal_idx=goal_idx, goal_features=goal_features)
+        active = np.abs(feature).sum(axis=1) > 0.0
+        candidates.extend((int(i), int(t), int(snap[t])) for t in np.flatnonzero(active))
+        features.extend(feature[active])
+    if not candidates:
+        raise ValueError("no calibration decision has a milestone")
+    chosen = np.sort(rng.choice(len(candidates), size=min(goals, len(candidates)), replace=False))
+    picked = [candidates[j] for j in chosen]
+    # The composer receives the snapshot latent as it travels on the buses (FP16).
+    frames = np.stack([episodes[i].views[s] for i, _, s in picked])
+    z = _encode_frames(models, frames, batch_size).astype(spec.latent_dtype)
+    device = models.latent_scale.device
+    code = torch.from_numpy(np.stack([episodes[i].c_text for i, _, _ in picked])).float()
+    goal = torch.from_numpy(np.stack([features[j] for j in chosen])).float()
+    projector.to(device).eval()
+    proposed = _host(
+        projector(code.to(device), torch.from_numpy(z).float().to(device), goal.to(device)).double()
+    )
+    arrival = _encode_frames(
+        models,
+        np.stack([episodes[i].views[int(episodes[i].milestone[t])] for i, t, _ in picked]),
+        batch_size,
+    )
+    neighbours = min(k, bank.shape[0] - 1)
+    knn = KnnScore(bank, k=neighbours, scale=1.0)
+    statistics = knn.distances(proposed)
+    count = int(statistics.shape[0])
+    warnings: list[str] = []
+    rank = math.ceil((count + 1) * (1.0 - eps))
+    level = 1.0 - rank / (count + 1)
+    if rank > count:
+        rank, level = count, math.nan
+        warnings.append(
+            f"support: {count} goals cannot bound the fallback rate by eps = {eps}; the scale is "
+            "their largest k-NN distance"
+        )
+    scale = max(float(np.sort(statistics)[rank - 1]), _resolution(bank))
+    loo = KnnScore(bank, k=neighbours, min_scale=_resolution(bank)).scale
+    return GoalSupportCalibration(
+        bank=bank,
+        k=neighbours,
+        scale=scale,
+        statistics=statistics,
+        rank=rank,
+        level=level,
+        loo_scale=float(loo),
+        admitted=float(np.mean(statistics <= scale)),
+        admitted_loo=float(np.mean(statistics <= loo)),
+        goal_admitted=float(np.mean(knn.distances(arrival) <= scale)),
+        bank_episodes=int(bank_ids.shape[0]),
+        calibration_episodes=int(calibration_ids.shape[0]),
+        warnings=tuple(warnings),
+    )
 
 
 def calibrate_from_episodes(
@@ -621,6 +839,9 @@ def calibrate_from_episodes(
     uncertainty_alpha: float = 0.05,
     uncertainty_sustain: int = FastLoopConfig().sustain,
     apply_uncertainty_sustain: bool = False,
+    support_eps: float = 0.05,
+    support_bank_frames: int = 4096,
+    support_goals: int = 4096,
 ) -> CalibrationResult:
     """Compute the calibrated thresholds and the k-NN banks.
 
@@ -643,6 +864,9 @@ def calibrate_from_episodes(
             :func:`calibrate_uncertainty_sustain`).
         apply_uncertainty_sustain: write the calibrated sustain as ``fast.sustain`` (off by
             default: Milestone 13 reports it and compares it in run 4).
+        support_eps, support_bank_frames, support_goals: the bound on the fallback rate, and
+            the sizes of the bank and the calibration goals of :func:`calibrate_goal_support`
+            (used when the models carry a ``P_down``).
     """
     rng = np.random.default_rng(seed)
     spec_dtype = models.spec.latent_dtype
@@ -708,6 +932,22 @@ def calibrate_from_episodes(
     k = min(5, latents.shape[0] - 1)
     # The scale is never below the FP16 resolution of the stored features.
     support = KnnScore(latents, k=k, min_scale=_resolution(latents))
+    support_bank, support_scale = latents, support.scale
+    goal_support: GoalSupportCalibration | None = None
+    if models.goal_projector is not None and len(data.episodes) >= 2:
+        goal_support = calibrate_goal_support(
+            models,
+            data.episodes,
+            k=k,
+            eps=support_eps,
+            bank_frames=support_bank_frames,
+            goals=support_goals,
+            seed=seed,
+            batch_size=max(batch_size, 64),
+            goal_features=data.goal_features,
+        )
+        warnings.extend(goal_support.warnings)
+        support_bank, support_scale = goal_support.bank, goal_support.scale
     sequences = episode_tokens(
         models, data.episodes, batch_size=max(batch_size, 64), max_decisions=max_decisions
     )
@@ -742,8 +982,8 @@ def calibrate_from_episodes(
     if fast:
         overrides["fast"] = fast
     arrays: dict[str, Any] = {
-        "support_bank": latents.astype(np.float32),
-        "support_scale": np.array(support.scale),
+        "support_bank": support_bank.astype(np.float32),
+        "support_scale": np.array(support_scale),
         "ood_bank": ood_bank.astype(np.float32),
         "ood_scale": np.array(ood_scale),
         "ood_k": np.array(ood_k),
@@ -755,6 +995,10 @@ def calibrate_from_episodes(
         "uncertainty_runs": uncertainty.longest_runs,
         "uncertainty_sustain": np.array(uncertainty.conformal_sustain),
     }
+    if goal_support is not None:
+        arrays["support_statistics"] = goal_support.statistics
+        arrays["support_level"] = np.array(goal_support.level)
+        arrays["support_loo_scale"] = np.array(goal_support.loo_scale)
     if novelty is not None:
         arrays["ood_statistics"] = novelty.statistics
         arrays["ood_level"] = np.array(novelty.level)
@@ -768,6 +1012,17 @@ def calibrate_from_episodes(
         "max_decisions": max_decisions,
         "minimum_for_ood_eps": minimum,
     }
+    stale_reference = None
+    if len(data.episodes) >= 2:
+        unrelated = unrelated_staleness(
+            models, data.episodes, seed=seed, batch_size=max(batch_size, 64)
+        )
+        stale_reference = {
+            "pairs": int(unrelated.shape[0]),
+            "unrelated_quantiles": {
+                q: float(np.quantile(unrelated, float(q))) for q in ("0.01", "0.05", "0.5")
+            },
+        }
     return CalibrationResult(
         overrides,
         arrays,
@@ -775,6 +1030,8 @@ def calibrate_from_episodes(
         episodes,
         uncertainty=uncertainty,
         uncertainty_applied=apply_uncertainty_sustain,
+        goal_support=goal_support,
+        stale_reference=stale_reference,
     )
 
 
@@ -821,6 +1078,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="write the per-flight sustain as fast.sustain into calibration.yaml (default: "
         "report it only; brain-vpa-eval --uncertainty-sustain calibrated applies it)",
+    )
+    parser.add_argument(
+        "--support-eps",
+        type=float,
+        default=0.05,
+        help="bound on the share of P_down goals the support test replaces by retrieval "
+        "(split conformal; used when the checkpoint carries a P_down)",
+    )
+    parser.add_argument(
+        "--support-bank-frames", type=int, default=4096, help="most frames in the support bank"
+    )
+    parser.add_argument(
+        "--support-goals", type=int, default=4096, help="most held-out goals the scale reads"
     )
     parser.add_argument("--delay-log", type=Path, help=".npz with t_us, command, response")
     parser.add_argument("--profile-latency", type=int, default=0, metavar="N")
@@ -875,7 +1145,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.synthetic
             else cached_episodes(args.data, spec, cache_dir=args.cache_dir, progress=print)
         )
-        data = EpisodeSet(episodes, spec, nu=cfg.nu)
+        data = EpisodeSet(
+            episodes, spec, nu=cfg.nu, goal_features=resolve_goal_features(args.embodiment)
+        )
         result = calibrate_from_episodes(
             models,
             data,
@@ -886,6 +1158,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             ood_bank_frames=args.ood_bank_frames,
             uncertainty_alpha=args.uncertainty_alpha,
             apply_uncertainty_sustain=args.apply_uncertainty_sustain,
+            support_eps=args.support_eps,
+            support_bank_frames=args.support_bank_frames,
+            support_goals=args.support_goals,
         )
         used = result.episodes
         print(
@@ -911,6 +1186,23 @@ def main(argv: Sequence[str] | None = None) -> int:
             "filtered_quantiles": [float(np.quantile(profile, q)) for q in (0.9, 0.99)],
         }
         arrays = result.arrays
+        if result.stale_reference is not None:
+            summary["stale_reference"] = result.stale_reference
+            ref = result.stale_reference["unrelated_quantiles"]
+            print(
+                f"D_stale between held-out worlds (Eq. 37): 1 % {ref['0.01']:.3f}, 5 % "
+                f"{ref['0.05']:.3f}, median {ref['0.5']:.3f} (kappa_stale must stay below)"
+            )
+        if result.goal_support is not None:
+            summary["support"] = result.goal_support.summary()
+            g = result.goal_support
+            print(
+                f"support (P_down goals): scale {g.scale:.4g} (leave-one-out "
+                f"{g.loo_scale:.4g}), {g.admitted:.1%} of {g.statistics.shape[0]} held-out goals "
+                f"admitted (fallback {1.0 - g.admitted:.1%}, level {g.level:.3f}; "
+                f"{g.admitted_loo:.1%} at the leave-one-out scale), milestone frames "
+                f"{g.goal_admitted:.1%}"
+            )
         if result.uncertainty is not None:
             block = result.uncertainty.summary(applied=result.uncertainty_applied)
             summary["uncertainty"] = block

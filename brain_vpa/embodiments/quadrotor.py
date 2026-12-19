@@ -34,9 +34,39 @@ __all__ = [
     "PassthroughEmbodiment",
     "Plant",
     "QuadrotorEmbodiment",
+    "planar_goal_features",
 ]
 
 F32 = npt.NDArray[np.float32]
+
+
+def planar_goal_features(pose: npt.ArrayLike, waypoint: npt.ArrayLike) -> F32:
+    """:meth:`QuadrotorEmbodiment.goal_feature` of many rows at once (training, Milestone 13).
+
+    Args:
+        pose: vehicle poses ``(x, y, z, yaw)`` [m, m, m, rad] in the odometry frame, ``(N, 4)``.
+        waypoint: waypoints ``(x, y, z, yaw)``, ``(N, 4)``; a row that is not finite has no
+            waypoint and gives zeros, as ``goal_feature(pose, None)`` does.
+
+    Returns:
+        ``(N, 4)`` float32: the waypoint's offset in the vehicle's yaw frame and its yaw
+        relative to the vehicle's, wrapped to ``[-pi, pi)`` (equal to ``goal_feature`` row by
+        row up to rounding).
+    """
+    p = np.asarray(pose, dtype=np.float64)
+    w = np.asarray(waypoint, dtype=np.float64)
+    if p.ndim != 2 or p.shape[1] != 4 or w.shape != p.shape:
+        raise ValueError(f"need (N, 4) poses and waypoints, got {p.shape} and {w.shape}")
+    out = np.zeros(p.shape, dtype=np.float64)
+    valid = np.isfinite(w).all(axis=1)
+    yaw = p[valid, 3]
+    cos, sin = np.cos(yaw), np.sin(yaw)
+    dx, dy, dz = (w[valid, :3] - p[valid, :3]).T
+    out[valid, 0] = cos * dx + sin * dy
+    out[valid, 1] = -sin * dx + cos * dy
+    out[valid, 2] = dz
+    out[valid, 3] = (w[valid, 3] - yaw + np.pi) % (2.0 * np.pi) - np.pi
+    return out.astype(np.float32)
 
 
 class Embodiment(Protocol):

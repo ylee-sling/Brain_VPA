@@ -155,6 +155,24 @@ def _settle(episodes: Sequence[EpisodeMetrics]) -> dict[str, Any]:
     }
 
 
+def _goals(episodes: Sequence[EpisodeMetrics]) -> dict[str, Any]:
+    """Goal latents pooled over the arm's flights (Milestone 13): milestones composed, those
+    replaced by retrieval (the fallback rate, G1), gate firings and false passes (firings more
+    than ``false_pass_radius_m`` from the waypoint)."""
+    composed = sum(e.goals_composed for e in episodes)
+    retrieved = sum(e.goals_retrieved for e in episodes)
+    firings = sum(e.gate_firings for e in episodes)
+    false = sum(e.false_passes for e in episodes)
+    return {
+        "composed": composed,
+        "retrieved": retrieved,
+        "fallback_rate": retrieved / composed if composed else math.nan,
+        "gate_firings": firings,
+        "false_passes": false,
+        "false_pass_share": false / firings if firings else math.nan,
+    }
+
+
 def _summarize(episodes: Sequence[EpisodeMetrics], confidence: float) -> dict[str, Any]:
     out: dict[str, Any] = {"n": len(episodes)}
     out["outcomes"] = dict(Counter(e.outcome for e in episodes))
@@ -164,6 +182,7 @@ def _summarize(episodes: Sequence[EpisodeMetrics], confidence: float) -> dict[st
     out["interrupts_by_origin"] = _per_mission(episodes, "interrupts_by_origin")
     out["alarms"] = _alarm_rates(episodes, confidence)
     out["settle"] = _settle(episodes)
+    out["goals"] = _goals(episodes)
     for name in BINARY_METRICS:
         k = sum(bool(getattr(e, name)) for e in episodes)
         ci = wilson_interval(k, len(episodes), confidence=confidence)
@@ -310,6 +329,12 @@ def _pct(entry: dict[str, Any]) -> str:
     return f"{100 * rate:.1f} [{100 * lo:.1f}, {100 * hi:.1f}]"
 
 
+def _pct_value(value: Any) -> str:
+    if value is None or (isinstance(value, float) and math.isnan(value)):
+        return "-"
+    return f"{100.0 * float(value):.0f} %"
+
+
 def _settle_cell(settle: dict[str, Any]) -> str:
     if not settle["n"]:
         return "- | -"
@@ -375,6 +400,25 @@ def to_markdown(report: dict[str, Any]) -> str:
             + " | "
             + " | ".join(_pct(alarms[t]) for t in ALARM_TRIGGERS)
             + f" | {_num(s['gate_peak']['median'])} | {_settle_cell(s['settle'])} |"
+        )
+    lines += [
+        "",
+        "## Goal latents",
+        "",
+        "Milestones composed by the cortex and those whose projected goal fell outside the "
+        "latent support and was replaced by retrieval (G1: the fallback rate); milestone-gate "
+        "firings and false passes (firings farther than the false-pass radius from the "
+        "waypoint).",
+        "",
+        "| arm | goals composed | retrieved (fallback) | gate firings | false passes |",
+        "|---|---|---|---|---|",
+    ]
+    for arm_id, s in report["arms"].items():
+        g = s["goals"]
+        lines.append(
+            f"| {arm_id} | {g['composed']} | {g['retrieved']} ({_pct_value(g['fallback_rate'])}) "
+            f"| {g['gate_firings']} | {g['false_passes']} "
+            f"({_pct_value(g['false_pass_share'])}) |"
         )
     execution = report.get("execution") or {}
     if execution:

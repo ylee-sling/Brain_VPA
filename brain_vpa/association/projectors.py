@@ -8,9 +8,16 @@ goal latent ``z_g^(m)``; ``P_up(I_j)`` maps an interrupt to a cortical summary v
 proposed goal is admitted only if its k-nearest-neighbour distance to the latents in the
 episodic store is below a calibrated quantile; otherwise the system falls back to retrieval.
 
-The cortex is a black box. With a text-only planner the cortical code ``h^(m)`` is the frozen
-text embedding of the milestone description, and ``P_up`` is complemented by a plain-text
+The cortex is a black box. With a text-only planner, ``P_up`` is complemented by a plain-text
 rendering of the interrupt (see ``cortex.planner``).
+
+The milestone code ``P_down`` reads is waypoint-aware (Milestone 13): the instruction code
+``c_text`` and the milestone's goal feature at the snapshot, the offset of its waypoint in the
+body frame of the snapshot pose (on the quadrotor ``(dx, dy, dz, dyaw)``, the slots of
+``S_t``). A hash of the milestone's description says which milestone it is, not where; the
+goal feature says where, relative to the view ``z_snap`` shows. ``P_down`` is trained offline
+on ``(c_text, goal feature at frame s, z_s) -> z`` of the frame where the milestone was
+reached (G1; ``brain-vpa-train-pdown``) and travels in the checkpoint of the models.
 """
 
 from __future__ import annotations
@@ -35,26 +42,71 @@ __all__ = [
     "GoalProjector",
     "LatentSupport",
     "SummaryProjector",
+    "goal_projector_from_payload",
+    "goal_projector_payload",
     "interrupt_feature_dim",
     "interrupt_features",
+    "on_the_bus",
 ]
 
 
-class GoalProjector(nn.Module):
-    """``P_down``: ``(h^(m) in R^{d_h}, z_snap in R^d) -> z_g^(m) in R^d``, as a residual on
-    the snapshot latent so that an untrained projector proposes "stay where you are"."""
+def on_the_bus(z: Tensor, spec: InterfaceSpec) -> Tensor:
+    """``z`` rounded to the buses' latent dtype (FP16) and back to its own: the snapshot
+    latent ``P_down`` receives in a plan request and the goal latent the selector receives in a
+    packet. Training and calibration round where the runtime does (Milestone 13)."""
+    wire = torch.from_numpy(np.zeros(0, dtype=spec.latent_dtype)).dtype
+    return z.to(wire).to(z.dtype)
 
-    def __init__(self, d_cortex: int, d_latent: int, hidden: int = 512) -> None:
+
+class GoalProjector(nn.Module):
+    """``P_down``: ``(h in R^{d_h}, z_snap in R^d, g in R^{d_g}) -> z_g^(m) in R^d``, as a
+    residual on the snapshot latent so that an untrained projector proposes "stay where you
+    are". ``h`` is the instruction code and ``g`` the milestone's goal feature at the snapshot
+    (module docstring); ``d_goal = 0`` reads ``h`` and ``z_snap`` only."""
+
+    def __init__(self, d_cortex: int, d_latent: int, hidden: int = 512, d_goal: int = 0) -> None:
         super().__init__()
-        self.fc1 = nn.Linear(d_cortex + d_latent, hidden)
+        if min(d_cortex, d_latent, hidden) < 1 or d_goal < 0:
+            raise ValueError("need d_cortex, d_latent, hidden >= 1 and d_goal >= 0")
+        self.d_cortex, self.d_latent, self.hidden, self.d_goal = d_cortex, d_latent, hidden, d_goal
+        self.fc1 = nn.Linear(d_cortex + d_latent + d_goal, hidden)
         self.fc2 = nn.Linear(hidden, d_latent)
         nn.init.zeros_(self.fc2.weight)
         nn.init.zeros_(self.fc2.bias)
 
-    def forward(self, h: Tensor, z_snap: Tensor) -> Tensor:
-        hidden: Tensor = F.gelu(self.fc1(torch.cat([h, z_snap], dim=-1)))
+    def forward(self, h: Tensor, z_snap: Tensor, goal: Tensor | None = None) -> Tensor:
+        """``h`` ``(B, d_h)``, ``z_snap`` ``(B, d)``, ``goal`` ``(B, d_g)`` (``None``: zeros);
+        returns ``z_g`` ``(B, d)`` in the dtype of ``z_snap``."""
+        parts = [h.to(z_snap.dtype), z_snap]
+        if self.d_goal:
+            g = goal if goal is not None else z_snap.new_zeros((*z_snap.shape[:-1], self.d_goal))
+            parts.append(g.to(z_snap.dtype))
+        hidden: Tensor = F.gelu(self.fc1(torch.cat(parts, dim=-1)))
         delta: Tensor = self.fc2(hidden)
         return z_snap + delta
+
+
+def goal_projector_payload(projector: GoalProjector) -> dict[str, Any]:
+    """``P_down`` as a checkpoint entry (``p_down``): its sizes and CPU weights."""
+    return {
+        "d_cortex": projector.d_cortex,
+        "d_latent": projector.d_latent,
+        "hidden": projector.hidden,
+        "d_goal": projector.d_goal,
+        "state": {k: v.detach().cpu().clone() for k, v in projector.state_dict().items()},
+    }
+
+
+def goal_projector_from_payload(payload: dict[str, Any]) -> GoalProjector:
+    """The ``P_down`` of a checkpoint entry written by :func:`goal_projector_payload`."""
+    projector = GoalProjector(
+        int(payload["d_cortex"]),
+        int(payload["d_latent"]),
+        int(payload["hidden"]),
+        int(payload["d_goal"]),
+    )
+    projector.load_state_dict(payload["state"])
+    return projector.eval()
 
 
 class SummaryProjector(nn.Module):

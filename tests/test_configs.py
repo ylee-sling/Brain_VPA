@@ -14,7 +14,7 @@ from brain_vpa.embodiments.px4.config import Px4SitlConfig
 from brain_vpa.eval.dagger import DaggerConfig
 from brain_vpa.eval.runner import EvalConfig
 from brain_vpa.hippocampus.swr.daemon import ConsolidationConfig
-from brain_vpa.training.common import Stage1Config, Stage2Config
+from brain_vpa.training.common import PdownConfig, Stage1Config, Stage2Config
 
 CONFIGS = Path(__file__).resolve().parents[1] / "configs"
 
@@ -26,6 +26,7 @@ def test_stack_config_file_states_the_defaults() -> None:
 def test_training_and_consolidation_config_files_state_the_defaults() -> None:
     assert from_mapping(Stage1Config, load_yaml(CONFIGS / "train_stage1.yaml")) == Stage1Config()
     assert from_mapping(Stage2Config, load_yaml(CONFIGS / "train_stage2.yaml")) == Stage2Config()
+    assert from_mapping(PdownConfig, load_yaml(CONFIGS / "train_pdown.yaml")) == PdownConfig()
     loaded = from_mapping(ConsolidationConfig, load_yaml(CONFIGS / "consolidation.yaml"))
     assert loaded == ConsolidationConfig()
     assert isinstance(loaded.promotion.canary_seeds, tuple)

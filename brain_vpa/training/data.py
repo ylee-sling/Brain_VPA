@@ -18,11 +18,35 @@ key                 shape, dtype            meaning
 ``geometry``        (T, 3 + n_sec) f4, opt  nearest clearance, cos/sin of its bearing, free
                                             range per sector, from the shield (K4)
 ``task_state``      (T, d_y) f4, optional   simulator task state ``y`` (Eq. 30)
+``snapshot``        (T,) i8, optional       index of the frame whose latent was the snapshot
+                                            ``z_snap`` of the goal packet active at each
+                                            decision (own index without one; Milestone 13)
+``pose``            (T, 4) f4, optional     vehicle pose ``(x, y, z, yaw)`` [m, m, m, rad] in
+                                            the odometry frame (privileged: builds run-time
+                                            goal features for training, never a model input)
+``waypoint``        (T, 4) f4, optional     waypoint of the milestone active at each decision
+                                            (NaN without one)
 ==================  ======================  ===============================================
+
+Shards written before ``pose`` and ``waypoint`` became fields carry the same arrays as the
+extras ``x_pose`` and ``x_waypoint``; :meth:`Episode.load` reads those.
 
 Frames are consecutive decisions at the decision period. The goal latent of a sample is the
 encoding of the milestone frame (hindsight goals), so no goal images need to be stored.
 Mount a directory of such files and pass it as ``--data``.
+
+Run-time goals (Milestone 13). The cortex plans every remaining milestone in one packet,
+and the composer projects each from the packet's snapshot: ``P_down(c_text, z_snap, g)`` with
+``g`` the milestone waypoint's goal feature at the snapshot pose. :meth:`Episode.route_goals`
+gives that route for any decision: its snapshot frame and ``g`` (from ``pose`` and
+``waypoint`` with the embodiment's vectorised goal feature). An episode without poses, or a
+set without the goal-feature function, takes the snapshot at the first frame of the
+decision's milestone segment, where the goal slots of ``S`` hold ``g`` exactly. Every batch
+carries the state at each sample's milestone frame (whether the milestone was reached). With
+``goal_route`` it also carries the snapshot frame and ``g`` of each sample (Stage 2 on the
+run-time goal); with ``later_goal`` a later decision ``t' >= t`` of the sample's episode,
+drawn uniformly, whose milestone frame, state there and goal feature at the sample's pose
+form ``P_down``'s training triple (instruction, current latent, later milestone latent; G1).
 
 Eq. (30) pairs (Milestone 13). With a :class:`PairSampling`, every sample also gets a partner
 frame from its own episode, so from the same world: a near partner a few decisions away, or a
@@ -38,7 +62,7 @@ the result in the checkpoint.
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any
@@ -52,9 +76,11 @@ from ..contracts.packets import InterfaceSpec
 from ..embodiments.rendering import LEGACY_RENDERER, RENDERERS
 
 __all__ = [
+    "LEGACY_NAMES",
     "Batch",
     "Episode",
     "EpisodeSet",
+    "GoalFeatures",
     "PairSampling",
     "dataset_renderer",
     "load_episodes",
@@ -65,7 +91,21 @@ __all__ = [
 ]
 
 REQUIRED = ("views", "state", "action", "u", "c_text", "milestone")
-OPTIONAL = ("expert_action", "shield_active", "geometry", "task_state")
+OPTIONAL = (
+    "expert_action",
+    "shield_active",
+    "geometry",
+    "task_state",
+    "snapshot",
+    "pose",
+    "waypoint",
+)
+#: Where shards written before a field existed keep the same array.
+LEGACY_NAMES = {"pose": "x_pose", "waypoint": "x_waypoint"}
+#: Vectorised goal feature of an embodiment: poses and waypoints ``(N, 4)`` to ``(N, d_goal)``
+#: float32 (zeros where a waypoint is not finite), e.g.
+#: :func:`~brain_vpa.embodiments.quadrotor.planar_goal_features`.
+GoalFeatures = Callable[[npt.NDArray[np.float32], npt.NDArray[np.float32]], npt.NDArray[np.float32]]
 # Canonical dtype of every array; loaders cast to it (a shard written with float64 geometry
 # would otherwise reach the float32 losses).
 DTYPES: dict[str, np.dtype[Any]] = {
@@ -79,6 +119,9 @@ DTYPES: dict[str, np.dtype[Any]] = {
     "shield_active": np.dtype(np.bool_),
     "geometry": np.dtype(np.float32),
     "task_state": np.dtype(np.float32),
+    "snapshot": np.dtype(np.int64),
+    "pose": np.dtype(np.float32),
+    "waypoint": np.dtype(np.float32),
 }
 
 
@@ -96,6 +139,9 @@ class Episode:
     shield_active: npt.NDArray[np.bool_] | None = None
     geometry: npt.NDArray[np.float32] | None = None
     task_state: npt.NDArray[np.float32] | None = None
+    snapshot: npt.NDArray[np.int64] | None = None
+    pose: npt.NDArray[np.float32] | None = None
+    waypoint: npt.NDArray[np.float32] | None = None
 
     def __len__(self) -> int:
         return int(self.views.shape[0])
@@ -129,6 +175,90 @@ class Episode:
             raise ValueError("shield_active must have one entry per decision")
         if self.task_state is not None and self.task_state.shape[0] != t:
             raise ValueError("task_state must have one row per decision")
+        if self.snapshot is not None and (
+            self.snapshot.shape != (t,)
+            or (t and (int(self.snapshot.min()) < 0 or int(self.snapshot.max()) >= t))
+        ):
+            raise ValueError("snapshot must hold one frame index into the episode per decision")
+        for name in ("pose", "waypoint"):
+            value = getattr(self, name)
+            if value is not None and value.shape != (t, 4):
+                raise ValueError(f"{name}: expected shape {(t, 4)}, got {value.shape}")
+
+    def snapshots(self) -> npt.NDArray[np.int64]:
+        """Snapshot frame of every decision: :attr:`snapshot`, or for shards written before
+        it, the first frame of the decision's milestone segment (:meth:`segment_starts`)."""
+        if self.snapshot is not None:
+            return np.asarray(self.snapshot, dtype=np.int64)
+        return self.segment_starts()
+
+    def segment_starts(self) -> npt.NDArray[np.int64]:
+        """First frame of every decision's milestone segment (a run of equal ``milestone``
+        entries; a decision without a milestone is its own)."""
+        milestone = np.asarray(self.milestone, dtype=np.int64)
+        t_len = milestone.shape[0]
+        start = np.arange(t_len, dtype=np.int64)
+        same = np.zeros(t_len, dtype=np.bool_)
+        same[1:] = milestone[1:] == milestone[:-1]
+        # Forward-fill the index of each run's first frame.
+        first = np.where(same, 0, start)
+        return np.maximum.accumulate(first)
+
+    def has_route(self, goal_features: GoalFeatures | None) -> bool:
+        """Whether the run-time goal route can be rebuilt from poses (module docstring)."""
+        return goal_features is not None and self.pose is not None and self.waypoint is not None
+
+    def route_goals(
+        self,
+        steps: npt.ArrayLike,
+        *,
+        goal_idx: Sequence[int],
+        goal_features: GoalFeatures | None = None,
+    ) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.float32]]:
+        """The run-time goal route of decisions ``steps``: their snapshot frames ``(N,)`` and
+        the goal feature ``(N, d_goal)`` each one's milestone waypoint has at its snapshot pose,
+        what the composer gives ``P_down`` (module docstring). Without a route
+        (:meth:`has_route`), the snapshot is the segment's first frame and the feature the goal
+        slots ``goal_idx`` of ``S`` there."""
+        index = np.asarray(steps, dtype=np.int64).reshape(-1)
+        if self.has_route(goal_features):
+            assert goal_features is not None and self.pose is not None
+            assert self.waypoint is not None
+            snaps = self.snapshots()[index]
+            features = goal_features(
+                np.asarray(self.pose[snaps], dtype=np.float32),
+                np.asarray(self.waypoint[index], dtype=np.float32),
+            )
+            return snaps, np.asarray(features, dtype=np.float32)
+        snaps = self.segment_starts()[index]
+        slots = list(goal_idx)
+        return snaps, np.asarray(self.state[snaps][:, slots], dtype=np.float32)
+
+    def later_goals(
+        self,
+        steps: npt.ArrayLike,
+        rng: np.random.Generator,
+        *,
+        goal_idx: Sequence[int],
+        goal_features: GoalFeatures | None = None,
+    ) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.float32]]:
+        """``P_down``'s triples for decisions ``steps``: a later decision ``t'`` drawn
+        uniformly from ``t .. T - 1`` and the goal feature its milestone waypoint has at the pose
+        of ``t`` (module docstring). Returns ``t'`` ``(N,)`` and the features ``(N, d_goal)``.
+        Without a route (:meth:`has_route`), ``t' = t`` and the feature is ``S``'s goal slots."""
+        index = np.asarray(steps, dtype=np.int64).reshape(-1)
+        if not self.has_route(goal_features):
+            slots = list(goal_idx)
+            return index.copy(), np.asarray(self.state[index][:, slots], dtype=np.float32)
+        assert goal_features is not None and self.pose is not None
+        assert self.waypoint is not None
+        span = len(self) - index
+        later = index + np.minimum((rng.random(index.shape[0]) * span).astype(np.int64), span - 1)
+        features = goal_features(
+            np.asarray(self.pose[index], dtype=np.float32),
+            np.asarray(self.waypoint[later], dtype=np.float32),
+        )
+        return later, np.asarray(features, dtype=np.float32)
 
     def save(self, path: str | Path) -> None:
         arrays = {name: getattr(self, name) for name in REQUIRED}
@@ -144,15 +274,18 @@ class Episode:
             missing = [name for name in REQUIRED if name not in data.files]
             if missing:
                 raise ValueError(f"{path}: missing arrays {missing}")
-            present = [n for n in (*REQUIRED, *OPTIONAL) if n in data.files]
+            present = {n: n for n in (*REQUIRED, *OPTIONAL) if n in data.files}
+            for name, legacy in LEGACY_NAMES.items():
+                if name not in present and legacy in data.files:
+                    present[name] = legacy
             arrays = {
-                n: data[n] if n == "views" else data[n].astype(DTYPES[n], copy=False)
-                for n in present
+                n: data[key] if n == "views" else data[key].astype(DTYPES[n], copy=False)
+                for n, key in present.items()
             }
         return Episode(**arrays)
 
 
-VIEW_FIELDS = ("views", "views_next", "views_goal", "views_pair")
+VIEW_FIELDS = ("views", "views_next", "views_goal", "views_pair", "views_snap", "views_later")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -216,6 +349,14 @@ class Batch:
         views_pair, task_state_pair: the Eq. (30) partner of each sample, from its own
             episode (``(B, B_v, C, H, W)``, ``(B, d_y)``), and pair_near: ``(B,)`` bool, drawn
             near; ``None`` without a :class:`PairSampling` or task states.
+        views_snap, goal_snap: frame of each sample's snapshot ``(B, B_v, C, H, W)`` and the
+            goal feature of its milestone there ``(B, d_goal)`` (:meth:`Episode.route_goals`);
+            ``None`` without ``goal_route``.
+        state_goal: ``S`` at each sample's milestone frame ``(B, d_s)``.
+        views_later, state_later, goal_later: ``P_down``'s triple of each sample
+            (:meth:`Episode.later_goals`): the milestone frame of a later decision, ``S``
+            there (whether it was reached) and the goal feature of its waypoint at the
+            sample's pose; ``None`` without ``later_goal``.
     """
 
     views: Tensor
@@ -233,6 +374,12 @@ class Batch:
     views_pair: Tensor | None = None
     task_state_pair: Tensor | None = None
     pair_near: Tensor | None = None
+    views_snap: Tensor | None = None
+    goal_snap: Tensor | None = None
+    state_goal: Tensor | None = None
+    views_later: Tensor | None = None
+    state_later: Tensor | None = None
+    goal_later: Tensor | None = None
 
     def _map(self, function: Any) -> Batch:
         values: dict[str, Any] = {}
@@ -270,11 +417,20 @@ class EpisodeSet:
     (:mod:`brain_vpa.training.shards`); sampling reads only the frames it draws.
     """
 
-    def __init__(self, episodes: Sequence[Episode], spec: InterfaceSpec, *, nu: int) -> None:
+    def __init__(
+        self,
+        episodes: Sequence[Episode],
+        spec: InterfaceSpec,
+        *,
+        nu: int,
+        goal_features: GoalFeatures | None = None,
+    ) -> None:
         if not episodes:
             raise ValueError("no episodes")
         self.spec = spec
         self.nu = nu
+        #: The embodiment's vectorised goal feature (run-time goal routes; module docstring).
+        self.goal_features = goal_features
         self._episodes = list(episodes)
         reach = max(nu, spec.horizon_knots)
         for episode in self._episodes:
@@ -309,12 +465,16 @@ class EpisodeSet:
         raw_views: bool = False,
         pairs: PairSampling | None = None,
         pair_rng: np.random.Generator | None = None,
+        goal_route: bool = False,
+        later_rng: np.random.Generator | None = None,
     ) -> Batch:
         """Assemble the samples with indices ``picks`` into the usable-step index.
 
         ``raw_views`` keeps the frames as ``uint8`` (the transport form of :class:`Batch`).
         With ``pairs`` (and task states), each sample also gets its Eq. (30) partner from its
-        own episode, drawn with ``pair_rng``.
+        own episode, drawn with ``pair_rng``. With ``goal_route``, the frame of its snapshot
+        and its run-time goal feature there; with ``later_rng``, ``P_down``'s triple drawn with
+        that generator (module docstring).
         """
         index = self._index[picks]
         horizon = self.spec.horizon_knots
@@ -363,6 +523,37 @@ class EpisodeSet:
                 )
             )
             pair_near = torch.from_numpy(near)
+        views_snap = goal_snap = views_later = state_later = goal_later = None
+        state_goal = torch.from_numpy(
+            np.stack([e.state[int(e.milestone[t])] for e, t in samples])
+        ).float()
+        goal_idx = self.spec.goal_state_idx
+        if goal_route:
+            routes = [
+                e.route_goals([t], goal_idx=goal_idx, goal_features=self.goal_features)
+                for e, t in samples
+            ]
+            frames = torch.from_numpy(
+                np.stack([e.views[int(s[0])] for e, (s, _) in zip(episodes, routes, strict=True)])
+            )
+            views_snap = frames if raw_views else frames.float().div_(255.0)
+            goal_snap = torch.from_numpy(np.concatenate([g for _, g in routes]))
+        if later_rng is not None:
+            triples = [
+                e.later_goals([t], later_rng, goal_idx=goal_idx, goal_features=self.goal_features)
+                for e, t in samples
+            ]
+            targets_later = [
+                int(e.milestone[int(t2[0])]) for e, (t2, _) in zip(episodes, triples, strict=True)
+            ]
+            frames = torch.from_numpy(
+                np.stack([e.views[f] for e, f in zip(episodes, targets_later, strict=True)])
+            )
+            views_later = frames if raw_views else frames.float().div_(255.0)
+            state_later = torch.from_numpy(
+                np.stack([e.state[f] for e, f in zip(episodes, targets_later, strict=True)])
+            ).float()
+            goal_later = torch.from_numpy(np.concatenate([g for _, g in triples]))
         return Batch(
             views=self._frames(index, 0, raw=raw_views),
             views_next=self._frames(index, self.nu, raw=raw_views),
@@ -379,6 +570,12 @@ class EpisodeSet:
             views_pair=views_pair,
             task_state_pair=task_state_pair,
             pair_near=pair_near,
+            views_snap=views_snap,
+            goal_snap=goal_snap,
+            state_goal=state_goal,
+            views_later=views_later,
+            state_later=state_later,
+            goal_later=goal_later,
         )
 
     def batches(
@@ -443,17 +640,28 @@ def synthetic_episode(spec: InterfaceSpec, length: int, rng: np.random.Generator
     bearing = rng.uniform(-np.pi, np.pi, size=t)
     free = rng.uniform(0.5, 8.0, size=(t, spec.n_sectors))
     geometry = np.column_stack([clearance, np.cos(bearing), np.sin(bearing), free])
+    views = rng.integers(0, 256, size=(t, spec.n_views, *spec.obs_shape), dtype=np.uint8)
+    state = rng.standard_normal((t, spec.d_state)).astype(np.float32)
+    u = rng.integers(0, spec.n_primitives, size=t).astype(np.int64)
+    c_text = rng.standard_normal(spec.d_text).astype(np.float32)
+    task_state = np.cumsum(rng.standard_normal((t, 3)) * 0.1, axis=0).astype(np.float32)
+    # The goal route draws nothing from rng (later episodes stay as they were): one packet,
+    # planned at frame 0, whose one milestone is the last frame's position.
+    pose = np.column_stack([task_state, np.zeros(t, dtype=np.float32)])
     return Episode(
-        views=rng.integers(0, 256, size=(t, spec.n_views, *spec.obs_shape), dtype=np.uint8),
-        state=rng.standard_normal((t, spec.d_state)).astype(np.float32),
+        views=views,
+        state=state,
         action=action,
-        u=rng.integers(0, spec.n_primitives, size=t).astype(np.int64),
-        c_text=rng.standard_normal(spec.d_text).astype(np.float32),
+        u=u,
+        c_text=c_text,
         milestone=np.full(t, t - 1, dtype=np.int64),
         expert_action=expert,
         shield_active=shield,
         geometry=geometry.astype(np.float32),
-        task_state=np.cumsum(rng.standard_normal((t, 3)) * 0.1, axis=0).astype(np.float32),
+        task_state=task_state,
+        snapshot=np.zeros(t, dtype=np.int64),
+        pose=pose,
+        waypoint=np.repeat(pose[-1:], t, axis=0),
     )
 
 

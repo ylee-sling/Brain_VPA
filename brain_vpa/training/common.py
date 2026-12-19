@@ -38,10 +38,11 @@ from torch import Tensor, nn
 
 from ..config import from_mapping, load_yaml, to_mapping
 from ..contracts.packets import InterfaceSpec, quadrotor_px4_sitl_spec
+from ..embodiments.quadrotor import planar_goal_features
 from ..embodiments.rendering import require_renderer
 from ..models import TINY_MODEL, ModelConfig, SubcorticalModels
 from ..torch_utils import backward
-from .data import Batch, PairSampling, dataset_renderer, synthetic_episodes
+from .data import Batch, GoalFeatures, PairSampling, dataset_renderer, synthetic_episodes
 from .loader import (
     TRAIN_STREAM,
     VALIDATION_NOISE,
@@ -61,6 +62,7 @@ __all__ = [
     "RESUME_AUTO",
     "LoaderConfig",
     "OptimConfig",
+    "PdownConfig",
     "Stage1Config",
     "Stage2Config",
     "SyntheticConfig",
@@ -74,6 +76,7 @@ __all__ = [
     "fit",
     "load_config",
     "open_training_data",
+    "resolve_goal_features",
     "resolve_resume",
     "resolve_spec",
     "resume",
@@ -271,6 +274,11 @@ class Stage2Config:
             (docs/DECISIONS.md D5). The arms that keep K5 set ``0.05`` (T5).
         fade_us, ell_max_us: cross-fade window and largest chunk age, which place ``T_tail``.
         scale_batches: batches used to estimate the innovation scale ``s_Delta`` (K2).
+        goal_source: the goal latent the selector is trained on. ``"pdown"``: the goal the
+            runtime composes, ``P_down(c_text, goal feature at the snapshot, z_snap)``, with
+            the frozen ``P_down`` the Stage 1 checkpoint carries (``brain-vpa-train-pdown``);
+            ``"milestone"``: the encoded milestone frame (hindsight, Milestones 1-12);
+            ``"auto"``: ``pdown`` when the checkpoint carries a ``P_down``, else ``milestone``.
     """
 
     embodiment: str = "quadrotor_px4_sitl"
@@ -287,6 +295,48 @@ class Stage2Config:
     fade_us: int = 10_000
     ell_max_us: int = 45_000
     scale_batches: int = 8
+    goal_source: str = "auto"
+
+    def __post_init__(self) -> None:
+        if self.goal_source not in ("auto", "pdown", "milestone"):
+            raise ValueError("goal_source must be 'auto', 'pdown' or 'milestone'")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class PdownConfig:
+    """Goal projector ``P_down`` on frozen Stage 1 latents (Milestone 13).
+
+    Attributes:
+        hidden: width of ``P_down``'s hidden layer.
+        reach_m: a milestone segment counts as reached when its hindsight milestone frame lies
+            within this horizontal distance of the waypoint [m]; only steps of reached
+            segments are trained on (G1: successful episodes).
+    """
+
+    embodiment: str = "quadrotor_px4_sitl"
+    model: ModelConfig = field(default_factory=ModelConfig)
+    optim: OptimConfig = field(
+        default_factory=lambda: OptimConfig(
+            lr=1.0e-3, max_steps=20_000, warmup_steps=500, save_every=2_000
+        )
+    )
+    synthetic: SyntheticConfig = field(default_factory=SyntheticConfig)
+    loader: LoaderConfig = field(default_factory=LoaderConfig)
+    validation: ValidationConfig = field(
+        default_factory=lambda: ValidationConfig(every=500, metric="pdown")
+    )
+    hidden: int = 512
+    reach_m: float = 0.5
+
+    def __post_init__(self) -> None:
+        if self.hidden < 1 or self.reach_m <= 0.0:
+            raise ValueError("need hidden >= 1 and reach_m > 0")
+
+
+def resolve_goal_features(embodiment: str) -> GoalFeatures:
+    """The vectorised goal feature of an embodiment preset (run-time goal routes)."""
+    resolve_spec(embodiment)
+    return planar_goal_features
 
 
 def resolve_spec(embodiment: str) -> InterfaceSpec:
@@ -405,11 +455,16 @@ def open_training_data(
     log: Callable[[str], None] = print,
     train_pairs: PairSampling | None = None,
     val_pairs: PairSampling | None = None,
+    goal_route: bool = False,
+    later_goal: bool = False,
+    goal_features: GoalFeatures | None = None,
 ) -> TrainingData:
     """Open ``--data`` (through its memory-mapped cache) or synthetic episodes, and split
     off the validation episodes (``--val-data``, else a hash split by file name).
     ``train_pairs`` and ``val_pairs`` add Eq. (30) partners to the training and validation
-    batches."""
+    batches, ``goal_route`` the snapshot frames and goal features of the run-time goal, and
+    ``later_goal`` ``P_down``'s triples; ``goal_features`` is the embodiment's vectorised goal
+    feature (:func:`resolve_goal_features`), which both need for recorded poses."""
     source: EpisodeSource
     held_out: EpisodeSource | None = None
     renderer: int | None = None
@@ -442,6 +497,9 @@ def open_training_data(
             seed=optim.seed,
             stream=stream,
             pairs=pairs,
+            goal_route=goal_route,
+            later_goal=later_goal,
+            goal_features=goal_features,
         )
 
     train = batches(source, TRAIN_STREAM, train_pairs)
