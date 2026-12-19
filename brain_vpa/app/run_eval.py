@@ -37,14 +37,17 @@ from ..eval.registry import ARMS, FAMILIES
 from ..eval.report import write_report
 from ..eval.runner import EvalConfig, run_paired
 from ..models import TINY_MODEL, ModelConfig
+from .calibration import calibrated_uncertainty_sustain
 
 __all__ = [
     "add_parallel_arguments",
+    "add_uncertainty_sustain_argument",
     "apply_shared_options",
     "load_eval_config",
     "main",
     "registry_table",
     "stack_config_from_args",
+    "uncertainty_sustain",
 ]
 
 
@@ -98,7 +101,36 @@ def _parser() -> argparse.ArgumentParser:
         help="stop-then-snapshot at L3: wait up to US microseconds for the held vehicle to "
         "come to rest before raising (ladder.t_settle_us; 2 s by default, 0 turns it off)",
     )
+    add_uncertainty_sustain_argument(parser)
     return parser
+
+
+def add_uncertainty_sustain_argument(parser: argparse.ArgumentParser) -> None:
+    """``--uncertainty-sustain`` (shared with ``brain-vpa-calibrate-wake``)."""
+    parser.add_argument(
+        "--uncertainty-sustain",
+        metavar="N|calibrated",
+        help="decisions sigma_bar must stay at or above sigma_crit to raise UNCERTAINTY "
+        "(fast.sustain): a number, or 'calibrated' for the per-flight sustain that "
+        "brain-vpa-calibrate reported for --calibration (Milestone 13 A/B)",
+    )
+
+
+def uncertainty_sustain(value: str, calibration: Path | None) -> int:
+    """Resolve ``--uncertainty-sustain``: a positive number of decisions, or ``calibrated``."""
+    if value == "calibrated":
+        if calibration is None:
+            raise SystemExit("--uncertainty-sustain calibrated needs --calibration")
+        return calibrated_uncertainty_sustain(calibration)
+    try:
+        sustain = int(value)
+    except ValueError:
+        raise SystemExit(
+            f"--uncertainty-sustain: expected a number or 'calibrated', got {value!r}"
+        ) from None
+    if sustain < 1:
+        raise SystemExit("--uncertainty-sustain must be at least 1")
+    return sustain
 
 
 def add_parallel_arguments(parser: argparse.ArgumentParser) -> None:
@@ -119,7 +151,8 @@ def add_parallel_arguments(parser: argparse.ArgumentParser) -> None:
 
 def apply_shared_options(cfg: EvalConfig, args: argparse.Namespace) -> EvalConfig:
     """The options that ``brain-vpa-eval`` and ``brain-vpa-calibrate-wake`` share: policy,
-    checkpoint, calibration, the bootstrap gate and the stop-then-snapshot."""
+    checkpoint, calibration, the bootstrap gate, the stop-then-snapshot and the UNCERTAINTY
+    sustain."""
     changes: dict[str, Any] = {}
     if args.policy is not None:
         changes["policy"] = args.policy
@@ -138,6 +171,11 @@ def apply_shared_options(cfg: EvalConfig, args: argparse.Namespace) -> EvalConfi
         runtime = {k: v for k, v in runtime.items() if k not in BOOTSTRAP_RUNTIME}
     if args.settle_us is not None:
         overrides["ladder.t_settle_us"] = args.settle_us
+    if args.uncertainty_sustain is not None:
+        calibration = changes.get("calibration", cfg.calibration)
+        overrides["fast.sustain"] = uncertainty_sustain(
+            args.uncertainty_sustain, None if calibration is None else Path(calibration)
+        )
     return dataclasses.replace(cfg, stack_overrides=overrides, runtime=runtime, **changes)
 
 

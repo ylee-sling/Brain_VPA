@@ -16,6 +16,7 @@ carry that count from one mission into the next.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -28,10 +29,18 @@ from ..config import StackConfig, from_mapping, to_mapping
 from ..diencephalon.thalamus.ood import NOVEL_SUSTAIN, OodMonitor
 from ..numerics import KnnScore
 
-__all__ = ["CALIBRATION_BANKS", "CALIBRATION_YAML", "Calibration", "load_calibration"]
+__all__ = [
+    "CALIBRATION_BANKS",
+    "CALIBRATION_SUMMARY",
+    "CALIBRATION_YAML",
+    "Calibration",
+    "calibrated_uncertainty_sustain",
+    "load_calibration",
+]
 
 CALIBRATION_YAML = "calibration.yaml"
 CALIBRATION_BANKS = "calibration.npz"
+CALIBRATION_SUMMARY = "summary.json"
 MAX_NEIGHBOURS = 5
 
 
@@ -97,6 +106,26 @@ class Calibration:
         if self.banks is not None:
             out["banks"] = dict(self.banks)
         return out
+
+
+def calibrated_uncertainty_sustain(path: str | Path) -> int:
+    """The per-flight sustain of UNCERTAINTY that ``brain-vpa-calibrate`` reported for a
+    calibration (``summary.json``, block ``uncertainty``; Milestone 13), in decisions."""
+    given = Path(path)
+    folder = given if given.is_dir() else given.parent
+    summary_path = folder / CALIBRATION_SUMMARY
+    if not summary_path.is_file():
+        raise FileNotFoundError(f"no {CALIBRATION_SUMMARY} at {summary_path}")
+    block = json.loads(summary_path.read_text(encoding="utf-8")).get("uncertainty")
+    if not isinstance(block, dict) or "conformal_sustain" not in block:
+        raise ValueError(
+            f"{summary_path} reports no per-flight UNCERTAINTY sustain: calibrate with "
+            "brain-vpa-calibrate from Milestone 13 on"
+        )
+    value = int(block["conformal_sustain"])
+    if value < 1:
+        raise ValueError(f"{summary_path}: the per-flight sustain must be at least 1")
+    return value
 
 
 def load_calibration(path: str | Path) -> Calibration:

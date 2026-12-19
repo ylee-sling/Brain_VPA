@@ -11,6 +11,12 @@
   amygdala compares: the filtered dispersion of Eq. (5), replayed over whole held-out
   episodes from zero as in a mission, standstill and hold decisions included. The release
   rate ``alpha_sigma`` is written with them;
+* the sustain of the UNCERTAINTY cause per flight (Milestone 13, reported; applied with
+  ``--apply-uncertainty-sustain``): the cause is "sustained ``sigma_bar >= sigma_crit``", and a
+  flight raises it exactly when its longest run of such decisions reaches ``fast.sustain``, so
+  the split-conformal quantile of the held-out episodes' longest runs bounds the share of
+  in-distribution flights that raise it. ``sigma_crit`` stays the per-decision quantile (S3,
+  Lemma 1), which also sets the brake-and-hold of Eq. (5);
 * k-NN bank for the latent support test (G1);
 * thalamic OOD bank and scale (G2), calibrated for the trigger the runtime uses: ``NOVEL``
   fires when ``o_t > 1`` for ``sustain`` decisions in a row. The held-out episodes are split
@@ -54,6 +60,7 @@ from ..cerebellum.forward import dispersion, filter_dispersion
 from ..diencephalon.thalamus.ood import NOVEL_SUSTAIN
 from ..models import TINY_MODEL, ModelConfig, SubcorticalModels, checkpoint_routing
 from ..numerics import KnnScore
+from ..runtime.fast_loop import FastLoopConfig
 from .common import resolve_spec
 from .data import Episode, EpisodeSet, synthetic_episodes
 from .shards import cached_episodes
@@ -62,12 +69,16 @@ __all__ = [
     "CalibrationResult",
     "DelayModel",
     "NoveltyCalibration",
+    "UncertaintySustain",
     "calibrate_from_episodes",
     "calibrate_novelty",
+    "calibrate_uncertainty_sustain",
+    "dispersion_episodes",
     "dispersion_profile",
     "episode_tokens",
     "gate_scores",
     "identify_delay",
+    "longest_run",
     "main",
     "profile_latency",
 ]
@@ -197,7 +208,6 @@ def conformal_minimum(eps: float) -> int:
     return next(c for c in itertools.count(1) if math.ceil((c + 1) * (1.0 - eps)) <= c)
 
 
-@torch.no_grad()
 def dispersion_profile(
     models: SubcorticalModels,
     episodes: Sequence[Episode],
@@ -206,7 +216,31 @@ def dispersion_profile(
     batch_size: int = 64,
     max_decisions: int | None = None,
 ) -> tuple[F64, F64]:
-    """Dispersion of every decision of whole held-out episodes, raw and filtered.
+    """The raw and filtered dispersion of every decision of :func:`dispersion_episodes`,
+    concatenated in episode order: ``(sigma, sigma_bar)``, each ``(N,)`` float64."""
+    per_episode = dispersion_episodes(
+        models,
+        episodes,
+        alpha_sigma=alpha_sigma,
+        batch_size=batch_size,
+        max_decisions=max_decisions,
+    )
+    return (
+        np.concatenate([raw for raw, _ in per_episode]),
+        np.concatenate([filtered for _, filtered in per_episode]),
+    )
+
+
+@torch.no_grad()
+def dispersion_episodes(
+    models: SubcorticalModels,
+    episodes: Sequence[Episode],
+    *,
+    alpha_sigma: float,
+    batch_size: int = 64,
+    max_decisions: int | None = None,
+) -> list[tuple[F64, F64]]:
+    """Dispersion of every decision of whole held-out episodes, raw and filtered, per episode.
 
     The amygdala compares the filtered dispersion of Eq. (5) with ``sigma_lo`` and
     ``sigma_crit``: a peak-holding filter that starts from zero at the start of a mission and
@@ -218,14 +252,14 @@ def dispersion_profile(
     decisions are reached (at least one); see :func:`episodes_within`.
 
     Returns:
-        ``(sigma, sigma_bar)``: raw and filtered dispersion, each ``(N,)`` float64.
+        one ``(sigma, sigma_bar)`` per episode read, in order: raw and filtered dispersion of
+        its decisions, each ``(T_e,)`` float64.
     """
     if batch_size < 1 or (max_decisions is not None and max_decisions < 1):
         raise ValueError("batch_size and max_decisions must be positive")
     scale = float(models.latent_scale.item())
     device = models.latent_scale.device
-    raw: list[F64] = []
-    filtered: list[F64] = []
+    out: list[tuple[F64, F64]] = []
     count = episodes_within([len(e) for e in episodes], max_decisions, at_least=1)
     for episode in episodes[:count]:
         length = len(episode)
@@ -240,11 +274,114 @@ def dispersion_profile(
             z, _ = models.encode(views)
             heads = models.predict(z, u, torch.from_numpy(command).to(device))
             sigma[start:stop] = _host(dispersion(heads, scale).double())
-        raw.append(sigma)
-        filtered.append(filter_dispersion(sigma, alpha_sigma))
-    if not raw:
+        out.append((sigma, filter_dispersion(sigma, alpha_sigma)))
+    if not out:
         raise ValueError("no episodes to profile")
-    return np.concatenate(raw), np.concatenate(filtered)
+    return out
+
+
+def longest_run(mask: npt.NDArray[np.bool_]) -> int:
+    """Length of the longest run of consecutive ``True`` values (0 without any)."""
+    flags = np.asarray(mask, dtype=np.bool_).reshape(-1)
+    if not flags.any():
+        return 0
+    edges = np.flatnonzero(np.diff(np.concatenate([[0], flags.astype(np.int8), [0]])))
+    return int((edges[1::2] - edges[0::2]).max())
+
+
+@dataclass(frozen=True, slots=True)
+class UncertaintySustain:
+    """Per-flight calibration of the sustain of the UNCERTAINTY cause (Milestone 13).
+
+    The runtime raises UNCERTAINTY when the filtered dispersion stays at or above
+    ``sigma_crit`` for ``fast.sustain`` consecutive decisions, so a flight raises it exactly
+    when its longest such run reaches the sustain. Over exchangeable held-out episodes, a
+    sustain one decision longer than the ``ceil((n + 1)(1 - alpha))``-th smallest longest run
+    bounds the share of flights that raise it by ``alpha`` (split conformal, as Lemma 1).
+
+    Attributes:
+        sigma_crit: the threshold the runs are measured against.
+        sustain: the sustain the alarm count refers to (the stack's default).
+        alpha: the bound on the share of flights that raise UNCERTAINTY.
+        longest_runs: per held-out episode, its longest run [decisions].
+        alarmed: episodes whose longest run reaches ``sustain``.
+        conformal_sustain: the calibrated sustain [decisions].
+        rank: the order statistic used (1-based).
+        level: ``1 - rank / (n + 1)``, the bound certified (``nan`` with too few episodes).
+        warnings: what limits the calibration.
+    """
+
+    sigma_crit: float
+    sustain: int
+    alpha: float
+    longest_runs: npt.NDArray[np.int64]
+    alarmed: int
+    conformal_sustain: int
+    rank: int
+    level: float
+    warnings: tuple[str, ...]
+
+    def summary(self, *, applied: bool) -> dict[str, Any]:
+        """The ``uncertainty`` block of ``summary.json``."""
+        runs = self.longest_runs
+        n = int(runs.shape[0])
+        return {
+            "sigma_crit": self.sigma_crit,
+            "alpha": self.alpha,
+            "episodes": n,
+            "sustain": self.sustain,
+            "episodes_alarmed_at_sustain": self.alarmed,
+            "alarmed_share": self.alarmed / n,
+            "longest_run_quantiles": {str(q): float(np.quantile(runs, q)) for q in (0.5, 0.9, 0.95)}
+            | {"max": int(runs.max())},
+            "conformal_sustain": self.conformal_sustain,
+            "rank": self.rank,
+            "level": self.level,
+            "episodes_alarmed_at_conformal_sustain": int((runs >= self.conformal_sustain).sum()),
+            "applied": applied,
+            "warnings": list(self.warnings),
+        }
+
+
+def calibrate_uncertainty_sustain(
+    filtered: Sequence[F64], sigma_crit: float, *, sustain: int, alpha: float = 0.05
+) -> UncertaintySustain:
+    """The per-flight sustain of UNCERTAINTY from the filtered dispersion of held-out
+    episodes (each replayed from zero, as in a mission); see :class:`UncertaintySustain`."""
+    if not 0.0 < alpha < 1.0:
+        raise ValueError("alpha must lie in (0, 1)")
+    if sustain < 1:
+        raise ValueError("sustain must be at least 1")
+    runs = np.array(
+        [longest_run(np.asarray(f, dtype=np.float64) >= sigma_crit) for f in filtered],
+        dtype=np.int64,
+    )
+    if runs.size == 0:
+        raise ValueError("no held-out episodes")
+    n = int(runs.size)
+    rank = math.ceil((n + 1) * (1.0 - alpha))
+    warnings: list[str] = []
+    if rank > n:
+        warnings.append(
+            f"UNCERTAINTY sustain: {n} held-out episodes, fewer than alpha = {alpha} needs "
+            f"({conformal_minimum(alpha)}); the sustain is one more than the longest run, and "
+            "no level is certified"
+        )
+        rank, level = n, math.nan
+    else:
+        level = 1.0 - rank / (n + 1)
+    statistic = int(np.sort(runs)[rank - 1])
+    return UncertaintySustain(
+        sigma_crit=float(sigma_crit),
+        sustain=int(sustain),
+        alpha=float(alpha),
+        longest_runs=runs,
+        alarmed=int((runs >= sustain).sum()),
+        conformal_sustain=statistic + 1,
+        rank=rank,
+        level=level,
+        warnings=tuple(warnings),
+    )
 
 
 @torch.no_grad()
@@ -454,12 +591,16 @@ class CalibrationResult:
         warnings: thresholds that were left out, and why.
         episodes: held-out episodes available and read (dispersion profile, NOVEL), the
             decisions profiled, the cap, and the fewest episodes ``ood_eps`` needs.
+        uncertainty: the per-flight sustain of UNCERTAINTY (Milestone 13), and whether it was
+            written into the overrides (``fast.sustain``).
     """
 
     overrides: dict[str, Any]
     arrays: dict[str, Any]
     warnings: tuple[str, ...]
     episodes: dict[str, Any] = field(default_factory=dict)
+    uncertainty: UncertaintySustain | None = None
+    uncertainty_applied: bool = False
 
 
 def calibrate_from_episodes(
@@ -476,6 +617,9 @@ def calibrate_from_episodes(
     ood_eps: float = 0.05,
     ood_sustain: int = NOVEL_SUSTAIN,
     ood_bank_frames: int = 2048,
+    uncertainty_alpha: float = 0.05,
+    uncertainty_sustain: int = FastLoopConfig().sustain,
+    apply_uncertainty_sustain: bool = False,
 ) -> CalibrationResult:
     """Compute the calibrated thresholds and the k-NN banks.
 
@@ -493,6 +637,11 @@ def calibrate_from_episodes(
         ood_eps, ood_sustain, ood_bank_frames: see :func:`calibrate_novelty`; with fewer than
             two held-out episodes the OOD scale falls back to the leave-one-out quantile of
             the sampled tokens, with a warning.
+        uncertainty_alpha, uncertainty_sustain: the bound on the share of flights that raise
+            UNCERTAINTY, and the stack's sustain the current alarm rate is reported for (see
+            :func:`calibrate_uncertainty_sustain`).
+        apply_uncertainty_sustain: write the calibrated sustain as ``fast.sustain`` (off by
+            default: Milestone 13 reports it and compares it in run 4).
     """
     rng = np.random.default_rng(seed)
     spec_dtype = models.spec.latent_dtype
@@ -534,16 +683,27 @@ def calibrate_from_episodes(
     # Goal latents travel as FP16 on the D-bus; the bank holds the same representable values,
     # so that a retrieved goal is a bank entry exactly.
     latents = latents.astype(spec_dtype).astype(np.float64)
-    sigma, sigma_bar = dispersion_profile(
+    per_episode = dispersion_episodes(
         models,
         data.episodes,
         alpha_sigma=alpha_sigma,
         batch_size=max(batch_size, 64),
         max_decisions=max_decisions,
     )
+    sigma = np.concatenate([raw for raw, _ in per_episode])
+    sigma_bar = np.concatenate([filtered for _, filtered in per_episode])
     sigma_lo, sigma_crit = (float(np.quantile(sigma_bar, q)) for q in sigma_quantiles)
     if sigma_crit <= sigma_lo:
         sigma_crit = sigma_lo * 1.5 + 1e-6
+    uncertainty = calibrate_uncertainty_sustain(
+        [filtered for _, filtered in per_episode],
+        sigma_crit,
+        sustain=uncertainty_sustain,
+        alpha=uncertainty_alpha,
+    )
+    warnings.extend(uncertainty.warnings)
+    if apply_uncertainty_sustain:
+        fast["sustain"] = uncertainty.conformal_sustain
     k = min(5, latents.shape[0] - 1)
     # The scale is never below the FP16 resolution of the stored features.
     support = KnnScore(latents, k=k, min_scale=_resolution(latents))
@@ -591,6 +751,8 @@ def calibrate_from_episodes(
         "eps": np.array(eps),
         "sigma_raw": sigma,
         "sigma_bar": sigma_bar,
+        "uncertainty_runs": uncertainty.longest_runs,
+        "uncertainty_sustain": np.array(uncertainty.conformal_sustain),
     }
     if novelty is not None:
         arrays["ood_statistics"] = novelty.statistics
@@ -605,7 +767,14 @@ def calibrate_from_episodes(
         "max_decisions": max_decisions,
         "minimum_for_ood_eps": minimum,
     }
-    return CalibrationResult(overrides, arrays, tuple(warnings), episodes)
+    return CalibrationResult(
+        overrides,
+        arrays,
+        tuple(warnings),
+        episodes,
+        uncertainty=uncertainty,
+        uncertainty_applied=apply_uncertainty_sustain,
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -638,6 +807,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument(
         "--ood-bank-frames", type=int, default=2048, help="most class tokens in the OOD bank"
+    )
+    parser.add_argument(
+        "--uncertainty-alpha",
+        type=float,
+        default=0.05,
+        help="bound on the share of in-distribution flights that raise UNCERTAINTY, for the "
+        "per-flight sustain (reported in summary.json)",
+    )
+    parser.add_argument(
+        "--apply-uncertainty-sustain",
+        action="store_true",
+        help="write the per-flight sustain as fast.sustain into calibration.yaml (default: "
+        "report it only; brain-vpa-eval --uncertainty-sustain calibrated applies it)",
     )
     parser.add_argument("--delay-log", type=Path, help=".npz with t_us, command, response")
     parser.add_argument("--profile-latency", type=int, default=0, metavar="N")
@@ -685,6 +867,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_decisions=args.max_decisions,
             ood_eps=args.ood_eps,
             ood_bank_frames=args.ood_bank_frames,
+            uncertainty_alpha=args.uncertainty_alpha,
+            apply_uncertainty_sustain=args.apply_uncertainty_sustain,
         )
         used = result.episodes
         print(
@@ -710,6 +894,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             "filtered_quantiles": [float(np.quantile(profile, q)) for q in (0.9, 0.99)],
         }
         arrays = result.arrays
+        if result.uncertainty is not None:
+            block = result.uncertainty.summary(applied=result.uncertainty_applied)
+            summary["uncertainty"] = block
+            print(
+                f"UNCERTAINTY: {block['episodes_alarmed_at_sustain']} of {block['episodes']} "
+                f"held-out episodes raise it at sustain {block['sustain']}; the per-flight "
+                f"sustain at alpha = {block['alpha']} is {block['conformal_sustain']} decisions "
+                f"({'applied' if block['applied'] else 'reported only'})"
+            )
         if "ood_statistics" in arrays:
             stats = arrays["ood_statistics"]
             scale, loo = float(arrays["ood_scale"]), float(arrays["ood_loo_scale"])
