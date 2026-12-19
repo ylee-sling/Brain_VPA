@@ -17,8 +17,14 @@
 # Rerunning resumes: finished steps are skipped (markers in $WORK_DIR/.done, reports present).
 # Milestone 12: the calibration set is 2 x 50 episodes and is read whole; theta_0 of the LC-NE
 # gate is calibrated on 50 held-out flights (brain-vpa-calibrate-wake); evaluations fly in
-# $EVAL_WORKERS processes; every step logs its wall time. SETTLE_US=2000000 turns on the
-# stop-then-snapshot at L3 in the wake calibration and every evaluation (off by default).
+# $EVAL_WORKERS processes; every step logs its wall time.
+# Milestone 13: renderer 2 frames (new data: collect from scratch); stop-then-snapshot at L3 on
+# by default (SETTLE_US=0 turns it off); P_down trained between Stage 1 and Stage 2, which
+# trains the selector on P_down's run-time goal; the calibration adds P_down's support scale,
+# and the held-out flights calibrate tau (latent gate, Lemma 1) and kappa_stale (Eq. 37) as
+# well as theta_0, on the projected goal route and, as a diagnostic, on the oracle route.
+# Evaluations compare the geometric, latent and combined milestone gates (and the oracle), and
+# repeat the geometric-gate evaluations with the per-flight UNCERTAINTY sustain (an A/B).
 
 : "${WORK_DIR:=$HOME/brain-vpa-pilot}"   # clone, venv, data, runs and logs live here
 : "${CACHE_DIR:=}"                       # local NVMe for the memory-mapped cache ("" = inside the data dirs)
@@ -34,7 +40,12 @@
 : "${WAKE_FLIGHTS:=50}"                  # held-out flights that calibrate theta_0 (Eq. 27)
 : "${EVAL_EPISODES:=50}"                 # paired test missions per evaluation
 : "${EVAL_WORKERS:=$(nproc)}"            # processes per evaluation (one torch thread each)
-: "${SETTLE_US:=}"                       # "" = off; e.g. 2000000 for the stop-then-snapshot
+: "${SETTLE_US:=}"                       # "" = the stack's default (2 s); 0 turns it off
+: "${PDOWN_STEPS:=$TRAIN_STEPS}"          # P_down steps per round
+: "${PDOWN_CONFIG:=}"                    # "" = configs/train_pdown.yaml of the clone
+: "${GOAL_SUPPORT:=retrieval}"           # projected goals outside the support: retrieval or none
+: "${ORACLE:=1}"                         # 1: also calibrate and evaluate the oracle goal route
+: "${SUSTAIN_AB:=1}"                     # 1: geometric gate again with the per-flight UNCERTAINTY sustain
 : "${SMOKE_STEPS:=200}"                  # step-0 smoke run length
 : "${SMOKE_TOL:=0.01}"                   # max relative CPU-vs-GPU difference of the first loss
 : "${RUN_TESTS:=1}"                      # 1: run the test suite on the box before the smoke test
@@ -83,7 +94,7 @@ if [ "$DEVICE" = "cuda" ]; then
   command -v nvidia-smi >/dev/null 2>&1 || { echo "nvidia-smi not found: no NVIDIA driver"; exit 1; }
   nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader
 fi
-echo "CPUs: $(nproc); evaluation workers: $EVAL_WORKERS; stop-then-snapshot: ${SETTLE_US:-off}"
+echo "CPUs: $(nproc); evaluation workers: $EVAL_WORKERS; stop-then-snapshot: ${SETTLE_US:-2000000 us (default)}"
 PY=""
 for c in ${PYTHON:-python3.13 python3.12 python3.11 python3}; do
   if command -v "$c" >/dev/null 2>&1 && "$c" -c 'import sys; sys.exit(sys.version_info < (3, 11))'; then
@@ -93,6 +104,7 @@ done
 [ -n "$PY" ] || { echo "need Python >= 3.11 (e.g. sudo apt-get install -y python3.11 python3.11-venv) and set PYTHON"; exit 1; }
 echo "python: $PY ($("$PY" --version))"
 case "$ROUND1_GATE" in latent|geometric) ;; *) echo "ROUND1_GATE must be latent or geometric"; exit 1 ;; esac
+case "$GOAL_SUPPORT" in retrieval|none) ;; *) echo "GOAL_SUPPORT must be retrieval or none"; exit 1 ;; esac
 DISK_DIR="${CACHE_DIR:-$WORK_DIR}"; mkdir -p "$DISK_DIR"
 FREE_GB=$(( $(df -Pk "$DISK_DIR" | awk 'NR==2 {print $4}') / 1024 / 1024 ))
 echo "free disk under $DISK_DIR: ${FREE_GB} GB"
@@ -112,6 +124,7 @@ if ! cmp -s "$REPO/scripts/pilot.sh" "$WORK_DIR/pilot.sh"; then
 fi
 S1_CFG="${STAGE1_CONFIG:-$REPO/configs/train_stage1.yaml}"
 S2_CFG="${STAGE2_CONFIG:-$REPO/configs/train_stage2.yaml}"
+PD_CFG="${PDOWN_CONFIG:-$REPO/configs/train_pdown.yaml}"
 
 log "python environment"
 if [ ! -x "$VENV/bin/python" ]; then
@@ -161,11 +174,18 @@ assert steps and steps[-1] == total - 1, f"last logged step {steps[-1] if steps 
 assert (run / "best.pt").exists() and (run / "stage1.pt").exists(), "missing best.pt or stage1.pt"
 print(f"resume ok: continued at step {first}, finished at {total}; best.pt written")
 PY
+  brain-vpa-train-pdown --synthetic --tiny --max-steps "$SMOKE_STEPS" --device "$DEVICE" \
+    --num-workers "$NUM_WORKERS" --stage1 "$SMOKE/stage1/best.pt" --out "$SMOKE/pdown"
+  # Synthetic validation episodes may reach no milestone (no best.pt): the last weights.
   brain-vpa-train-stage2 --synthetic --tiny --max-steps "$SMOKE_STEPS" --device "$DEVICE" \
-    --num-workers "$NUM_WORKERS" --stage1 "$SMOKE/stage1/best.pt" --out "$SMOKE/stage2"
+    --num-workers "$NUM_WORKERS" --stage1 "$SMOKE/pdown/models.pt" --out "$SMOKE/stage2" \
+    | tee "$SMOKE/stage2.log"
+  grep -q "selector goal: the run-time goal of the frozen P_down" "$SMOKE/stage2.log"
   brain-vpa-calibrate --synthetic --tiny --checkpoint "$SMOKE/stage2/best.pt" --device "$DEVICE" \
     --out "$SMOKE/calibration"
   test -s "$SMOKE/calibration/calibration.yaml" && test -s "$SMOKE/calibration/calibration.npz"
+  python -c 'import json, sys; sys.exit("support" not in json.load(open(sys.argv[1])))' \
+    "$SMOKE/calibration/summary.json"
   brain-vpa-train-stage1 --synthetic --tiny --max-steps 2 --device cpu --num-workers 0 --out "$SMOKE/first-cpu"
   brain-vpa-train-stage1 --synthetic --tiny --max-steps 2 --device "$DEVICE" --num-workers 0 --out "$SMOKE/first-dev"
   python - "$SMOKE/first-cpu/train.jsonl" "$SMOKE/first-dev/train.jsonl" "$SMOKE_TOL" <<'PY'
@@ -207,51 +227,86 @@ train_round() {  # round
   brain-vpa-train-stage1 --config "$S1_CFG" --data "$DATA/dagger" "${CACHE_ARGS[@]}" \
     --out "$RUNS/$round/stage1" --device "$DEVICE" --num-workers "$NUM_WORKERS" \
     --max-steps "$TRAIN_STEPS" --resume auto
-  log "$round: stage 2 ($TRAIN_STEPS steps on $DEVICE)"
+  log "$round: P_down ($PDOWN_STEPS steps on $DEVICE)"
+  brain-vpa-train-pdown --config "$PD_CFG" --data "$DATA/dagger" "${CACHE_ARGS[@]}" \
+    --stage1 "$RUNS/$round/stage1/best.pt" --out "$RUNS/$round/pdown" --device "$DEVICE" \
+    --num-workers "$NUM_WORKERS" --max-steps "$PDOWN_STEPS" --resume auto
+  log "$round: stage 2 on P_down's goal ($TRAIN_STEPS steps on $DEVICE)"
+  local pdown="$RUNS/$round/pdown/best.pt"
+  if [ ! -s "$pdown" ]; then  # no validation step reached its milestone (brain-vpa-train-pdown warned)
+    pdown="$RUNS/$round/pdown/models.pt"
+    echo "[pilot] $round: P_down wrote no best.pt; Stage 2 starts from its last weights ($pdown)"
+  fi
   brain-vpa-train-stage2 --config "$S2_CFG" --data "$DATA/dagger" "${CACHE_ARGS[@]}" \
-    --stage1 "$RUNS/$round/stage1/best.pt" --out "$RUNS/$round/stage2" --device "$DEVICE" \
+    --stage1 "$pdown" --out "$RUNS/$round/stage2" --device "$DEVICE" \
     --num-workers "$NUM_WORKERS" --max-steps "$TRAIN_STEPS" --resume auto
   if [ ! -s "$RUNS/$round/calibration/calibration.yaml" ]; then
     log "$round: calibration on the held-out set (every episode)"
     cache_args cal
     brain-vpa-calibrate --checkpoint "$RUNS/$round/stage2/best.pt" --data "$DATA/cal" \
       "${CACHE_ARGS[@]}" --device "$DEVICE" --out "$RUNS/$round/calibration"
+    # The oracle route gets its own tau (and theta_0, kappa_stale) from its own flights:
+    # start it from this calibration (the files are overwritten, never merged).
+    mkdir -p "$RUNS/$round/calibration-oracle"
+    cp "$RUNS/$round/calibration"/calibration.yaml "$RUNS/$round/calibration"/calibration.npz \
+      "$RUNS/$round/calibration"/summary.json "$RUNS/$round/calibration-oracle/"
   fi
-  # The synthetic renderer draws one identical frame whenever no obstacle is in view, so the
-  # conformal tau can be 0; brain-vpa-calibrate then leaves it out (the gate uses tau*).
-  python - "$RUNS/$round/calibration" <<'PY'
-import sys
-from pathlib import Path
-import yaml
-data = yaml.safe_load((Path(sys.argv[1]) / "calibration.yaml").read_text())
-tau = data.get("fast", {}).get("gate_threshold")
-print(f"conformal gate threshold tau = {tau}" if tau is not None else
-      "WARNING: no conformal tau (held-out frames identical to their milestone's view); the gate uses tau*")
-PY
-  if ! python -c 'import json, sys; sys.exit("wake" not in json.load(open(sys.argv[1])))' \
-      "$RUNS/$round/calibration/summary.json" 2>/dev/null; then
-    log "$round: theta_0 of the LC-NE gate on $WAKE_FLIGHTS held-out flights"
-    brain-vpa-calibrate-wake --checkpoint "$RUNS/$round/stage2/best.pt" \
-      --calibration "$RUNS/$round/calibration" --flights "$WAKE_FLIGHTS" \
-      --workers "$EVAL_WORKERS" "${SETTLE_ARGS[@]}" > "$LOGS/wake-$round.log"
-    tail -n 1 "$LOGS/wake-$round.log"
-  fi
+  wake_calibration "$round" calibration projected --goal-support "$GOAL_SUPPORT"
+  if [ "$ORACLE" = "1" ]; then wake_calibration "$round" calibration-oracle oracle --goal oracle; fi
 }
 
-gate_flag() {  # latent: the calibrated latent gate; geometric: waypoint within 0.5 m (--bootstrap)
+wake_calibration() {  # round directory route [brain-vpa-calibrate-wake args...]
+  local round=$1 dir="$RUNS/$1/$2" route=$3; shift 3
+  if python -c 'import json, sys; sys.exit("gate" not in json.load(open(sys.argv[1])))' \
+      "$dir/summary.json" 2>/dev/null; then return 0; fi
+  log "$round: theta_0, tau and kappa_stale on $WAKE_FLIGHTS held-out flights ($route goals)"
+  brain-vpa-calibrate-wake --checkpoint "$RUNS/$round/stage2/best.pt" --calibration "$dir" \
+    --flights "$WAKE_FLIGHTS" --workers "$EVAL_WORKERS" "${SETTLE_ARGS[@]}" "$@" \
+    > "$LOGS/wake-$round-$route.log"
+  grep -E "^(theta_0|tau|kappa_stale) = |^warning" "$LOGS/wake-$round-$route.log" || true
+}
+
+evaluate() {  # round policy gate [goal [sustain]]: gate geometric|latent|combined,
+  # goal projected|oracle, sustain "" (fast.sustain of the stack) or "flight" (the per-flight
+  # UNCERTAINTY sustain that brain-vpa-calibrate reported, F2: the A/B, same calibration)
+  local round=$1 policy=$2 gate=$3 goal=${4:-projected} sustain=${5:-}
+  local name="$policy-$gate" calibration="$RUNS/$1/calibration" what="$gate gate, $goal goals"
+  local args=(--gate "$gate" --goal "$goal")
+  if [ "$goal" = "oracle" ]; then
+    name="$policy-oracle"; calibration="$RUNS/$1/calibration-oracle"
+  else
+    args+=(--goal-support "$GOAL_SUPPORT")
+  fi
+  if [ "$sustain" = "flight" ]; then
+    name="$name-flight-sustain"; what="$what, per-flight UNCERTAINTY sustain"
+    args+=(--uncertainty-sustain calibrated)
+  fi
+  local out="$RUNS/$round/eval-$name"
+  if [ -s "$out/report.json" ]; then echo "  $round $name: already evaluated"; return 0; fi
+  log "$round: $EVAL_EPISODES-mission evaluation ($policy drives, $what)"
+  brain-vpa-eval --policy "$policy" --checkpoint "$RUNS/$round/stage2/best.pt" \
+    --calibration "$calibration" "${args[@]}" --arms A1.surprise \
+    --episodes "$EVAL_EPISODES" --workers "$EVAL_WORKERS" "${SETTLE_ARGS[@]}" --out "$out"
+}
+
+gate_flag() {  # the collection's gate while the learner drives (brain-vpa-collect)
   case "$1" in latent) echo --no-bootstrap ;; geometric) echo --bootstrap ;;
     *) echo "unknown gate '$1' (latent or geometric)" >&2; return 1 ;; esac
 }
 
-evaluate() {  # round policy gate
-  local round=$1 policy=$2 gate=$3 out="$RUNS/$1/eval-$2-$3" flag
-  flag=$(gate_flag "$gate")
-  if [ -s "$out/report.json" ]; then echo "  $round $policy $gate: already evaluated"; return 0; fi
-  log "$round: $EVAL_EPISODES-mission evaluation ($policy drives, $gate milestone gate)"
-  brain-vpa-eval --policy "$policy" --checkpoint "$RUNS/$round/stage2/best.pt" \
-    --calibration "$RUNS/$round/calibration" "$flag" --arms A1.surprise \
-    --episodes "$EVAL_EPISODES" --workers "$EVAL_WORKERS" "${SETTLE_ARGS[@]}" --out "$out"
-}
+# Milestone 13 trains on renderer 2: shards of an earlier run (renderer 1) cannot be mixed in.
+for dir in "$DATA/dagger" "$DATA/cal"; do
+  python - "$dir" <<'PY'
+import sys
+from pathlib import Path
+from brain_vpa.embodiments.rendering import RENDERER_VERSION
+from brain_vpa.training.data import dataset_renderer
+found = dataset_renderer(sorted(Path(sys.argv[1]).glob("*.npz")))
+if found not in (None, RENDERER_VERSION):
+    sys.exit(f"{sys.argv[1]} holds renderer-{found} shards of an earlier run: start this run in "
+             "a new WORK_DIR (or move those shards away)")
+PY
+done
 
 log "round 0: collection (expert drives, tiny random learner)"
 collect_round it0 "$DATA/dagger" 0 "$COLLECT_PROCS" "$EPISODES_PER_PROC" --tiny
@@ -259,7 +314,13 @@ collect_round cal "$DATA/cal" 500000 "$CAL_PROCS" "$CAL_EPISODES" --tiny
 train_round it0
 evaluate it0 learner latent
 evaluate it0 learner geometric
+evaluate it0 learner combined
+if [ "$ORACLE" = "1" ]; then evaluate it0 learner latent oracle; fi
 evaluate it0 expert geometric
+if [ "$SUSTAIN_AB" = "1" ]; then
+  evaluate it0 learner geometric projected flight
+  evaluate it0 expert geometric projected flight
+fi
 
 log "DAgger round 1: collection (learner drives, expert labels)"
 collect_round it1 "$DATA/dagger" 100000 "$COLLECT_PROCS" "$EPISODES_PER_PROC" \
@@ -268,34 +329,84 @@ collect_round it1 "$DATA/dagger" 100000 "$COLLECT_PROCS" "$EPISODES_PER_PROC" \
 train_round it1
 evaluate it1 learner latent
 evaluate it1 learner geometric
+evaluate it1 learner combined
+if [ "$ORACLE" = "1" ]; then evaluate it1 learner latent oracle; fi
+if [ "$SUSTAIN_AB" = "1" ]; then evaluate it1 learner geometric projected flight; fi
 
 log "summary"
 python - "$RUNS" <<'PY'
 import json, sys
 from pathlib import Path
 runs = Path(sys.argv[1])
+
+
+def outcomes(report):
+    return {e["seed"]: e["success"] for e in report["episodes"] if e["arm"] == "A1.surprise"}
+
+
 for path in sorted(runs.glob("it*/eval-*/report.json")):
     report = json.loads(path.read_text())
     arm = report["arms"]["A1.surprise"]
     s = arm["success"]
+    policy = path.parent.name.split("-")[1]
+    base = path.parent.parent / f"eval-{policy}-geometric" / "report.json"
+    paired = ""
+    if path.parent != base.parent and base.is_file():
+        a, b = outcomes(report), outcomes(json.loads(base.read_text()))
+        if a.keys() == b.keys():
+            won = sum(a[k] and not b[k] for k in a)
+            lost = sum(b[k] and not a[k] for k in a)
+            paired = f" (+{won}/-{lost} on the same worlds against {policy}-geometric)"
     rest = ", ".join(f"{m} {arm[m]['k']}" for m in ("collision", "timeout", "terminal"))
     kinds = arm.get("interrupts_by_kind", {})
     alarms = arm.get("alarms", {})
     wakes = alarms.get("gate", {}).get("rate")
     hard = alarms.get("hard:UNCERTAINTY", {}).get("rate")
+    goals = arm.get("goals", {})
     name = f"{path.parent.parent.name}/{path.parent.name}"
     print(f"{name:26s} success {s['k']}/{arm['n']} = {s['rate']:.1%} "
-          f"(95% CI {s['lower']:.1%}-{s['upper']:.1%}); {rest}; interrupts/mission "
+          f"(95% CI {s['lower']:.1%}-{s['upper']:.1%}){paired}; {rest}; interrupts/mission "
           + (", ".join(f"{k} {v:.2f}" for k, v in kinds.items() if v) or "none")
           + (f"; flights woken by the gate {wakes:.0%}, by hard UNCERTAINTY {hard:.0%}"
              if wakes is not None and hard is not None else "")
+          + (f"; goals {goals['composed']}, fallback {goals['retrieved']}, gate firings "
+             f"{goals['gate_firings']}, false passes {goals['false_passes']}"
+             if goals.get("composed") else "")
           + f"; {report.get('execution', {}).get('wall_s', '?')} s")
-for path in sorted(runs.glob("it*/calibration/summary.json")):
-    wake = json.loads(path.read_text()).get("wake")
+def num(value, spec=".4g"):
+    return "-" if value is None else format(value, spec)
+
+
+for path in sorted(runs.glob("it*/calibration*/summary.json")):
+    summary = json.loads(path.read_text())
+    name = f"{path.parent.parent.name}/{path.parent.name}"
+    wake, gate, stale = summary.get("wake"), summary.get("gate"), summary.get("stale")
+    support, sustain = summary.get("support"), summary.get("uncertainty")
+    if sustain:
+        print(f"{name}: per-flight UNCERTAINTY sustain {num(sustain['conformal_sustain'], 'd')} "
+              f"decisions (level {num(sustain['level'], '.3f')}); the stack's "
+              f"{sustain['sustain']} alarms {sustain['episodes_alarmed_at_sustain']} of "
+              f"{sustain['episodes']} held-out episodes")
+    if support:
+        print(f"{name}: P_down support scale {num(support['scale'])}, fallback "
+              f"{support['fallback']:.1%} of held-out goals (level {num(support['level'], '.3f')})")
     if wake:
-        print(f"{path.parent.parent.name}: theta_0 = {wake['theta0']:.4f} (level {wake['level']:.3f}; "
-              f"{wake['theta0_before']:g} woke {wake['flights_waking_before']} of {wake['flights']} "
-              "held-out flights)")
+        print(f"{name}: theta_0 = {num(wake['theta0'], '.4f')} (level {num(wake['level'], '.3f')}; "
+              f"{num(wake['theta0_before'], 'g')} woke {wake['flights_waking_before']} of "
+              f"{wake['flights']} held-out flights)")
+    if gate:
+        print(f"{name}: tau = {num(gate['tau'])} on the {gate['route']} route (false-pass level "
+              f"{num(gate['segment_level'], '.3f')} per milestone segment, {gate['segment_k']} of "
+              f"{gate['segments']}, debounce {gate['n_dw']}; {num(gate['level'], '.3f')} per "
+              f"decision, {num(gate['decision_pass_rate'], '.4f')} pass at tau); arrival power "
+              f"{num(gate['arrival_power'], '.3f')} per decision, "
+              f"{num(gate['segment_arrival_power'], '.3f')} per segment; replay tau "
+              f"{num(gate['tau_before'])}" + (f"; {'; '.join(gate['warnings'])}" if gate['warnings'] else ""))
+    if stale:
+        print(f"{name}: kappa_stale = {num(stale['kappa_stale'])} (was {num(stale['kappa_stale_before'])}: "
+              f"refused {stale['refused_before']} of {stale['packets']} judged packets, now "
+              f"{stale['refused_after']}; written: {'yes' if stale['written'] else 'no'})"
+              + (f"; {'; '.join(stale['warnings'])}" if stale['warnings'] else ""))
 PY
 end_step
 echo "[pilot] wall time per step:"

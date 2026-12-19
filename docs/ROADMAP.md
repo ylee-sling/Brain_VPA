@@ -15,7 +15,11 @@ refusal and the mock cortex's detours, and turns K5 off by default (D1-D5). The 
 blocked worlds, and its evaluations took 8 h. M12 makes decisions fast again (one BLAS thread in
 k-NN queries), evaluates in parallel worker processes, accounts for every interrupt by origin,
 calibrates the LC-NE wake threshold and adds an optional stop-then-snapshot at L3 (Q1-Q6), with
-no change to any equation and no retraining.
+no change to any equation and no retraining. M13 prepares run 4, which retrains from scratch:
+renderer-2 imagery, the stop-then-snapshot by default, same-episode Eq. (30) pairs (F1-F4), a
+trained `P_down` on the runtime's goal route with a split-conformal support scale, Stage 2 on
+its goal, and `tau` and `kappa_stale` calibrated on held-out flights (F5-F9). At CPU scale the
+latent gate's arrival power is the open number (`docs/DECISIONS.md`, Milestone 13).
 Gate labels (P1-P10, L1, C1, V1-V5) follow the paper and its verification script.
 
 ## Completed
@@ -34,42 +38,33 @@ Gate labels (P1-P10, L1, C1, V1-V5) follow the paper and its verification script
 | M10 NCP pilot fixes | `models.py`, `training/`, `runtime/fast_loop.py`, `cerebellum/forward.py`, `eval/runner.py`, `eval/registry.py` | closed loop from collected expert demonstrations: Stage 2 reaches every goal with alignment above 0.7, and under K2 (negative control) fails with the output copying `a_bar` one for one (swap test of H4); routing switches recorded in checkpoints and a mismatch refused at every load path; `sigma_lo` and `sigma_crit` as quantiles of the replayed Eq. (5) statistic, with a raw-quantile control; a non-positive `tau` left out with a warning; NOVEL and UNCERTAINTY escalate once per episode across progress resets and re-arm; Eq. (30) in M3 units is scale-free and satisfied by an isometry at the VICReg spread that raw units penalise; goal-alignment metric | 13 |
 | M11 Pilot run 2: DAgger round 1 | `eval/dagger.py`, `training/calibrate.py`, `app/calibration.py`, `diencephalon/thalamus/ood.py`, `contracts/buses.py`, `runtime/fast_loop.py`, `cortex/planner.py`, `training/common.py`, `eval/registry.py` | decisions held for a cortical reply keep the expert's label, and a round-1 retrain on them reaches every goal with alignment above 0.9 (pilot labels, negative control: it stops in mid-course); NOVEL's split-conformal scale bounds false alarms on new in-distribution worlds and fires on shifted latents (leave-one-out scale, control: fires on nearly all), with its `k` and sustain carried to the runtime monitor and the certified level reported; a first plan refused for a blocked sector is replanned around it (control: the mission never starts); sidesteps only where `b_t` blocks the way; K5 off by default and stated by every A7 arm | 8 |
 | M12 Run-time and evaluation reliability | `threads.py`, `numerics.py`, `runtime/fast_loop.py`, `basal_ganglia/escalation.py`, `brainstem/lc_ne.py`, `embodiments/quadrotor.py`, `eval/runner.py`, `eval/recorder.py`, `eval/report.py`, `eval/wake.py`, `training/calibrate.py`, `app/run_eval.py`, `app/calibrate_wake.py`, `scripts/pilot.sh` | k-NN queries on one BLAS thread with bitwise-equal values; workers and threads never oversubscribe the CPUs, and one and two worker processes fly identical episodes; raise origins separate gate wakes from refusal re-raises (control: the wire causes cannot) and hard triggers, with alarm rates per trigger in reports; the calibration reads every held-out episode (control: a cap, reported); split-conformal `theta_0` from flights with the gate recording only, whose statistic decides exactly which flights wake, written to and loaded from the calibration; stop-then-snapshot at rest within its bound (control: in mid-flight without it) with `T_esc` unchanged; the pilot script | 17 |
+| M13 Imagery and goal latents | `embodiments/rendering.py`, `embodiments/quadrotor.py`, `association/projectors.py`, `association/composer.py`, `models.py`, `training/data.py`, `training/loader.py`, `training/shards.py`, `training/train_pdown.py`, `training/train_stage1_jepa.py`, `training/train_stage2_flow.py`, `training/calibrate.py`, `eval/wake.py`, `eval/missions.py`, `eval/runner.py`, `eval/report.py`, `app/run_eval.py`, `app/calibrate_wake.py`, `scripts/pilot.sh` | stop-then-snapshot by default with every wait reported; the per-flight UNCERTAINTY sustain as a split-conformal order statistic, applied only on request; renderer-2 frames that depend on the place alone, move continuously with the pose and are bitwise equal across processes and plants, with renderers recorded and mismatches refused; Eq. (30) on same-episode pairs outside the VICReg batch, with the M3 stretch; the training goal route equals the composer's, milestones planned from an earlier snapshot included (control: the goal slots of `S` point elsewhere); `P_down` on later-milestone triples, only where the milestone was reached, resumed and carried bit-identically into Stage 2 (control: `goal_source: pdown` without one is refused); a split-conformal support scale and the fallback rate in reports (controls: a support that admits nothing and one that admits everything); `tau` per decision (Lemma 1, marginal over calibration sets) and per debounced milestone segment (control: the per-decision `tau` fires falsely in most segments); `kappa_stale` bounds refusals, admits its order statistic, and is not written when it admits unrelated places (controls: well below, forced); the oracle goal is the encoded arrival view | 44 |
 
-Total: 404 tests (four of them check that the YAML files state the defaults), strict `mypy` on 120 source files, `ruff` clean, readiness report 12/12.
+Total: 448 tests (four of them check that the YAML files state the defaults), strict `mypy` on 121 source files, `ruff` clean, readiness report 12/12.
 
 ## Next: from pre-training to Stage S1
 
-0. **M12 on run 3's checkpoints** (no collection, no training): calibrate `theta_0` for both
-   rounds with `brain-vpa-calibrate-wake` (50 held-out flights, every CPU a worker), then fly
-   the five evaluations again with `--workers`, and the expert and round-1 learner once more
-   with `--settle-us 2000000` for the A/B of Q6. Read in `report.md`: success on the blocked
-   worlds, interrupts per mission by kind, and the flights alarmed by the gate and by hard
-   UNCERTAINTY. Open points:
-   - *UNCERTAINTY.* `sigma_crit` is the per-decision 99 % quantile, and its exceedances come
-     in runs of seconds. With the gate calibrated, hard UNCERTAINTY alarms 22 % of the
-     expert's CPU flights (Q-table). If it is as frequent at full scale, calibrate it per
-     flight like D2 and Q5 (S3 allows it; it also moves the brake of Eq. 5).
-   - *Staleness.* `kappa_stale = 0.5` (B9) stays a planning value. On the current latents a
-     few millimetres of hover drift move `D_stale` by 0.4-0.65 (edge columns of the
-     single-ray renderer flip), so a calibrated value would exceed the distance between
-     unrelated places (about 1) and switch Eq. (37) off. It is calibrated in M13, on
-     anti-aliased frames.
-   - *Round-1 learner.* M11 stopped its collapse; at CPU scale it does not yet beat round 0.
-     The selector reads `z_goal`, the hindsight milestone frame in training but the snapshot
-     latent at run time (untrained `P_down`); see M13.
-   - The support bank (G1) is built like the old NOVEL scale (leave-one-out within one set).
+0. **Run 4: the M13 pilot** (`scripts/pilot.sh` in a new `WORK_DIR`: renderer-2 data from
+   scratch, then Stage 1, `P_down` and Stage 2 per round, the support scale, and `theta_0`,
+   `tau` and `kappa_stale` from held-out flights on the projected and the oracle route).
+   Read in the pilot summary and `docs/DECISIONS.md` (F5-F9):
+   - *Arrival power* of the latent gate at the segment-certified `tau`, on the oracle route
+     (how well the full-size latent resolves places) and the projected route (how close
+     `P_down` comes to it). At CPU scale: 0.28 and 0.00 per segment. The latent and combined
+     gates replace the geometric one only if both hold up.
+   - *False passes after replans* near a waypoint (F8's findings): if they remain, calibrate
+     `tau` on flights that replan along the approach, or keep the combined gate's radius.
+   - *`kappa_stale`* against `D_stale` between held-out worlds: written only below their 5 %
+     quantile (CPU: 0.843 against 0.738, so it stayed 0.5).
+   - *Fallback rate* of `P_down`'s goals (certified 5 %; CPU 3-5 %), and the stop-then-snapshot
+     waits (F1).
+   - *The per-flight UNCERTAINTY sustain* (F2): the pilot flies the geometric-gate evaluations
+     again with `--uncertainty-sustain calibrated` on the same calibration and test worlds
+     (`eval-*-geometric-flight-sustain`). It becomes the default only if it cuts the hard
+     UNCERTAINTY alarms without losing success.
    - The clocked cortex arm (A1.clocked) can fall behind when a replan takes longer than its
      period; its M8 test flies a world without a blocker.
-1. **M13: imagery and goal latents** (new data and retraining, a full pilot). First the
-   imagery decision: an anti-aliased, place-dependent synthetic renderer or the Gazebo camera
-   bridge. Today one ray per image column draws one identical frame wherever no obstacle is in
-   view (24 % of held-out goal distances are exactly 0, so the conformal `tau` is 0) and flips
-   whole columns under sub-millimetre motion. Then: near pairs in the bi-Lipschitz term
-   (Eq. 30) to bound the encoder's local constant `L_E`; a `z_goal` that is the same in
-   training and at run time (G1: `P_down` trained on instruction, current latent and later
-   milestone latent from successful episodes, and/or Stage 2 trained on the runtime's goal
-   route, with the support check and retrieval fallback); the latent milestone gate with a
-   positive `tau`; `kappa_stale` calibrated on the smooth latent.
+1. **Gazebo camera bridge** (Milestone 14): the same pipeline on rendered sensor frames.
 2. **Data.** Collect expert and on-policy episodes with `brain-vpa-collect` (M8): iteration 0
    with the expert driving, then DAgger iterations with trained checkpoints. In PX4 SITL this
    needs the collector attached to the threaded `brain-vpa-sitl` run (the recorder already
