@@ -58,10 +58,10 @@ Total: 448 tests (four of them check that the YAML files state the defaults), st
      quantile (CPU: 0.843 against 0.738, so it stayed 0.5).
    - *Fallback rate* of `P_down`'s goals (certified 5 %; CPU 3-5 %), and the stop-then-snapshot
      waits (F1).
-   - *The per-flight UNCERTAINTY sustain* (F2): the pilot flies the geometric-gate evaluations
-     again with `--uncertainty-sustain calibrated` on the same calibration and test worlds
-     (`eval-*-geometric-flight-sustain`). It becomes the default only if it cuts the hard
-     UNCERTAINTY alarms without losing success.
+   - *The per-flight UNCERTAINTY sustain* (F2): run 4 took the expert from 49/50 to 50/50 with
+     it, and since Milestone 14 `brain-vpa-calibrate` writes it by default, clamped to 5-25
+     decisions (Y1). The pilot keeps a control arm at the stack's 5
+     (`eval-*-geometric-sustain5`).
    - The clocked cortex arm (A1.clocked) can fall behind when a replan takes longer than its
      period; its M8 test flies a world without a blocker.
 1. **Gazebo camera bridge** (Milestone 14): the same pipeline on rendered sensor frames.

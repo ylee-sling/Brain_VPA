@@ -371,6 +371,78 @@ For run 4 the geometric gate stays the primary gate. The latent, combined and or
 measurements, and the latent gate earns its place only if full-scale arrival power at the
 segment-certified `tau` holds up on the oracle route and `P_down` comes close to it.
 
+## Milestones as poses (Milestone 14, phase 0)
+
+Milestone 14 puts PX4 SITL and Gazebo in the loop. Phase 0 first settles three points that run 4
+left open: the per-flight UNCERTAINTY sustain, the yaw of a milestone, and gate arms flown by
+the expert.
+
+| # | Decision | Reason |
+|---|---|---|
+| Y1 | The per-flight UNCERTAINTY sustain (F2) is applied by default. `brain-vpa-calibrate` writes it as `fast.sustain`, clamped to 5-25 decisions (`UNCERTAINTY_SUSTAIN_RANGE`), with a warning when the clamp acts; `--no-apply-uncertainty-sustain` only reports it. `summary.json` (block `uncertainty`) adds the bounds, the clamped value and the episodes it alarms, and `--uncertainty-sustain calibrated` reads the clamped value. The pilot flies the geometric gate again at the stack's sustain of 5 (`SUSTAIN_CONTROL`, `eval-*-geometric-sustain5`): the control arm. | Run 4's expert flew 49/50 at the sustain of 5 and 50/50 with the per-flight sustain. The floor is the stack's own 5, so the default never alarms sooner than before. The ceiling, 0.5 s at 20 ms decisions, bounds how long a sustained UNCERTAINTY can go unreported when a small calibration set holds one long run. CPU (40 held-out episodes): 11 decisions (6 episodes alarmed at 5, 1 at 11); on 50 paired test worlds the round-0 learner flew 35/50 at 11 and 36/50 at 5. |
+| Y2 | Milestones are poses: a waypoint's yaw is the bearing of the leg that approaches it. Scenarios take it from the previous waypoint (from the start for the first). `MockCortex` (`pose_yaw`, on by default) gives a sidestep the bearing of its own leg and re-aims the later waypoints along the plan from the pose it plans at; a leg shorter than `reaim_min_leg_m` (1 m) keeps its yaw. `leg_bearing` is in `contracts/world.py` (NumPy only), so the cortex worker still never imports torch. | Run 4's follow-up probe: the oracle's view at a waypoint pose passed `tau` at arrival in 1 of 20 blocked segments, the arrival frame itself in 11. The waypoints had kept yaw 0 whatever the route, and a sidestep took the vehicle's yaw. Default worlds (one waypoint straight ahead) are bitwise unchanged (digest `0fc400e65a40cf6a`; three-waypoint positions `d9a30619b1b23377`). |
+| Y3 | `Gamma` of Eq. (28) gets two rows on the relative yaw of `S_t` (slot 12): `|dyaw| <= POSE_YAW_RAD` wherever the waypoint precondition is on, so in the geometric and combined gates (`RuntimeOptions.precondition_yaw_rad`; `--gate-yaw-deg DEG\|off` on `brain-vpa-eval` and `brain-vpa-calibrate-wake`). `POSE_YAW_RAD` is the 95th percentile of the expert's yaw error on entering the arrival box over 100 development worlds, rounded up and at least 10 degrees: 13 degrees, with the expert's heading of Y6. | A linear row on `S_t`, like the box, so Eq. (28) is unchanged. With the expert's heading of Milestone 13 (along travel until 1 m out, then 1/s and at most 1 rad/s towards the waypoint's yaw) the same rule gave 57 degrees, which barely tests anything. In the 47 blocked worlds where the expert went around the blocker by itself (the cortex sidestepped in 6), it approached 44 degrees off the leg's bearing at the median (61 at the 95th percentile) and entered the box 42 degrees off (57). At 57 degrees the gate fired as without the yaw rows. |
+| Y4 | One pose test for the gate, `tau`'s arrivals and the reports: `missions.pose_test` evaluates the gate's precondition on logged poses and waypoints. `tau`'s arrival power (F8) counts the decisions where it holds. Reports add the pose arrivals (segments where it held for `n_dw` decisions) and the firing delay (from the segment's first decision inside the box to a firing that is not a false pass). A segment follows the gate's milestone (`m - advanced`): the decision at which a milestone fires belongs to its own segment. The false-pass radius stays 1 m. | Arrival by distance alone counted frames that face elsewhere as arrivals. The report's pointer moves in the decision that fires, so the firing decision used to open the next milestone's segment. |
+| Y5 | The pilot flies the latent, combined and oracle gates with the expert driving as well (`EXPERT_GATES`). | The gate is then measured apart from the learner. |
+| Y6 | The expert turns to the waypoint's yaw from 2 m (`face_travel_m`, was 1 m) at 2/s (`k_yaw`, was 1/s); its yaw-rate limit stays 1 rad/s, and beyond 2 m it still faces its travel. This revises the heading of E13. | A milestone's pose is what the expert should demonstrate arriving at. Around a blocker it now enters the arrival box 8.3 degrees off at the median (13.4 at the 95th percentile; before, 41.9 and 57.1). On the oracle route the goal view then passes `tau` at arrival in 4 of 28 blocked segments (none before), at a median latent distance of 2.15 (13.29). In the expert's evaluations success, collisions and completion time are unchanged, and the geometric gate waited at most 140 ms for the yaw. A faster turn alone made arrivals worse. A 1.5 rad/s limit also aligned the sidesteps, but it sits on the PX4 adapter's 1.5 rad/s envelope (P10), which K3's perturbation would then cross. Beyond 2 m the camera still looks where the vehicle goes, where the blocker is first seen. The learner check below was trained on the 1.5 rad/s variant's data, the closest variant trained. |
+
+CPU check (tiny models; Stage 1, `P_down` and Stage 2 trained for 3,000 steps each on 40
+renderer-2 worlds collected by the expert; 40 held-out calibration worlds; mock plant). Each
+`tau` comes from 50 held-out flights on the oracle route; each arm flies the same 50 paired test
+worlds (A1.surprise, geometric gate). Heading variants of the expert, as entry yaw errors
+(degrees) on 100 development worlds with the yaw rows off:
+
+| Expert heading | Open, 95 % | Blocked final, median / 95 % | Sidestep, 95 % (6) | Pooled 95 % | Rule |
+|---|---|---|---|---|---|
+| Milestone 13: travel until 1 m, 1/s, 1 rad/s | 0.0 | 41.9 / 57.1 | 44.9 | 56.5 | 57 |
+| Waypoint's yaw from 2 m | 0.0 | 10.2 / 18.2 | 44.8 | 15.8 | 16 |
+| 2/s, 1.5 rad/s | 0.0 | 61.3 / 73.5 | 13.5 | 72.9 | 73 |
+| From 2 m, 2/s, 1.5 rad/s | 0.0 | 7.8 / 15.7 | 9.6 | 10.5 | 11 |
+| From 2 m, 2/s, 1 rad/s | 0.0 | 8.3 / 13.4 | 43.9 | 12.5 | 13 |
+
+A faster turn alone makes it worse: the heading then follows the travel more closely until
+1 m out, and the curve around the blocker is steeper there. All 100 flights succeed in every
+variant, without a collision.
+
+Oracle arrival power, same checkpoint (segments passing `tau` at arrival / segments with an
+arrival; the latent distance at arrival in blocked worlds, median):
+
+| Code, expert, yaw tolerance | `tau` | Open | Blocked | All | Blocked distance |
+|---|---|---|---|---|---|
+| Milestone 13 (`main`): distance only | 1.417 | 9/24 | 0/22 | 9/46 | 12.42 |
+| Milestone 13's expert, off | 1.417 | 9/24 | 0/28 | 9/52 | 13.29 |
+| Milestone 13's expert, 57 | 1.417 | 9/24 | 0/28 | 9/52 | 13.29 |
+| From 2 m, 2/s, 1.5 rad/s; 11 | 1.224 | 8/24 | 5/24 | 13/48 | 2.39 |
+| From 2 m, 2/s, 1 rad/s; 13 | 1.218 | 7/24 | 4/28 | 11/52 | 2.15 |
+
+(The pose test's box is square in the body frame, so it admits more decisions than the 0.5 m
+disc of Milestone 13.)
+
+Evaluations (success; collisions; gate firings; blocked final waypoints whose gate fired before
+the mission ended; firing delay at the 95th percentile and the largest, ms):
+
+| Arm, yaw tolerance | Success | Coll. | Firings | Blocked fired | Delay |
+|---|---|---|---|---|---|
+| Expert of Milestone 13, off | 50/50 | 0 | 54 | 24/24 | 40, 40 |
+| Expert of Milestone 13, 57 | 50/50 | 0 | 54 | 24/24 | 40, 40 |
+| Expert of Milestone 13, 11 | 50/50 | 0 | 32 | 2/24 | 331, 580 |
+| Expert from 2 m, 2/s, 1.5 rad/s; 11 | 50/50 | 0 | 55 | 24/25 | 698, 1240 |
+| Expert from 2 m, 2/s, 1 rad/s; 13 | 50/50 | 0 | 54 | 24/24 | 40, 140 |
+| Round-0 learner, off | 35/50 | 0 | 30 | 10/25 | 40, 40 |
+| Round-0 learner, 57 | 35/50 | 0 | 30 | 10/25 | 40, 40 |
+| Round-0 learner, 11 | 35/50 | 0 | 17 | 2/25 | 92, 300 |
+| Round-0 learner, 57, sustain 5 | 36/50 | 0 | 31 | 10/28 | 40, 40 |
+| Learner on data from 2 m, 2/s, 1.5 rad/s; off | 38/50 | 0 | 39 | 13/25 | 40, 40 |
+| Learner on data from 2 m, 2/s, 1.5 rad/s; 11 | 37/50 | 0 | 26 | 7/25 | 300, 600 |
+| Learner on data from 2 m, 2/s, 1.5 rad/s; 13 | 37/50 | 0 | 27 | 8/25 | 208, 500 |
+
+The learner trained on that expert's data entered the box in blocked worlds 11.0 degrees off at
+the median (21.6 at the 95th percentile), against 24.3 (41.7) for the round-0 learner. Its
+median completion time was 7.4 s against 6.3 s, with the yaw rows off as well. No arm had a
+false pass. Missions here end at one waypoint, and success is a stay within
+0.75 m, so a gate that waits for the yaw costs no success; it costs firings, and with them the
+arrival frames that `tau` and the latent gate need.
+
 ## Not in this release
 
 C++20 reflex tier, trained weights, measured latency, power and memory on a Jetson, Stage S1

@@ -25,6 +25,12 @@
 # well as theta_0, on the projected goal route and, as a diagnostic, on the oracle route.
 # Evaluations compare the geometric, latent and combined milestone gates (and the oracle), and
 # repeat the geometric-gate evaluations with the per-flight UNCERTAINTY sustain (an A/B).
+# Milestone 14: milestones are poses (each waypoint's yaw is its approach bearing, and the
+# geometric gate, tau's arrival set and the reports use one pose test, radius and yaw); the
+# calibration writes the per-flight UNCERTAINTY sustain (clamped to 5-25 decisions) into
+# calibration.yaml, and a control arm flies the geometric gate at the stack's sustain of 5;
+# the latent, combined and oracle gates are also flown with the expert driving, so that the
+# gate is measured apart from the learner.
 
 : "${WORK_DIR:=$HOME/brain-vpa-pilot}"   # clone, venv, data, runs and logs live here
 : "${CACHE_DIR:=}"                       # local NVMe for the memory-mapped cache ("" = inside the data dirs)
@@ -45,7 +51,8 @@
 : "${PDOWN_CONFIG:=}"                    # "" = configs/train_pdown.yaml of the clone
 : "${GOAL_SUPPORT:=retrieval}"           # projected goals outside the support: retrieval or none
 : "${ORACLE:=1}"                         # 1: also calibrate and evaluate the oracle goal route
-: "${SUSTAIN_AB:=1}"                     # 1: geometric gate again with the per-flight UNCERTAINTY sustain
+: "${SUSTAIN_CONTROL:=1}"                # 1: geometric gate again at the stack's UNCERTAINTY sustain (5), the control
+: "${EXPERT_GATES:=1}"                   # 1: the latent, combined (and oracle) gates also with the expert driving
 : "${SMOKE_STEPS:=200}"                  # step-0 smoke run length
 : "${SMOKE_TOL:=0.01}"                   # max relative CPU-vs-GPU difference of the first loss
 : "${RUN_TESTS:=1}"                      # 1: run the test suite on the box before the smoke test
@@ -135,7 +142,7 @@ python -m pip install --upgrade pip
 if ! python -c 'import torch' 2>/dev/null; then
   python -m pip install torch ${TORCH_INDEX_URL:+--index-url "$TORCH_INDEX_URL"}
 fi
-python -m pip install -e "$REPO[dev]"
+python -m pip install -e "${REPO}[dev]"
 if [ "$DEVICE" = "cuda" ]; then
   python - <<'PY' || { echo "PyTorch cannot use the GPU. Driver: $(nvidia-smi --query-gpu=driver_version --format=csv,noheader | head -1). Pick the pytorch.org index for this driver, set TORCH_INDEX_URL, rm -rf $VENV, and rerun."; exit 1; }
 import sys
@@ -267,8 +274,8 @@ wake_calibration() {  # round directory route [brain-vpa-calibrate-wake args...]
 }
 
 evaluate() {  # round policy gate [goal [sustain]]: gate geometric|latent|combined,
-  # goal projected|oracle, sustain "" (fast.sustain of the stack) or "flight" (the per-flight
-  # UNCERTAINTY sustain that brain-vpa-calibrate reported, F2: the A/B, same calibration)
+  # goal projected|oracle, sustain "" (the calibration's: the per-flight UNCERTAINTY sustain
+  # since Milestone 14) or a number of decisions (5: the stack's own, the control arm)
   local round=$1 policy=$2 gate=$3 goal=${4:-projected} sustain=${5:-}
   local name="$policy-$gate" calibration="$RUNS/$1/calibration" what="$gate gate, $goal goals"
   local args=(--gate "$gate" --goal "$goal")
@@ -277,9 +284,9 @@ evaluate() {  # round policy gate [goal [sustain]]: gate geometric|latent|combin
   else
     args+=(--goal-support "$GOAL_SUPPORT")
   fi
-  if [ "$sustain" = "flight" ]; then
-    name="$name-flight-sustain"; what="$what, per-flight UNCERTAINTY sustain"
-    args+=(--uncertainty-sustain calibrated)
+  if [ -n "$sustain" ]; then
+    name="$name-sustain$sustain"; what="$what, UNCERTAINTY sustain $sustain"
+    args+=(--uncertainty-sustain "$sustain")
   fi
   local out="$RUNS/$round/eval-$name"
   if [ -s "$out/report.json" ]; then echo "  $round $name: already evaluated"; return 0; fi
@@ -317,9 +324,14 @@ evaluate it0 learner geometric
 evaluate it0 learner combined
 if [ "$ORACLE" = "1" ]; then evaluate it0 learner latent oracle; fi
 evaluate it0 expert geometric
-if [ "$SUSTAIN_AB" = "1" ]; then
-  evaluate it0 learner geometric projected flight
-  evaluate it0 expert geometric projected flight
+if [ "$EXPERT_GATES" = "1" ]; then
+  evaluate it0 expert latent
+  evaluate it0 expert combined
+  if [ "$ORACLE" = "1" ]; then evaluate it0 expert latent oracle; fi
+fi
+if [ "$SUSTAIN_CONTROL" = "1" ]; then
+  evaluate it0 learner geometric projected 5
+  evaluate it0 expert geometric projected 5
 fi
 
 log "DAgger round 1: collection (learner drives, expert labels)"
@@ -331,7 +343,13 @@ evaluate it1 learner latent
 evaluate it1 learner geometric
 evaluate it1 learner combined
 if [ "$ORACLE" = "1" ]; then evaluate it1 learner latent oracle; fi
-if [ "$SUSTAIN_AB" = "1" ]; then evaluate it1 learner geometric projected flight; fi
+if [ "$EXPERT_GATES" = "1" ]; then
+  evaluate it1 expert geometric
+  evaluate it1 expert latent
+  evaluate it1 expert combined
+  if [ "$ORACLE" = "1" ]; then evaluate it1 expert latent oracle; fi
+fi
+if [ "$SUSTAIN_CONTROL" = "1" ]; then evaluate it1 learner geometric projected 5; fi
 
 log "summary"
 python - "$RUNS" <<'PY'
@@ -342,6 +360,10 @@ runs = Path(sys.argv[1])
 
 def outcomes(report):
     return {e["seed"]: e["success"] for e in report["episodes"] if e["arm"] == "A1.surprise"}
+
+
+def num(value, spec=".4g"):
+    return "-" if value is None else format(value, spec)
 
 
 for path in sorted(runs.glob("it*/eval-*/report.json")):
@@ -372,9 +394,10 @@ for path in sorted(runs.glob("it*/eval-*/report.json")):
           + (f"; goals {goals['composed']}, fallback {goals['retrieved']}, gate firings "
              f"{goals['gate_firings']}, false passes {goals['false_passes']}"
              if goals.get("composed") else "")
+          + (f"; pose arrivals {goals['pose_arrivals']}, firing delay median "
+             f"{num(goals['firing_delay_ms']['median'], '.0f')} ms"
+             if "pose_arrivals" in goals else "")
           + f"; {report.get('execution', {}).get('wall_s', '?')} s")
-def num(value, spec=".4g"):
-    return "-" if value is None else format(value, spec)
 
 
 for path in sorted(runs.glob("it*/calibration*/summary.json")):
@@ -383,8 +406,11 @@ for path in sorted(runs.glob("it*/calibration*/summary.json")):
     wake, gate, stale = summary.get("wake"), summary.get("gate"), summary.get("stale")
     support, sustain = summary.get("support"), summary.get("uncertainty")
     if sustain:
+        clamped = sustain.get("clamped_sustain", sustain["conformal_sustain"])
         print(f"{name}: per-flight UNCERTAINTY sustain {num(sustain['conformal_sustain'], 'd')} "
-              f"decisions (level {num(sustain['level'], '.3f')}); the stack's "
+              f"decisions (level {num(sustain['level'], '.3f')}), {num(clamped, 'd')} within "
+              f"{sustain.get('sustain_bounds', '-')} "
+              f"({'written' if sustain['applied'] else 'reported only'}); the stack's "
               f"{sustain['sustain']} alarms {sustain['episodes_alarmed_at_sustain']} of "
               f"{sustain['episodes']} held-out episodes")
     if support:
@@ -399,6 +425,7 @@ for path in sorted(runs.glob("it*/calibration*/summary.json")):
               f"{num(gate['segment_level'], '.3f')} per milestone segment, {gate['segment_k']} of "
               f"{gate['segments']}, debounce {gate['n_dw']}; {num(gate['level'], '.3f')} per "
               f"decision, {num(gate['decision_pass_rate'], '.4f')} pass at tau); arrival power "
+              f"(pose test, yaw within {num(gate.get('arrival_yaw_deg'), '.0f')} deg) "
               f"{num(gate['arrival_power'], '.3f')} per decision, "
               f"{num(gate['segment_arrival_power'], '.3f')} per segment; replay tau "
               f"{num(gate['tau_before'])}" + (f"; {'; '.join(gate['warnings'])}" if gate['warnings'] else ""))
