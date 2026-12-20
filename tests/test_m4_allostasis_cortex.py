@@ -994,10 +994,15 @@ def test_mock_cortex_plans_a_detour_towards_the_freest_sector(spec: InterfaceSpe
         min_free_index=spec.d_state + 1,
     )
     first = cortex.plan(_request(spec))
-    assert [m.waypoint for m in first.milestones] == [
-        (4.0, 0.0, 1.5, 0.0),
-        (8.0, 0.0, 1.5, 0.0),
+    assert [m.waypoint[:3] for m in first.milestones if m.waypoint] == [
+        (4.0, 0.0, 1.5),
+        (8.0, 0.0, 1.5),
     ] and first.rule is None
+    # Milestones as poses (Milestone 14): each waypoint faces along its leg, the first from
+    # the pose (1, 2).
+    assert [m.waypoint[3] for m in first.milestones if m.waypoint] == pytest.approx(
+        [math.atan2(-2.0, 3.0), 0.0]
+    )
     free = np.full(spec.n_sectors, 0.3)
     left = int(
         np.argmin(
@@ -1017,7 +1022,9 @@ def test_mock_cortex_plans_a_detour_towards_the_freest_sector(spec: InterfaceSpe
     assert (
         detour[1] > 2.0 + 1.0 and abs(detour[0] - 1.0) < 0.7
     )  # sidestep to the left of the pose (1, 2)
-    assert second.milestones[1].waypoint == (8.0, 0.0, 1.5, 0.0)
+    after = second.milestones[1].waypoint
+    assert after is not None and after[:3] == (8.0, 0.0, 1.5)
+    assert after[3] == pytest.approx(math.atan2(-detour[1], 8.0 - detour[0]))  # from the sidestep
     assert (
         second.rule is not None
         and second.rule.steps == ((2, 0),)
@@ -1035,8 +1042,8 @@ def test_mock_cortex_plans_a_detour_towards_the_freest_sector(spec: InterfaceSpe
     stuck = boxed.plan(
         _request(spec, interrupt=_interrupt(spec, m=1, free=np.zeros(spec.n_sectors)))
     )
-    assert [m.waypoint for m in stuck.milestones] == [
-        (4.0, 0.0, 1.5, 0.0)
+    assert [m.waypoint[:3] for m in stuck.milestones if m.waypoint] == [
+        (4.0, 0.0, 1.5)
     ]  # nowhere to go: keep the goal
 
 
@@ -1064,9 +1071,11 @@ def test_goal_composer_projects_checks_support_and_completes_rules(spec: Interfa
     assert np.array_equal(
         packet.z_goals[0], packet.z_snap
     )  # an untrained P_down proposes "stay here"
-    assert packet.goal_features is not None and packet.goal_features.tolist() == [
-        [4.0, 0.0, 1.5, 0.0]
+    assert packet.goal_features is not None and packet.goal_features[:, :3].tolist() == [
+        [4.0, 0.0, 1.5]
     ]
+    # (Milestone 14: the waypoint's yaw is the bearing of its leg from the pose (1, 2).)
+    assert float(packet.goal_features[0, 3]) == pytest.approx(math.atan2(-2.0, 3.0), abs=1e-6)
     assert packet.mask.all() and composed.rule is None and composed.retrieved == ()
     # G1: a goal outside the latent support is replaced by the nearest stored latent.
     bank = 0.25 + 0.05 * rng.standard_normal((200, spec.d_latent))
@@ -1140,12 +1149,12 @@ def test_mission_start_plan_install_and_completion_with_governor(tiny_cfg: Model
     )
     installed = stack.buses.d.active()
     assert installed is not None and installed.ack == 0 and installed.z_goals.shape == (2, 256)
-    assert installed.goal_features is not None and installed.goal_features[1].tolist() == [
-        2.0,
-        2.0,
-        1.5,
-        0.0,
+    assert installed.goal_features is not None and installed.goal_features[:, :3].tolist() == [
+        [2.0, 0.0, 1.5],
+        [2.0, 2.0, 1.5],
     ]
+    # (Milestone 14: each waypoint faces along its leg, the second from (2, 0) towards +y.)
+    assert installed.goal_features[:, 3].tolist() == pytest.approx([0.0, math.pi / 2], abs=1e-6)
     stats = link.service.stats
     assert (stats.requests, stats.submitted, stats.acks, stats.nacks) == (1, 1, 1, 0)
     first_install = next(i for i, r in enumerate(summary.reports) if r.installed)

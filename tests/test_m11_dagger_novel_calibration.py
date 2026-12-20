@@ -481,7 +481,9 @@ def test_mock_cortex_sidesteps_only_where_b_t_shows_the_way_blocked(
     # The sidestep came from an earlier pose; on the next replan it is dropped, and a clear
     # path gets the goal alone (no stale sidestep, no nesting).
     later = cortex.plan(_ask(spec, clear, xy=(1.0, 1.0)))
-    assert [ms.waypoint for ms in later.milestones] == [goal]
+    assert [ms.waypoint[:3] for ms in later.milestones if ms.waypoint] == [goal[:3]]
+    # (Milestone 14: the goal is re-aimed along the new leg from (1, 1).)
+    assert later.milestones[0].waypoint[3] == pytest.approx(math.atan2(-1.0, 3.0))  # type: ignore[index]
     again = cortex.plan(_ask(spec, blocked, xy=(1.0, 0.0)))
     assert [ms.description for ms in again.milestones] == [SIDESTEP, "fly to waypoint 1"]
     # An obstacle beyond the waypoint does not block it; a sector below the D-bus minimum

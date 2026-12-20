@@ -32,14 +32,14 @@ expert:                     # planning values for the mock and SITL vehicles
   k_p: 0.8                  # position gain [1/s]
   v_max_mps: 1.0
   v_z_max_mps: 0.5
-  k_yaw: 1.0
+  k_yaw: 2.0
   yaw_rate_max: 1.0
   influence_m: 2.0          # obstacles closer than this shape the command [m]
   d_safe_m: 1.1             # clearance kept from a surface [m] (the shield's margin is 0.55)
   k_c: 0.5
   slide: 1.0
   side_deadband: 0.05
-  face_travel_m: 1.0
+  face_travel_m: 2.0
   min_travel_mps: 0.2
 
 labels:                     # heuristic primitive labels: hold, forward, left, right, back, reorient

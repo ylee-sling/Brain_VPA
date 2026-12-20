@@ -60,28 +60,31 @@ class ExpertConfig:
         k_p: position gain [1/s]. With 0.24 s dead time and 0.5 s lag, 0.8 leaves a phase
             margin of about 57 degrees.
         v_max_mps, v_z_max_mps: horizontal and vertical speed limits [m/s].
-        k_yaw: heading gain [1/s]; yaw_rate_max: yaw-rate limit [rad/s].
+        k_yaw: heading gain [1/s]; yaw_rate_max: yaw-rate limit [rad/s] (below the PX4
+            adapter's 1.5 rad/s envelope, with room for K3's perturbation).
         influence_m: obstacles closer than this (surface distance) shape the command [m].
         d_safe_m: clearance the expert keeps from a surface [m]; larger than the shield's
             0.55 m margin, so that the expert rarely needs the shield.
         k_c: gain of the allowed approach speed ``k_c (d - d_safe)`` [1/s].
         slide: fraction of the removed approach speed turned into a tangential slide.
         side_deadband: below this ratio ``|n x e| / |e|`` the slide goes to the default side.
-        face_travel_m: beyond this distance from the waypoint, face the direction of travel [m].
+        face_travel_m: beyond this distance from the waypoint, face the direction of travel [m];
+            within it, turn to the waypoint's yaw, so that the vehicle arrives facing it
+            (milestones are poses, Milestone 14).
         min_travel_mps: slower than this, keep the waypoint's yaw [m/s].
     """
 
     k_p: float = 0.8
     v_max_mps: float = 1.0
     v_z_max_mps: float = 0.5
-    k_yaw: float = 1.0
+    k_yaw: float = 2.0
     yaw_rate_max: float = 1.0
     influence_m: float = 2.0
     d_safe_m: float = 1.1
     k_c: float = 0.5
     slide: float = 1.0
     side_deadband: float = 0.05
-    face_travel_m: float = 1.0
+    face_travel_m: float = 2.0
     min_travel_mps: float = 0.2
 
     def __post_init__(self) -> None:

@@ -56,11 +56,12 @@ from .missions import (
     fly,
     mission_stack,
     mock_plant,
+    pose_test,
     seeded_models,
 )
 from .probe import MixingConfig, PerturbationConfig
 from .recorder import RunLog, RunRecorder
-from .registry import ARMS, FAMILIES, Arm, RuntimeOptions, apply_overrides, flatten
+from .registry import ARMS, ARRIVAL_M, FAMILIES, Arm, RuntimeOptions, apply_overrides, flatten
 from .scenarios import Scenario, ScenarioConfig, episode_seed, make_scenario, scenario_seeds
 
 __all__ = [
@@ -171,6 +172,8 @@ _ARRAY_FIELDS = frozenset(
         "goal_scores",
         "goal_offsets",
         "goal_segments",
+        "goal_yaw_errors",
+        "goal_arrived",
         "stale_checks",
     }
 )
@@ -201,6 +204,16 @@ class EpisodeMetrics:
     consecutive decisions on one milestone of one packet, over which the gate's debounce
     counts; numbered from 0 within the flight); ``stale_checks`` holds ``D_stale`` (Eq. 37) of
     every goal packet the D-bus judged (that of ``kappa_stale``).
+
+    Milestones as poses (Milestone 14): ``goal_yaw_errors`` holds, for the same decisions, the
+    waypoint's yaw relative to the vehicle's (absolute, wrapped) [rad], and ``goal_arrived``
+    whether the pose test held (:func:`~brain_vpa.eval.missions.pose_test` with
+    ``ARRIVAL_M`` and the base runtime's ``precondition_yaw_rad``). ``pose_arrivals`` counts
+    the milestone segments in which it held for ``n_dw`` consecutive decisions (where the
+    geometric gate fires); ``firing_delays_ms`` holds, per gate firing that is not a false
+    pass, the time from the first decision of its segment with the waypoint inside the
+    arrival radius (position only) to the firing [ms]. A segment's decisions are those on
+    which the gate evaluated its milestone, the firing decision included.
 
     The arrays at the end feed pooled metrics (AUROC, effective rank) and are not exported.
     """
@@ -265,6 +278,12 @@ class EpisodeMetrics:
         default_factory=lambda: np.zeros(0, dtype=np.int64), repr=False
     )
     stale_checks: npt.NDArray[np.float64] = field(default_factory=_empty, repr=False)
+    pose_arrivals: int = 0
+    firing_delays_ms: tuple[float, ...] = ()
+    goal_yaw_errors: npt.NDArray[np.float64] = field(default_factory=_empty, repr=False)
+    goal_arrived: npt.NDArray[np.bool_] = field(
+        default_factory=lambda: np.zeros(0, dtype=np.bool_), repr=False
+    )
 
     def export(self) -> dict[str, Any]:
         """JSON-ready scalars and small mappings (the arrays are left out)."""
@@ -375,16 +394,51 @@ def episode_metrics(
     )
     plans = stats.submitted if stats is not None else 0
     refusals = stats.nacks if stats is not None else 0
+    # Flight calibration data: the gate's latent distance and the distance to the waypoint
+    # at every decision with a milestone; D_stale of every packet the D-bus judged.
+    with_goal = np.isfinite(d.goal_distance) & ~np.isnan(d.waypoint).any(axis=1)
+    offsets = np.hypot(*(d.pose[with_goal, :2] - d.waypoint[with_goal, :2]).T)
+    # A segment ends where the packet or the gate's milestone changes, or decisions skip. The
+    # report's pointer has already moved at an advance, so the gate's milestone is m - advanced
+    # (the firing decision belongs to the milestone that fired).
+    gate_m = d.m.astype(np.int64) - d.advanced.astype(np.int64)
+    rows = np.flatnonzero(with_goal)
+    fresh = np.ones(rows.shape[0], dtype=np.bool_)
+    fresh[1:] = (
+        (np.diff(rows) != 1)
+        | (d.goal_t_snap_us[rows][1:] != d.goal_t_snap_us[rows][:-1])
+        | (gate_m[rows][1:] != gate_m[rows][:-1])
+    )
+    segments = np.cumsum(fresh) - 1
+    # Milestones as poses (Milestone 14): the pose test, and the position part alone.
+    yaw_tolerance = cfg.base_runtime().precondition_yaw_rad
+    arrived = pose_test(d.pose[rows], d.waypoint[rows], radius_m=ARRIVAL_M, yaw_rad=yaw_tolerance)
+    inside = pose_test(d.pose[rows], d.waypoint[rows], radius_m=ARRIVAL_M, yaw_rad=None)
+    yaw_errors = np.abs((d.waypoint[rows, 3] - d.pose[rows, 3] + np.pi) % (2.0 * np.pi) - np.pi)
+    n_dw = int(stack.cfg.fast.n_dw)
+    pose_arrivals = 0
+    for segment in np.unique(segments):
+        held = arrived[segments == segment]
+        pose_arrivals += int(_longest_run(held) >= n_dw)
     # Gate firings: milestone advances and the completion edge.
     complete_edge = np.flatnonzero(d.complete & ~np.concatenate([[False], d.complete[:-1]]))
     firings = np.union1d(np.flatnonzero(d.advanced), complete_edge)
     false_passes = 0
+    delays: list[float] = []
     for i in firings:
         waypoint = d.waypoint[i]
         if bool(np.isnan(waypoint).any()):
             continue
         offset = d.pose[i, :2] - waypoint[:2]
-        false_passes += int(float(np.hypot(offset[0], offset[1])) > cfg.false_pass_radius_m)
+        if float(np.hypot(offset[0], offset[1])) > cfg.false_pass_radius_m:
+            false_passes += 1
+            continue
+        row = int(np.searchsorted(rows, i))
+        if row >= rows.shape[0] or rows[row] != i:
+            continue
+        entered = np.flatnonzero((segments[: row + 1] == segments[row]) & inside[: row + 1])
+        if entered.size:
+            delays.append(float(d.t_us[i] - d.t_us[rows[entered[0]]]) / 1e3)
     levels = np.bincount(np.clip(d.level, 0, LEVELS - 1), minlength=LEVELS)
     # Resources.
     energy = float(r.energy_j[0] - r.energy_j[-1]) if r.energy_j.size >= 2 else math.nan
@@ -413,19 +467,6 @@ def episode_metrics(
         if cfg.latent_stride > 0
         else np.zeros((0, d.z.shape[1] if d.z.ndim == 2 else 0), dtype=np.float32)
     )
-    # Flight calibration data: the gate's latent distance and the distance to the waypoint
-    # at every decision with a milestone; D_stale of every packet the D-bus judged.
-    with_goal = np.isfinite(d.goal_distance) & ~np.isnan(d.waypoint).any(axis=1)
-    offsets = np.hypot(*(d.pose[with_goal, :2] - d.waypoint[with_goal, :2]).T)
-    # A segment ends where the packet or the milestone pointer changes, or decisions skip.
-    rows = np.flatnonzero(with_goal)
-    fresh = np.ones(rows.shape[0], dtype=np.bool_)
-    fresh[1:] = (
-        (np.diff(rows) != 1)
-        | (d.goal_t_snap_us[rows][1:] != d.goal_t_snap_us[rows][:-1])
-        | (d.m[rows][1:] != d.m[rows][:-1])
-    )
-    segments = np.cumsum(fresh) - 1
     stale = [
         float(fb.d_stale)
         for fb in (service.feedback if service is not None else ())
@@ -490,6 +531,10 @@ def episode_metrics(
         goal_offsets=np.asarray(offsets, dtype=np.float64),
         goal_segments=segments.astype(np.int64),
         stale_checks=np.asarray(stale, dtype=np.float64),
+        pose_arrivals=pose_arrivals,
+        firing_delays_ms=tuple(delays),
+        goal_yaw_errors=yaw_errors.astype(np.float64),
+        goal_arrived=arrived,
     )
 
 

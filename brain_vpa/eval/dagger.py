@@ -80,7 +80,7 @@ from .missions import (
 )
 from .probe import MixingConfig, PerturbationConfig
 from .recorder import RunLog, RunRecorder
-from .registry import RuntimeOptions, apply_overrides
+from .registry import ARRIVAL_M, RuntimeOptions, apply_overrides
 from .scenarios import Scenario, ScenarioConfig, episode_seed, make_scenario, scenario_seeds
 
 __all__ = [
@@ -98,8 +98,9 @@ __all__ = [
 #: Stack overrides for collection with random weights (iteration 0).
 BOOTSTRAP_STACK: dict[str, Any] = {"fast.gate_threshold": 1.0e9, "ladder.t_det_us": 60_000_000}
 #: Runtime options for collection with random weights: the gate needs the geometric
-#: precondition (the waypoint within 0.5 m in the body frame).
-BOOTSTRAP_RUNTIME: dict[str, Any] = {"preconditions": True, "precondition_radius_m": 0.5}
+#: precondition, the pose test (the waypoint within 0.5 m in the body frame and, since Milestone
+#: 14, its yaw within ``RuntimeOptions.precondition_yaw_rad`` of the vehicle's).
+BOOTSTRAP_RUNTIME: dict[str, Any] = {"preconditions": True, "precondition_radius_m": ARRIVAL_M}
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

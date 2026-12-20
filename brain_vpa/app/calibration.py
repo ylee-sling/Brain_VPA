@@ -29,6 +29,7 @@ from ..config import StackConfig, from_mapping, to_mapping
 from ..diencephalon.thalamus.ood import NOVEL_SUSTAIN, OodMonitor
 from ..embodiments.rendering import LEGACY_RENDERER
 from ..numerics import KnnScore
+from ..training.calibrate import clamp_uncertainty_sustain
 
 __all__ = [
     "CALIBRATION_BANKS",
@@ -134,7 +135,9 @@ def calibration_renderer(folder: Path) -> int | None:
 
 def calibrated_uncertainty_sustain(path: str | Path) -> int:
     """The per-flight sustain of UNCERTAINTY that ``brain-vpa-calibrate`` reported for a
-    calibration (``summary.json``, block ``uncertainty``; Milestone 13), in decisions."""
+    calibration (``summary.json``, block ``uncertainty``; Milestone 13), in decisions, clamped to
+    ``UNCERTAINTY_SUSTAIN_RANGE`` as the calibration writes it (Milestone 14; a summary of
+    Milestone 13 has no clamped value and is clamped here)."""
     given = Path(path)
     folder = given if given.is_dir() else given.parent
     summary_path = folder / CALIBRATION_SUMMARY
@@ -149,7 +152,9 @@ def calibrated_uncertainty_sustain(path: str | Path) -> int:
     value = int(block["conformal_sustain"])
     if value < 1:
         raise ValueError(f"{summary_path}: the per-flight sustain must be at least 1")
-    return value
+    if "clamped_sustain" in block:
+        return int(block["clamped_sustain"])
+    return clamp_uncertainty_sustain(value)[0]
 
 
 def load_calibration(path: str | Path) -> Calibration:

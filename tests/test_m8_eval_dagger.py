@@ -893,6 +893,7 @@ def _metrics(arm_id: str, seed: int, outcome: Outcome, **values: Any) -> Episode
         triggers={},
         gate_peak=math.nan,
         settle_waits_ms=(),
+        firing_delays_ms=(),
         level_histogram=(0, 0, 0, 0, 0),
         mode_time_s={},
     )

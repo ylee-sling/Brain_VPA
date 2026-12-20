@@ -289,6 +289,7 @@ def _episode(arm: str, seed: int, triggers: dict[str, int], kinds: dict[str, int
         interrupts_by_cause={}, refusals_by_reason={}, interrupts_by_kind=kinds,
         interrupts_by_origin={f"{k}:X": v for k, v in kinds.items()}, triggers=triggers,
         gate_peak=1.5, settle_waits_ms=(), level_histogram=(0, 0, 0, 0, 0), mode_time_s={},
+        firing_delays_ms=(),
     )  # fmt: skip
     return EpisodeMetrics(
         **values,

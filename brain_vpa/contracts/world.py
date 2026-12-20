@@ -26,6 +26,7 @@ __all__ = [
     "ShieldObservation",
     "StepFlags",
     "StepRecord",
+    "leg_bearing",
 ]
 
 
@@ -48,6 +49,28 @@ class Pose:
         position.setflags(write=False)
         object.__setattr__(self, "position_m", position)
         object.__setattr__(self, "yaw_rad", float(self.yaw_rad))
+
+
+def leg_bearing(
+    start: npt.ArrayLike, end: npt.ArrayLike, *, min_length_m: float = 0.0
+) -> float | None:
+    """Bearing ``atan2(dy, dx)`` of the horizontal leg from ``start`` to ``end`` (their first two
+    coordinates in the odometry frame) [rad], wrapped to ``[-pi, pi)``: the heading a vehicle
+    flies the leg with, and the yaw of a milestone pose that it arrives at (Milestone 14).
+
+    ``None`` when the leg is shorter than ``min_length_m`` (or has no length at all): that
+    close, a bearing follows the start's position rather than the route.
+    """
+    a = np.asarray(start, dtype=np.float64).reshape(-1)
+    b = np.asarray(end, dtype=np.float64).reshape(-1)
+    if a.shape[0] < 2 or b.shape[0] < 2:
+        raise ValueError("a leg needs two horizontal coordinates at each end")
+    dx, dy = float(b[0] - a[0]), float(b[1] - a[1])
+    if not (np.isfinite(dx) and np.isfinite(dy)):
+        raise ValueError("a leg needs finite coordinates")
+    if float(np.hypot(dx, dy)) < max(float(min_length_m), 1e-9):
+        return None
+    return float((np.arctan2(dy, dx) + np.pi) % (2.0 * np.pi) - np.pi)
 
 
 @dataclass(frozen=True, slots=True, eq=False)

@@ -49,7 +49,13 @@ from ..cortex.text import HashTextEncoder, TextEncoder
 from ..diencephalon.hypothalamus.governor import Governor
 from ..diencephalon.hypothalamus.profiles import planning_profiles
 from ..diencephalon.thalamus.ood import OodMonitor
-from ..embodiments.quadrotor import MockQuadConfig, MockQuadrotor, Plant, QuadrotorEmbodiment
+from ..embodiments.quadrotor import (
+    MockQuadConfig,
+    MockQuadrotor,
+    Plant,
+    QuadrotorEmbodiment,
+    planar_goal_features,
+)
 from ..embodiments.rendering import SceneRenderer, require_renderer
 from ..models import SubcorticalModels, checkpoint_renderer
 from ..numerics import KnnScore
@@ -57,7 +63,7 @@ from ..platform.jetson import ORIN_NANO_SUPER_8GB, DeviceProfile
 from ..runtime.cortex_link import CortexInvocation
 from ..runtime.lockstep import LockstepRunner, RunSummary
 from .baselines import FixedModeGovernor, ReactiveGovernor
-from .registry import RuntimeOptions
+from .registry import ARRIVAL_M, POSE_YAW_RAD, RuntimeOptions
 from .scenarios import Scenario
 
 __all__ = [
@@ -72,6 +78,7 @@ __all__ = [
     "goal_precondition",
     "mission_stack",
     "mock_plant",
+    "pose_test",
     "scene_goal_oracle",
     "seeded_models",
 ]
@@ -158,20 +165,59 @@ def mock_plant(spec: InterfaceSpec, scenario: Scenario, altitude_m: float = 1.5)
     )
 
 
-def goal_precondition(d_state: int, radius_m: float) -> SymbolicPrecondition:
+def goal_precondition(
+    d_state: int, radius_m: float, yaw_rad: float | None = None
+) -> SymbolicPrecondition:
     """``Gamma``: the waypoint lies within ``radius_m`` of the vehicle along both horizontal
-    body axes (slots 9-10 of ``S_t``, decision I1), as four linear inequalities."""
+    body axes (slots 9-10 of ``S_t``, decision I1) and, with ``yaw_rad``, its yaw within
+    ``yaw_rad`` of the vehicle's (slot 12, wrapped to ``[-pi, pi)``): four or six linear
+    inequalities, the SMT-decidable fragment of B3. With ``ARRIVAL_M`` and ``POSE_YAW_RAD`` it is
+    the pose test of a milestone (Milestone 14)."""
     if radius_m <= 0.0:
         raise ValueError("radius_m must be positive")
+    if yaw_rad is not None and not 0.0 < yaw_rad <= math.pi:
+        raise ValueError("yaw_rad must lie in (0, pi] or be None")
     goal = QuadrotorEmbodiment.GOAL
-    a = np.zeros((4, d_state), dtype=np.float32)
-    b = np.full(4, radius_m, dtype=np.float32)
-    for row, (slot, sign) in enumerate(
-        ((goal.start, 1.0), (goal.start, -1.0), (goal.start + 1, 1.0), (goal.start + 1, -1.0))
-    ):
+    rows = [(goal.start, 1.0), (goal.start, -1.0), (goal.start + 1, 1.0), (goal.start + 1, -1.0)]
+    bounds = [radius_m] * 4
+    labels = ["dx<=r", "-dx<=r", "dy<=r", "-dy<=r"]
+    if yaw_rad is not None:
+        rows += [(goal.start + 3, 1.0), (goal.start + 3, -1.0)]
+        bounds += [yaw_rad] * 2
+        labels += ["dyaw<=t", "-dyaw<=t"]
+    a = np.zeros((len(rows), d_state), dtype=np.float32)
+    for row, (slot, sign) in enumerate(rows):
         a[row, slot] = sign
-    labels = ("dx<=r", "-dx<=r", "dy<=r", "-dy<=r")
-    return SymbolicPrecondition(a=a, b=b, labels=labels)
+    return SymbolicPrecondition(a=a, b=np.asarray(bounds, dtype=np.float32), labels=tuple(labels))
+
+
+def pose_test(
+    pose: npt.ArrayLike,
+    waypoint: npt.ArrayLike,
+    *,
+    radius_m: float = ARRIVAL_M,
+    yaw_rad: float | None = POSE_YAW_RAD,
+) -> npt.NDArray[np.bool_]:
+    """The pose test (:func:`goal_precondition`) on logged decisions (Milestone 14).
+
+    Args:
+        pose: vehicle poses ``(x, y, z, yaw)`` [m, m, m, rad], ``(N, 4)``.
+        waypoint: their milestones' waypoints ``(x, y, z, yaw)``, ``(N, 4)``; a row that is not
+            finite has no milestone and fails.
+        radius_m, yaw_rad: the test's radius and yaw tolerance (``None``: position only).
+
+    Returns:
+        ``(N,)`` bool: the gate's precondition holds, evaluated as the fast loop does on the
+        goal slots of ``S_t`` (float32 features, float64 comparison, inclusive bounds).
+    """
+    p = np.asarray(pose, dtype=np.float64).reshape(-1, 4)
+    w = np.asarray(waypoint, dtype=np.float64).reshape(-1, 4)
+    precondition = goal_precondition(QuadrotorEmbodiment.GOAL.stop, radius_m, yaw_rad)
+    goal = QuadrotorEmbodiment.GOAL
+    features = planar_goal_features(p, w).astype(np.float64)
+    lhs = features @ precondition.a[:, goal].astype(np.float64).T
+    holds = np.all(lhs <= precondition.b.astype(np.float64)[None, :], axis=1)
+    return np.asarray(holds & np.isfinite(w).all(axis=1), dtype=np.bool_)
 
 
 class PreconditionPlanner:
@@ -305,7 +351,10 @@ def mission_stack(
     oracle = scene_goal_oracle(models, plant, scenario) if opts.goal == "oracle" else None
     if opts.preconditions:
         planner = PreconditionPlanner(
-            planner, goal_precondition(stack.spec.d_state, opts.precondition_radius_m)
+            planner,
+            goal_precondition(
+                stack.spec.d_state, opts.precondition_radius_m, opts.precondition_yaw_rad
+            ),
         )
     attach_cortex(
         stack,
