@@ -965,3 +965,9 @@ def test_sitl_script_flies_and_lands_the_fake_px4(tmp_path: Path) -> None:
     assert result["link"]["odometry_interval"] == "accepted"
     assert result["driver"]["errors"] == [] and not result["fake_vehicle"]["armed"]
     assert result["cortex"]["submitted"] >= 1 and result["runtime"]["governor_steps"] >= 1
+    # Milestone 14: the transitions of an ordinary flight end with the operator's landing,
+    # with no stale-command hover (the control of the stall test).
+    transitions = result["transitions"]
+    assert [t["state"] for t in transitions][-2:] == ["landing", "landed"]
+    assert any(t["reason"] == "operator requested land" for t in transitions)
+    assert all(t["reason"] != "runtime commands stale" for t in transitions)

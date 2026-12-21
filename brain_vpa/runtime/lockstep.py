@@ -11,7 +11,9 @@ capture-time indexing and the cross-fade are exercised as on hardware.
 clock, and optionally the governor and background parties (plant supervisor, hippocampus
 writer) on a third, slow thread. It is a functional test bed: under the GIL it gives no
 timing guarantee. The pacing sleeps live here, outside the fast path, and each loop only
-sleeps until its own next tick.
+sleeps until its own next tick. With a :class:`~brain_vpa.contracts.timing.TimingRecorder`
+each thread records its lateness, period and compute time, and the fast thread the age of
+every chunk it publishes (Milestone 14, Phase A), each in histograms of its own.
 """
 
 from __future__ import annotations
@@ -23,6 +25,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from ..contracts.clock import ManualClock, MultiRateTicker, SystemMonotonicClock, TierSchedule
+from ..contracts.timing import TimingRecorder
 from ..contracts.world import Observation
 from ..embodiments.quadrotor import Plant
 from .fast_loop import DecisionReport, FastLoop
@@ -138,6 +141,8 @@ class ThreadedRunner:
         governor: called on governor ticks with ``(tick, now_us)`` on the slow thread.
         background: called every ``background_period_us`` with ``now_us`` on the slow thread.
         background_period_us: period of the slow thread (default: the decision period).
+        timing: where the threads record their timing (``reflex.*``, ``decision.*``,
+            ``chunk.age_us``, ``slow.*``); None records nothing beyond the counters.
     """
 
     def __init__(
@@ -151,6 +156,7 @@ class ThreadedRunner:
         governor: Callable[[int, int], None] | None = None,
         background: Callable[[int], None] | None = None,
         background_period_us: int | None = None,
+        timing: TimingRecorder | None = None,
     ) -> None:
         period = schedule.t_d_us if background_period_us is None else background_period_us
         if period <= 0:
@@ -163,6 +169,7 @@ class ThreadedRunner:
         self._governor = governor
         self._background = background
         self._slow_period_us = period
+        self.timing = timing
         self._stop = threading.Event()
         self._errors: list[BaseException] = []
         self.reflex_ticks = 0
@@ -178,6 +185,12 @@ class ThreadedRunner:
 
     def _reflex_thread(self, t0_us: int) -> None:
         ticker = MultiRateTicker(self._schedule, t0_us=t0_us)
+        timing = self.timing
+        if timing is not None:
+            late = timing.histogram("reflex.lateness_us")
+            period = timing.histogram("reflex.period_us")
+            compute = timing.histogram("reflex.compute_us")
+        last: int | None = None
         try:
             while not self._stop.is_set():
                 self._sleep_until(ticker.next_deadline_us())
@@ -188,9 +201,14 @@ class ThreadedRunner:
                 self._reflex.tick(now)
                 self._plant.step((1 + event.skipped) * self._schedule.delta_b_us)
                 self.reflex_ticks += 1
-                self.max_reflex_lateness_us = max(
-                    self.max_reflex_lateness_us, ticker.lateness_us(now)
-                )
+                lateness = ticker.lateness_us(now)
+                self.max_reflex_lateness_us = max(self.max_reflex_lateness_us, lateness)
+                if timing is not None:
+                    late.record(lateness)
+                    compute.record(self._clock.now_us() - now)
+                    if last is not None:
+                        period.record(now - last)
+                last = now
         except BaseException as exc:
             self._errors.append(exc)
             self._stop.set()
@@ -198,14 +216,28 @@ class ThreadedRunner:
     def _fast_thread(self, t0_us: int) -> None:
         period = self._schedule.t_d_us
         index = 0
+        timing = self.timing
+        if timing is not None:
+            late = timing.histogram("decision.lateness_us")
+            spacing = timing.histogram("decision.period_us")
+            compute = timing.histogram("decision.compute_us")
+            self._fast.record_chunk_ages(timing.histogram("chunk.age_us"))
+        last: int | None = None
         try:
             while not self._stop.is_set():
                 self._sleep_until(t0_us + index * period)
                 now = self._clock.now_us()
+                due = t0_us + index * period
                 index = max(index, (now - t0_us) // period)
                 self._fast.decide(index * self._schedule.n_d, now, self._plant.observe(now))
                 self.decisions += 1
                 index += 1
+                if timing is not None:
+                    late.record(now - due)
+                    compute.record(self._clock.now_us() - now)
+                    if last is not None:
+                        spacing.record(now - last)
+                last = now
         except BaseException as exc:
             self._errors.append(exc)
             self._stop.set()
@@ -213,6 +245,8 @@ class ThreadedRunner:
     def _slow_thread(self, t0_us: int) -> None:
         period, t_g = self._slow_period_us, self._schedule.t_g_us
         next_governor, index = t0_us, 0
+        timing = self.timing
+        compute = None if timing is None else timing.histogram("slow.compute_us")
         try:
             while not self._stop.is_set():
                 self._sleep_until(t0_us + index * period)
@@ -225,6 +259,8 @@ class ThreadedRunner:
                 if self._background is not None:
                     self._background(now)
                 self.slow_ticks += 1
+                if compute is not None:
+                    compute.record(self._clock.now_us() - now)
         except BaseException as exc:
             self._errors.append(exc)
             self._stop.set()

@@ -10,8 +10,10 @@ seeded and has a negative control. No PX4 binary: :class:`FakePx4Vehicle` in vir
 
 from __future__ import annotations
 
+import json
 import math
 import threading
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -477,3 +479,120 @@ def test_timing_and_clock_modules_are_on_the_scanned_fast_path() -> None:
     assert any(n.endswith("brain_vpa/embodiments/px4/clock.py") for n in names)
     # Negative control: the scan does flag a lock where one would appear.
     assert "threading.Lock" in blocking_constructs("import threading\nlock = threading.Lock()\n")
+
+
+# ===========================================================================
+# brain-vpa-sitl: stall test, step response, timing report (against the fake over UDP)
+# ===========================================================================
+def _sitl_yaml(tmp_path: Path, extra: str = "") -> Path:
+    path = tmp_path / "sitl.yaml"
+    path.write_text(
+        "link:\n  prestream_us: 200000\n  takeoff_altitude_m: 0.8\n" + extra, encoding="utf-8"
+    )
+    return path
+
+
+def test_stalled_runtime_hovers_then_lands_and_the_timing_report_is_written(
+    tmp_path: Path,
+) -> None:
+    from brain_vpa.app.run_px4_sitl import main
+
+    sitl = _sitl_yaml(tmp_path, "safety:\n  command_loss_land_us: 1500000\n")
+    out, timing = tmp_path / "run.json", tmp_path / "timing.json"
+    live = tmp_path / "transitions.jsonl"
+    code = main(
+        ["--fake", "--engage", "--tiny", "--duration", "30", "--stall-runtime-after", "1.0",
+         "--sitl-config", str(sitl), "--json", str(out), "--timing-report", str(timing),
+         "--transitions-log", str(live)]
+    )  # fmt: skip
+    result = json.loads(out.read_text("utf-8"))
+    assert code == 0, result
+    lines = live.read_text("utf-8").splitlines()
+    assert [json.loads(line) for line in lines] == result["transitions"]  # written as they came
+    assert result["link"]["state"] == "landed" and "runtime stalled after" in result["notes"][0]
+    steps = [(t["state"], t["override"]) for t in result["transitions"]]
+    active = steps.index(("active", "NONE"))
+    hover = steps.index(("active", "HOVER"), active)
+    landing = next(i for i, s in enumerate(steps) if s[0] == "landing")
+    assert active < hover < landing and steps[-1][0] == "landed"
+    reasons = [t["reason"] for t in result["transitions"]]
+    assert reasons[hover] == "runtime commands stale"
+    assert reasons[landing].startswith("runtime commands lost for")
+    # The landing came from the link's own fallback, not from the launcher (control below).
+    assert all("operator requested" not in r for r in reasons)
+    report = json.loads(timing.read_text("utf-8"))
+    runtime = report["runtime"]
+    for name in ("reflex.lateness_us", "reflex.period_us", "decision.compute_us", "chunk.age_us"):
+        assert runtime[name]["n"] > 0, name
+    assert runtime["reflex.period_us"]["p50_us"] is not None
+    assert report["link"]["link.setpoint_gap_us"]["n"] > 50
+    assert report["link"]["odometry.interarrival_us"]["n"] > 50
+    assert report["io"]["io.loop_period_us"]["n"] > 100
+    assert report["odometry"]["interval"] == "accepted"
+    assert report["clock"] is not None and abs(report["clock"]["rate"] - 1.0) < 0.01
+    assert report["timesync"]["replies"] >= 1
+    assert result["link"]["clock"]["rate"] == report["clock"]["rate"]
+
+
+def test_lost_telemetry_hovers_and_a_long_loss_lands(tmp_path: Path) -> None:
+    from brain_vpa.app.run_px4_sitl import main
+
+    def fly(window: str) -> dict[str, Any]:
+        sitl = _sitl_yaml(tmp_path, "safety:\n  telemetry_loss_land_us: 1000000\n")
+        out = tmp_path / f"run-{window}.json"
+        code = main(
+            ["--fake", "--engage", "--tiny", "--duration", "4", "--drop-telemetry", window,
+             "--sitl-config", str(sitl), "--json", str(out)]
+        )  # fmt: skip
+        result: dict[str, Any] = json.loads(out.read_text("utf-8"))
+        assert code == 0, result
+        return result
+
+    # 0.6 s: hover while telemetry is stale, then forward again (control: no landing).
+    short = fly("1.0,0.6")
+    steps = [(t["state"], t["override"], t["reason"]) for t in short["transitions"]]
+    forwarding = steps.index(("active", "NONE", "forwarding runtime commands"))
+    stale = next(i for i, t in enumerate(steps) if t[2].startswith("telemetry stale"))
+    assert forwarding < stale and steps[stale][:2] == ("active", "HOVER")
+    assert ("active", "NONE", "forwarding runtime commands") in steps[stale:]
+    assert not any(t[2].startswith("telemetry lost") for t in steps)
+    assert short["driver"]["datagrams_dropped"] > 50
+    # 2 s against a 1 s limit: the link lands on its own.
+    long = fly("1.0,2.0")
+    reasons = [t["reason"] for t in long["transitions"]]
+    assert any(r.startswith("telemetry lost for 1.0") for r in reasons)
+    assert long["link"]["state"] == "landed" and "operator requested" not in long["link"]["reason"]
+    with pytest.raises(SystemExit, match="S,D"):
+        main(["--fake", "--drop-telemetry", "1"])
+
+
+def test_step_response_flies_the_sequence_and_identifies_the_fakes_delay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from brain_vpa.app import run_px4_sitl
+
+    monkeypatch.setattr(
+        run_px4_sitl, "STEP_SEQUENCE", ((0.0, 0.5), (0.6, 2.0), (0.0, 2.0), (0.4, 2.0))
+    )
+    sitl = _sitl_yaml(tmp_path)
+    log, out = tmp_path / "steps.npz", tmp_path / "run.json"
+    code = run_px4_sitl.main(
+        ["--fake", "--engage", "--tiny", "--step-response", str(log), "--sitl-config",
+         str(sitl), "--json", str(out)]
+    )  # fmt: skip
+    result = json.loads(out.read_text("utf-8"))
+    assert code == 0, result
+    assert result["link"]["state"] == "landed" and result["runtime"] is None
+    with np.load(log) as data:
+        t_us, command, response = data["t_us"], data["command"], data["response"]
+    assert np.all(np.diff(t_us) == 10_000) and t_us.size == 650  # 6.5 s at 100 Hz
+    assert set(np.unique(command).tolist()) == {0.0, 0.4, 0.6}
+    assert np.isfinite(response).all() and response.max() > 0.5  # the vehicle followed
+    identified = result["step_response"]
+    # The fake's velocity loop: 240 ms dead time, 500 ms lag; the link and the 100 Hz
+    # telemetry add a few milliseconds.
+    assert 220_000 <= identified["t_dead_us"] <= 290_000
+    assert 380_000 <= identified["t_lag_us"] <= 620_000
+    # Negative control: the sequence flies the vehicle, so it refuses to run unengaged.
+    with pytest.raises(SystemExit, match="--engage"):
+        run_px4_sitl.main(["--fake", "--tiny", "--step-response", str(log)])

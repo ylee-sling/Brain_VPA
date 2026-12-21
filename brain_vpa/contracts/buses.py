@@ -75,6 +75,7 @@ from .packets import (
     Keyframe,
     ShieldConstraintSummary,
 )
+from .timing import DurationHistogram
 
 __all__ = [
     "AdmissibilityCheck",
@@ -392,9 +393,15 @@ class XBus:
         self._next_seq = 0
         self._late = 0
         self._max_age_us = 0
+        self._ages: DurationHistogram | None = None
         self._rejected: dict[XPublishStatus, int] = {
             s: 0 for s in XPublishStatus if s is not XPublishStatus.PUBLISHED
         }
+
+    def record_ages(self, histogram: DurationHistogram | None) -> None:
+        """Record the age of every published chunk in ``histogram`` (None: stop). The
+        histogram belongs to the fast-loop thread, like :meth:`publish`."""
+        self._ages = histogram
 
     @property
     def timing(self) -> ChunkTiming:
@@ -440,6 +447,8 @@ class XBus:
         if late:
             self._late += 1
         self._max_age_us = max(self._max_age_us, age)
+        if self._ages is not None:
+            self._ages.record(age)
         return XPublishResult(XPublishStatus.PUBLISHED, seq, age, late)
 
     def window(self) -> ChunkWindow:

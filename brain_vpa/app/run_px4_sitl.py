@@ -19,6 +19,24 @@ seconds, and then the vehicle lands. The cortex is the
 mock planner in a worker process, so ``--kill-cortex-after`` exercises the LINK path:
 the stack finishes the milestones it holds, goes terminal (L4, hold), and the plant
 supervisor lands after ``safety.terminal_hover_us``.
+
+Bring-up tests (Milestone 14, Phase A):
+
+* ``--stall-runtime-after S`` stops the runtime's threads mid-flight: the link must hover
+  once its commands are stale (``command_timeout_us``) and land after
+  ``safety.command_loss_land_us``, on its own;
+* ``--drop-telemetry S,D`` discards everything PX4 sends for ``D`` seconds, ``S`` seconds into
+  the flight: the link must hover once telemetry is stale (``telemetry_timeout_us``), and land
+  if the loss outlasts ``safety.telemetry_loss_land_us``;
+* ``--step-response PATH`` flies a velocity step sequence instead of the stack and writes
+  the log ``brain-vpa-calibrate --delay-log`` reads (``T_dead`` and ``T_lag`` for
+  Proposition 4); the fit is in the summary;
+* ``--timing-report PATH`` writes the run's timing: lateness, period and compute of each
+  runtime thread, chunk ages, the I/O thread, ODOMETRY's inter-arrival and gaps, the clock
+  map of PX4's clock and the TIMESYNC round trips, and PX4's messages.
+
+The summary lists every change of the link's state and override with its time
+(``transitions``), so a fallback test shows the sequence it went through.
 """
 
 from __future__ import annotations
@@ -37,6 +55,7 @@ import numpy as np
 
 from ..config import from_mapping, load_yaml
 from ..contracts.clock import SystemMonotonicClock
+from ..contracts.timing import TimingRecorder
 from ..drivers.fake_px4_udp import FakePx4UdpServer
 from ..drivers.mavlink_udp import MavlinkUdpDriver
 from ..embodiments.px4.adapter import PX4SITLPlantAdapter
@@ -50,6 +69,7 @@ from ..embodiments.px4.supervisor import PlantSupervisor
 from ..platform.jetson import device_profile, online_memory_plan
 from ..runtime.cortex_link import ProcessCortexLink
 from ..runtime.lockstep import ThreadedRunner
+from ..training.calibrate import identify_delay
 from .assembly import Stack, attach_governor, build_stack, cortex_service
 from .run_brain_vpa import load_stack_inputs, parse_waypoints
 
@@ -57,6 +77,12 @@ __all__ = ["SitlRuntime", "build_sitl_runtime", "load_sitl_config", "main"]
 
 _DONE = (LinkState.LANDED, LinkState.PREEMPTED, LinkState.FAILED)
 _FLYING = (LinkState.ENGAGING, LinkState.TAKEOFF, LinkState.ACTIVE, LinkState.LANDING)
+#: Forward velocity steps of ``--step-response``: ``(v_x [m/s], duration [s])``, 20 s, about
+#: 3 m of net travel; sampled every ``_STEP_PERIOD_US``.
+STEP_SEQUENCE: tuple[tuple[float, float], ...] = (
+    (0.0, 2.0), (0.5, 3.0), (0.0, 3.0), (1.0, 3.0), (0.0, 3.0), (-0.5, 3.0), (0.0, 3.0),
+)  # fmt: skip
+_STEP_PERIOD_US = 10_000
 
 
 def load_sitl_config(path: str | Path | None) -> Px4SitlConfig:
@@ -99,8 +125,88 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--engage-timeout", type=float, default=30.0, help="seconds")
     parser.add_argument("--land-timeout", type=float, default=60.0, help="seconds")
     parser.add_argument("--kill-cortex-after", type=float, help="kill the cortex worker [s]")
+    parser.add_argument(
+        "--stall-runtime-after",
+        type=float,
+        metavar="S",
+        help="stop the runtime's threads after S seconds of flight: the link must hover, then "
+        "land on its own",
+    )
+    parser.add_argument(
+        "--drop-telemetry",
+        metavar="S,D",
+        help="discard what PX4 sends for D seconds, S seconds into the flight: the link must "
+        "hover, and land if D exceeds safety.telemetry_loss_land_us",
+    )
+    parser.add_argument(
+        "--step-response",
+        type=Path,
+        metavar="NPZ",
+        help="fly a forward-velocity step sequence instead of the stack and write the "
+        "command/response log for brain-vpa-calibrate --delay-log (needs --engage)",
+    )
+    parser.add_argument(
+        "--timing-report", type=Path, metavar="JSON", help="write the run's timing report here"
+    )
+    parser.add_argument(
+        "--transitions-log",
+        type=Path,
+        metavar="JSONL",
+        help="append each change of the link's state and override here as it happens",
+    )
     parser.add_argument("--json", type=Path, help="write the run summary to this file")
     return parser
+
+
+class _Watch:
+    """Records every change of the link's state and override, with its time (a thread of
+    the launcher, off the runtime's paths); with ``log``, also as JSON lines while it runs,
+    so a script can wait for a state."""
+
+    def __init__(
+        self,
+        rt: SitlRuntime,
+        clock: SystemMonotonicClock,
+        period_s: float = 0.01,
+        log: Path | None = None,
+    ):
+        self._rt, self._clock, self._period = rt, clock, period_s
+        self._t0 = clock.now_us()
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="link-watch", daemon=True)
+        self.transitions: list[dict[str, Any]] = []
+        self._key: tuple[str, str] | None = None
+        self._log = None if log is None else log.open("w", encoding="utf-8")
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=2.0)
+        self._sample()
+        if self._log is not None:
+            self._log.close()
+
+    def _sample(self) -> None:
+        status = self._rt.adapter.status
+        key = (status.state.value, status.override.name)
+        if key != self._key:
+            self._key = key
+            transition = {
+                "t_s": round((self._clock.now_us() - self._t0) / 1e6, 3),
+                "state": key[0],
+                "override": key[1],
+                "reason": status.override_reason or status.reason,
+            }
+            self.transitions.append(transition)
+            if self._log is not None:
+                self._log.write(json.dumps(transition) + "\n")
+                self._log.flush()
+
+    def _run(self) -> None:
+        while not self._stop.wait(self._period):
+            self._sample()
 
 
 def build_sitl_runtime(args: argparse.Namespace) -> SitlRuntime:
@@ -189,10 +295,15 @@ def _summary(rt: SitlRuntime, runner: ThreadedRunner | None, notes: list[str]) -
             if status.telemetry_rx_us is None
             else round((now - status.telemetry_rx_us) / 1e3, 1),
             "odometry_interval": rt.link.interval_outcome,
+            "odometry_missing": rt.link.odometry_missing,
             "bad_packets": rt.link.codec.bad_packets,
+            "px4_text": status.px4_text,
+            "clock": None if status.clock is None else status.clock.summary(),
+            "timesync": None if status.timesync is None else status.timesync.summary(),
         },
         "driver": {
             "datagrams_in": rt.driver.datagrams_in,
+            "datagrams_dropped": rt.driver.datagrams_dropped,
             "datagrams_out": rt.driver.datagrams_out,
             "send_errors": rt.driver.send_errors,
             "errors": rt.driver.errors,
@@ -223,8 +334,89 @@ def _summary(rt: SitlRuntime, runner: ThreadedRunner | None, notes: list[str]) -
     return result
 
 
+def _heading_vx(rt: SitlRuntime) -> float:
+    """Forward velocity in the heading frame from PX4's latest pose telemetry [m/s]."""
+    telemetry = rt.adapter.ports.telemetry.read()
+    if telemetry is None:
+        return float("nan")
+    v_x, v_y, _ = telemetry.velocity_enu
+    return float(np.cos(telemetry.yaw_enu) * v_x + np.sin(telemetry.yaw_enu) * v_y)
+
+
+def fly_step_response(rt: SitlRuntime, clock: SystemMonotonicClock) -> dict[str, Any]:
+    """Command ``STEP_SEQUENCE`` (forward velocity, heading frame) every ``_STEP_PERIOD_US``
+    and log it with the measured forward velocity; this thread writes the commands."""
+    ends = np.cumsum([round(seconds * 1e6) for _, seconds in STEP_SEQUENCE])
+    t0, k = clock.now_us(), 0
+    rows: list[tuple[int, float, float]] = []
+    while True:
+        due = t0 + k * _STEP_PERIOD_US
+        elapsed = due - t0
+        if elapsed >= int(ends[-1]) or rt.link.state is not LinkState.ACTIVE:
+            break
+        remaining = due - clock.now_us()
+        if remaining > 0:
+            time.sleep(remaining / 1e6)
+        v_x = STEP_SEQUENCE[int(np.searchsorted(ends, elapsed, side="right"))][0]
+        rt.adapter.shield_observation()  # the yaw the command is rotated with
+        rows.append((due, v_x, _heading_vx(rt)))
+        rt.adapter.write(np.array([v_x, 0.0, 0.0, 0.0]), clock.now_us())
+        k += 1
+    rt.adapter.write(np.zeros(4), clock.now_us())
+    return {
+        "t_us": np.array([r[0] for r in rows], dtype=np.int64),
+        "command": np.array([r[1] for r in rows], dtype=np.float64),
+        "response": np.array([r[2] for r in rows], dtype=np.float64),
+    }
+
+
+def _timing_report(rt: SitlRuntime, runner: ThreadedRunner | None) -> dict[str, Any]:
+    status = rt.adapter.status
+    x_stats = rt.stack.buses.x.stats()
+    clock_map = rt.link.clock
+    return {
+        "runtime": {} if runner is None or runner.timing is None else runner.timing.report(),
+        "link": {name: snap.summary() for name, snap in rt.link.timing().items()},
+        "io": {name: snap.summary() for name, snap in rt.driver.timing().items()},
+        "x_bus": {
+            "published": x_stats.published,
+            "late": x_stats.late,
+            "max_age_us": x_stats.max_age_us,
+            "ell_max_us": rt.stack.buses.x.timing.ell_max_us,
+        },
+        "odometry": {
+            "interval": rt.link.interval_outcome,
+            "missing": rt.link.odometry_missing,
+            "out_of_order": clock_map.out_of_order,
+            "restarts": clock_map.restarts,
+        },
+        "clock": None if status.clock is None else status.clock.summary(),
+        "timesync": None if status.timesync is None else status.timesync.summary(),
+        "px4_messages": [
+            {"rx_us": t, "severity": severity, "text": text}
+            for t, severity, text in rt.link.px4_messages
+        ],
+    }
+
+
+def _drop_window(text: str | None) -> tuple[float, int] | None:
+    """``"S,D"`` of ``--drop-telemetry``: seconds into the flight, and the loss [us]."""
+    if text is None:
+        return None
+    try:
+        after_s, duration_s = (float(v) for v in text.split(","))
+    except ValueError:
+        raise SystemExit(f"--drop-telemetry expects S,D in seconds, got {text!r}") from None
+    if not (after_s >= 0.0 and duration_s > 0.0):
+        raise SystemExit("--drop-telemetry: S must be non-negative and D positive")
+    return after_s, round(duration_s * 1e6)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
+    if args.step_response is not None and not args.engage:
+        raise SystemExit("--step-response flies the vehicle: pass --engage as well")
+    drop = _drop_window(args.drop_telemetry)
     rt = build_sitl_runtime(args)
     clock = rt.stack.clock
     assert isinstance(clock, SystemMonotonicClock)
@@ -232,16 +424,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     runner: ThreadedRunner | None = None
     flight: threading.Thread | None = None
     failures: list[BaseException] = []
+    extra: dict[str, Any] = {}
+    watch = _Watch(rt, clock, log=args.transitions_log)
     code = 0
     rt.driver.start()
+    watch.start()
     try:
         if args.fake:
             port = rt.driver.local_address[1]
             rt.fake = FakePx4UdpServer(FakePx4Vehicle(), ("127.0.0.1", port), clock.now_us)
             rt.fake.start()
         # The cortex worker starts first: its heartbeats keep the D-bus link alive during the
-        # bring-up, and it plans nothing before the fast loop has published a latent.
-        rt.cortex.start()
+        # bring-up, and it plans nothing before the fast loop has published a latent. A step
+        # response flies without the stack, so without a cortex.
+        if args.step_response is None:
+            rt.cortex.start()
         ports = rt.adapter.ports
         if not _until(
             lambda: ports.telemetry.read() is not None and rt.link.state is not LinkState.WAITING,
@@ -264,31 +461,63 @@ def main(argv: Sequence[str] | None = None) -> int:
                     rt.adapter.request_fallback(Fallback.LAND)
                     _until(lambda: rt.link.state in _DONE, args.land_timeout)
                 return 1
-        runner = rt.stack.threaded()
-        budget = args.duration + args.land_timeout + 10.0
-
-        def fly(the_runner: ThreadedRunner = runner) -> None:
+        if args.step_response is not None:
+            log = fly_step_response(rt, clock)
+            np.savez(args.step_response, **log)
+            extra["step_response"] = {"path": str(args.step_response), "samples": len(log["t_us"])}
             try:
-                the_runner.run(budget)
-            except BaseException as exc:
-                failures.append(exc)
+                delay = identify_delay(log["t_us"], log["command"], log["response"])
+                extra["step_response"].update(
+                    t_dead_us=delay.t_dead_us, t_lag_us=delay.t_lag_us, residual=delay.residual
+                )
+            except ValueError as exc:
+                notes.append(f"step response not identified: {exc}")
+        else:
+            runner = rt.stack.threaded(timing=TimingRecorder())
+            budget = args.duration + args.land_timeout + 10.0
 
-        flight = threading.Thread(target=fly, name="brain-vpa-runner", daemon=True)
-        flight.start()
-        start, killed = time.monotonic(), False
-        while time.monotonic() - start < args.duration and flight.is_alive():
-            elapsed = time.monotonic() - start
-            if (
-                args.kill_cortex_after is not None
-                and not killed
-                and elapsed >= args.kill_cortex_after
-            ):
-                rt.cortex.kill_worker()
-                killed = True
-                notes.append(f"cortex worker killed after {elapsed:.1f} s")
-            if rt.link.state in _DONE:
-                break
-            time.sleep(0.05)
+            def fly(the_runner: ThreadedRunner = runner) -> None:
+                try:
+                    the_runner.run(budget)
+                except BaseException as exc:
+                    failures.append(exc)
+
+            flight = threading.Thread(target=fly, name="brain-vpa-runner", daemon=True)
+            flight.start()
+            start, killed, dropped = time.monotonic(), False, False
+            stalled: float | None = None
+            while True:
+                elapsed = time.monotonic() - start
+                if stalled is None and (elapsed >= args.duration or not flight.is_alive()):
+                    break
+                if (
+                    args.kill_cortex_after is not None
+                    and not killed
+                    and elapsed >= args.kill_cortex_after
+                ):
+                    rt.cortex.kill_worker()
+                    killed = True
+                    notes.append(f"cortex worker killed after {elapsed:.1f} s")
+                if drop is not None and not dropped and elapsed >= drop[0]:
+                    rt.driver.drop_received(clock.now_us() + drop[1])
+                    dropped = True
+                    notes.append(
+                        f"telemetry dropped for {drop[1] / 1e6:.1f} s after {elapsed:.1f} s"
+                    )
+                if (
+                    args.stall_runtime_after is not None
+                    and stalled is None
+                    and elapsed >= args.stall_runtime_after
+                ):
+                    runner.stop()  # the runtime falls silent; the link has to cope alone
+                    stalled = elapsed
+                    notes.append(f"runtime stalled after {elapsed:.1f} s")
+                if rt.link.state in _DONE:
+                    break
+                if stalled is not None and elapsed - stalled > args.land_timeout:
+                    notes.append("the link did not land on its own after the stall")
+                    break
+                time.sleep(0.05)
         if args.engage and rt.link.state in _FLYING:
             rt.adapter.request_fallback(Fallback.LAND)
             if not _until(lambda: rt.link.state in _DONE, args.land_timeout):
@@ -305,7 +534,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         rt.driver.stop()
         if rt.fake is not None:
             rt.fake.stop()
+        watch.stop()
         result = _summary(rt, runner, notes)
+        result["transitions"] = watch.transitions
+        result.update(extra)
         if failures:
             result["runtime_error"] = repr(failures[0])
             code = 1
@@ -313,6 +545,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(text)
         if args.json is not None:
             args.json.write_text(text + "\n", encoding="utf-8")
+        if args.timing_report is not None:
+            report = json.dumps(_timing_report(rt, runner), indent=2)
+            args.timing_report.write_text(report + "\n", encoding="utf-8")
     return code
 
 
