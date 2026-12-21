@@ -45,7 +45,8 @@ Total: 448 tests (four of them check that the YAML files state the defaults), st
 In progress, M14 Gazebo and PX4 SITL in the loop: phase 0 (milestones as poses, the
 per-flight UNCERTAINTY sustain by default; `docs/DECISIONS.md` Y1-Y6, 14 tests) and phase A
 (PX4 bring-up, PX4's clock and run-time timing, flown against PX4 v1.17.0 with SIH and in
-Gazebo; Z1-Z9, 17 tests). With them: 479 tests, strict `mypy` on 123 source files.
+Gazebo, here and on the NCP L4 server; Z1-Z10, 19 tests). With them: 481 tests, strict `mypy`
+on 123 source files.
 
 ## Next: from pre-training to Stage S1
 
@@ -85,7 +86,7 @@ Gazebo; Z1-Z9, 17 tests). With them: 479 tests, strict `mypy` on 123 source file
 5. **Calibration** on held-out data of the target domain: conformal `tau`, dispersion
    thresholds, k-NN banks, plant delays, latency profile per power mode.
 6. **PX4 SITL in the loop** (Milestone 14): the adapter has flown PX4 v1.17.0 with SIH and in
-   Gazebo (`docs/PX4_SITL.md`, Z1-Z9); next the same flights on the NCP box, a Gazebo camera
+   Gazebo, here and on the NCP L4 server (`docs/PX4_SITL.md`, Z1-Z10); next a Gazebo camera
    bridge for `perception.source: external`, and a `MissionSuite` on it for the promotion gate.
 7. **Measurements on the boards**: sustained DRAM bandwidth per power mode, resident memory
    with the quantised planner loaded, decision latency and age, power and junction temperature.

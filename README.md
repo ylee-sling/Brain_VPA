@@ -189,8 +189,8 @@ Bring-up tests (Milestone 14): `--stall-runtime-after S` (the runtime falls sile
 hovers, then lands on its own), `--drop-telemetry S,D` (PX4's messages lost for `D` seconds),
 `--kill-cortex-after S`, `--step-response steps.npz` (the plant's `T_dead` and `T_lag`) and
 `--timing-report timing.json` (latency, period, chunk age and setpoint-gap distributions,
-PX4's clock and messages). The link has flown PX4 v1.17.0, with SIH and in Gazebo, through the
-fallbacks of `docs/PX4_SITL.md`, except the descent for a PX4 that refuses its land mode (fake
+PX4's clock and messages). The link has flown PX4 v1.17.0, with SIH and in Gazebo (here and on
+the NCP L4 server), through the fallbacks of `docs/PX4_SITL.md`, except the descent for a PX4 that refuses its land mode (fake
 PX4 only).
 
 ## Evaluation and data collection

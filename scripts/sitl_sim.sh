@@ -22,6 +22,11 @@
 # PX4 is up, default 120: "Ready for takeoff", or its request for a ground station, which the
 # x500's NAV_DLL_ACT 2 puts first), and PX4_PARAM_<NAME>=<VALUE> (a PX4 parameter for this start;
 # the next start is back at the airframe's own). The world's name is read from the SDF.
+#
+# Under Gazebo, PX4 starts with EKF2_GPS_DELAY 0 unless PX4_PARAM_EKF2_GPS_DELAY says otherwise:
+# PX4 takes GPS measurements to be 110 ms old by default, Gazebo's have no delay, and with 110 the
+# estimate ran 110-130 ms ahead of the vehicle (docs/DECISIONS.md, the Gazebo flights of phase A).
+# PX4's own value is PX4_PARAM_EKF2_GPS_DELAY=110. SIH's airframe sets 0 itself.
 set -uo pipefail
 
 : "${PX4:=$HOME/PX4-Autopilot}"
@@ -111,8 +116,10 @@ start() {
   local name
   name=$(world_name "$world")
   [ -n "$name" ] || die "no <world name=...> in $world"
-  printf 'instance=%s\nsimulator=gz\nworld=%s\nworld_name=%s\npartition=%s\nmavlink_api=udp:%s\npose=%s\nairframe=%s\n' \
-    "$instance" "$world" "$name" "$partition" "$((14540 + instance))" "$pose" "$airframe" > "$dir/instance.txt"
+  local gps_delay=${PX4_PARAM_EKF2_GPS_DELAY:-0}
+  [[ "$gps_delay" =~ ^[0-9]+([.][0-9]+)?$ ]] || die "PX4_PARAM_EKF2_GPS_DELAY must be a number of ms"
+  printf 'instance=%s\nsimulator=gz\nworld=%s\nworld_name=%s\npartition=%s\nmavlink_api=udp:%s\npose=%s\nairframe=%s\nekf2_gps_delay_ms=%s\n' \
+    "$instance" "$world" "$name" "$partition" "$((14540 + instance))" "$pose" "$airframe" "$gps_delay" > "$dir/instance.txt"
   # Gazebo: server only, running, headless rendering through EGL (no X server).
   tm new-session -d -s "$session" -n gz \
     "bash -c 'set +u; . \"$env_file\"; export GZ_PARTITION=$partition; echo \$\$ > \"$dir/gz.pid\"; exec gz sim -s -r -v 2 --headless-rendering \"$world\"' > \"$dir/gz.log\" 2>&1"
@@ -121,7 +128,7 @@ start() {
   topic_up "/world/$name/clock" || { tail -n 20 "$dir/gz.log"; die "Gazebo published no clock in 60 s"; }
   # PX4: standalone (it does not start Gazebo), spawns x500 as x500_<instance>, no shell.
   tm new-window -t "$session" -n px4 \
-    "bash -c 'set +u; . \"$env_file\"; export GZ_PARTITION=$partition PX4_GZ_STANDALONE=1 PX4_SYS_AUTOSTART=$airframe PX4_SIM_MODEL=gz_x500 PX4_GZ_WORLD=$name PX4_GZ_MODEL_POSE=$pose; echo \$\$ > \"$dir/px4.pid\"; exec \"$BUILD/bin/px4\" -i $instance -d' > \"$dir/px4.log\" 2>&1"
+    "bash -c 'set +u; . \"$env_file\"; export GZ_PARTITION=$partition PX4_GZ_STANDALONE=1 PX4_SYS_AUTOSTART=$airframe PX4_SIM_MODEL=gz_x500 PX4_GZ_WORLD=$name PX4_GZ_MODEL_POSE=$pose PX4_PARAM_EKF2_GPS_DELAY=$gps_delay; echo \$\$ > \"$dir/px4.pid\"; exec \"$BUILD/bin/px4\" -i $instance -d' > \"$dir/px4.log\" 2>&1"
   wait_ready
 }
 

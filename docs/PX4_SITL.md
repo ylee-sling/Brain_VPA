@@ -88,9 +88,10 @@ its own Gazebo partition (`brainvpa_I`), its own PX4 instance number (its API li
 `14540 + I`), a log directory and a tmux server of its own, so that Gazebo and PX4 start with
 the groups (`render`) and the environment of the shell that runs the script. PX4 starts from
 the airframe's parameters every time; `PX4_PARAM_<NAME>=<VALUE>` in the environment sets one
-for that start. `start` waits until PX4 is up ("Ready for takeoff", or with `NAV_DLL_ACT` set,
-its request for a ground station). `-s sih` runs PX4 alone with its built-in SIH quadrotor
-(airframe 10040), no Gazebo and no camera: the quickest check of the link against a real PX4.
+for that start (under Gazebo `EKF2_GPS_DELAY` is 0 unless set, below). `start` waits until PX4
+is up ("Ready for takeoff", or with `NAV_DLL_ACT` set, its request for a ground station). `-s
+sih` runs PX4 alone with its built-in SIH quadrotor (airframe 10040), no Gazebo and no camera:
+the quickest check of the link against a real PX4.
 
 ```bash
 scripts/sitl_sim.sh start -i 0              # Gazebo + PX4, waits until PX4 is up
@@ -110,9 +111,10 @@ that are settings, not noise (measured on a scripted flight of 54 s at up to 1 m
 
 * It runs 110-130 ms ahead of the vehicle. PX4's estimator takes a GPS measurement to be
   `EKF2_GPS_DELAY` old, 110 ms by default, and Gazebo's GPS has no delay. PX4's SIH airframes
-  set the parameter to 0, its Gazebo airframes do not. With
-  `PX4_PARAM_EKF2_GPS_DELAY=0 scripts/sitl_sim.sh start` the shift is gone, and the horizontal
-  error at the 95th percentile falls from 0.15 m to 0.06-0.09 m.
+  set the parameter to 0, its Gazebo airframes do not, so `scripts/sitl_sim.sh` starts PX4 with
+  0 under Gazebo (`PX4_PARAM_EKF2_GPS_DELAY=110` keeps PX4's value, and `make px4_sitl
+  gz_x500` uses it). With 0 the shift is gone, and the horizontal error at the 95th percentile
+  falls from 0.15 m to 0.05-0.09 m (here and on the NCP L4 server).
 * Its yaw is 5-6 degrees off in hover, and 0-4 while the vehicle moves, when GPS corrects it
   in part. At the default world's coordinates Gazebo's magnetometer simulates a declination of
   -2.5 degrees and PX4 corrects for +3.4. A yaw tolerance has to leave room for it.
@@ -223,9 +225,10 @@ line reached 76 ms at its 99th percentile, and the map check went down to -61 ms
 
 ## Limits of this release
 
-* Flown against PX4 v1.17.0, with SIH and with the x500 in Gazebo Harmonic, and tested against
-  the fake PX4 (virtual time and loopback UDP). The offboard descent after a refused land mode
-  and a hard refusal (`DENIED`, `FAILED`) have run on the fake only: PX4 gave neither.
+* Flown against PX4 v1.17.0, with SIH and with the x500 in Gazebo Harmonic (here and on the NCP
+  L4 server), and tested against the fake PX4 (virtual time and loopback UDP). The offboard
+  descent after a refused land mode and a hard refusal (`DENIED`, `FAILED`) have run on the
+  fake only: PX4 gave neither.
 * No camera bridge: `known_map` perception only.
 * The SITL launcher runs the mock planner in a worker process; the token budget of an LLM
   planner is not yet forwarded to the worker.

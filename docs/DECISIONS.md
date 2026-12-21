@@ -462,6 +462,7 @@ table after them, what Gazebo added in the second.
 | Z7 | Run-time timing in fixed-bin histograms (`contracts/timing.py`): exact below 64 µs, then 32 bins per octave (a bin at most about 3 % of its value wide) up to 2^34 µs, with negative and overflow counts. Each histogram has one writer thread, which creates it (checked), so recording takes no lock and allocates nothing; readers take snapshots. The threaded runner records the lateness, period and compute of the reflex, fast and slow threads and the age of every chunk the fast loop publishes. The link records the gap between setpoints PX4 receives, the `ODOMETRY` inter-arrival and PX4-time gaps, the excess delay and the round trips. The I/O thread records its wake-up period and its work. `brain-vpa-sitl --timing-report` writes them with the clock map, the map check and PX4's messages. | D1's real-time run needs distributions, not Milestone 7's largest reflex lateness. A percentile is the upper edge of its bin, so it is never below the true value and at most a bin above it. SIH, one flight on two cores with the tiny stack: decision compute 7.2 ms at the median and 12.3 ms at the 99th percentile; chunk age 5.2 and 12.5 ms (none late at `ell_max` 45 ms); reflex lateness 0.15 and 1.5 ms; setpoint gap 10 and 50 ms (50 ms is the keep-alive outside ACTIVE). |
 | Z8 | In ACTIVE before the runtime's first command, the link hovers with its own reason ("waiting for the runtime's first command"), and if none comes it lands with "no runtime command for N s". A stall keeps "runtime commands stale" and "runtime commands lost for N s". | The launcher starts the runtime once the link is ACTIVE, so every flight began with a "stale" hover of 10-30 ms, and a fallback test could not tell it from a stall. |
 | Z9 | Bring-up tests in the launcher: `--stall-runtime-after S` (the runtime's threads stop), `--drop-telemetry S,D` (the driver discards what PX4 sends for `D` seconds), `--step-response` (a forward-velocity step sequence on a 10 ms grid instead of the stack, for `identify_delay`), and the summary's `transitions` (every change of the link's state and override, sampled every 10 ms). The operator's take-over is a mode change from PX4's console (`commander mode auto:loiter`). `scripts/sitl_sim.sh` starts, stops and reports one simulator per instance: Gazebo's server rendering headless through EGL and PX4 standalone bound to its x500 (`-s gz`), or PX4 alone with SIH (`-s sih`). Every start has its own tmux server and begins from the airframe's parameters. | Phase A's exit is every row of the fallback table observed on PX4, and the plant's delays for Proposition 4. Each test runs on the fake (CI) and ran here on PX4 (below). A tmux server that already runs would start Gazebo with the groups of an older login (without `render`), and PX4 keeps an instance's parameters between runs, so a value tried once would stay. |
+| Z10 | Under Gazebo, `scripts/sitl_sim.sh` starts PX4 with `EKF2_GPS_DELAY 0`; `PX4_PARAM_EKF2_GPS_DELAY=110` restores PX4's value, and SIH's airframe sets 0 itself. | PX4's estimator takes GPS measurements to be 110 ms old, and Gazebo's GPS has no delay, so with PX4's value the estimate ran 110-132 ms ahead of the vehicle: 0.15 m at the 95th percentile at 1 m/s, here and on the NCP L4 server (below). With 0 it stayed within 9 ms and 0.05-0.09 m, inside the plan's 0.10 m, so run 5 can keep PX4's simulated GPS. |
 
 PX4 v1.17.0 with SIH (airframe 10040, `NAV_DLL_ACT 2`), the tiny stack, two x86 cores. Times count
 from the event each row names:
@@ -485,32 +486,40 @@ from the event each row names:
 PX4 never refused its land mode and never gave a hard refusal (`DENIED`, `FAILED`), so the
 offboard descent and that end of the bring-up have run on the fake only.
 
-**The x500 in Gazebo** (Gazebo Harmonic 8.16.0, PX4's default world, no cameras; the same
-stack and cores). The shadow run, engage and land, the stalled runtime, both telemetry losses,
-the killed cortex, Hold from PX4's console, the killed launcher and the step response went as
-with SIH. ACTIVE came 9-10 s after arming, and the vehicle was landed about 6 s after a land
-request. No chunk was late, at most one `ODOMETRY` sample was missing (apart from those the
-telemetry test drops), and PX4's clock ran within 0.1 % of ours. A scripted pattern through the adapter (54 s, up to 1 m/s on both axes, a
-quarter turn) then compared the pose the stack receives with Gazebo's true pose, on
-simulation time:
+**The x500 in Gazebo** (Gazebo Harmonic 8.16.0, PX4's default world, no cameras), first here on
+the same two cores, then on the NCP L4 server (8 cores; block A2, 12 flights). Every test went as
+with SIH: the shadow run, engage and land, a waypoint, the stalled runtime, both telemetry
+losses, the killed cortex, Hold from PX4's console, the killed launcher (PX4 returned home and
+landed) and the step response. ACTIVE came 9-10 s after arming, and the vehicle was landed about
+6 s after a land request. No chunk was late in any flight, PX4's clock ran within 0.1 % of ours
+(a real-time factor of 1.000 on the server), and no `ODOMETRY` sample was missing apart from
+those the telemetry tests drop (80 and 399 on the server). Reflex lateness at the 99th
+percentile was 1.2-3.1 ms here and 0.2-0.5 ms on the server; `TIMESYNC` round trips took
+0.1-0.2 ms, and the map check stayed within 4.1 ms. The step response, from the stack's
+estimate: `T_dead` 180 ms and `T_lag` 586 ms here, 180 and 591 ms on the server.
+
+A scripted pattern through the adapter (54 s, up to 1 m/s on both axes, a quarter turn) then
+compared the pose the stack receives with Gazebo's true pose, on simulation time:
 
 | `EKF2_GPS_DELAY` | Flights | Estimate ahead of the vehicle | Horizontal error, 95 % | Largest |
 |---|---|---|---|---|
-| 110 ms (PX4's default) | 3 | 110, 122, 132 ms | 0.145, 0.148, 0.152 m | 0.190 m |
-| 0 | 3 | -3, -8, -1 ms | 0.067, 0.085, 0.057 m | 0.105 m |
+| 110 ms (PX4's default) | 4 here | 110-132 ms | 0.145-0.158 m | 0.190 m |
+| 110 ms | NCP L4 | 113 ms | 0.146 m | 0.173 m |
+| 0 | 4 here | -8 to 0 ms | 0.052-0.085 m | 0.105 m |
+| 0 | NCP L4 | 9 ms | 0.053 m | 0.074 m |
 
 - PX4's estimator takes GPS measurements to be 110 ms old, and Gazebo's are new, so the estimate
   is ahead by the speed times 110 ms. PX4's clock was 3.5 ms behind Gazebo's: this is not a
-  clock error.
+  clock error. Hence Z10.
 - The yaw estimate was 6 degrees off after a fresh start and in the first hover, 0 to 4 while
-  the vehicle moved, and about 5 again in the last hover: Gazebo simulates a declination of
-  -2.5 degrees where PX4 corrects for +3.4. That is almost half of the 13 degrees of Y3.
-- The plant, from the true velocity: `T_dead` 140-150 ms and `T_lag` 526-546 ms (the mock: 240
-  and 500 ms). From the stack's estimate: 170-180 and 593-629 ms, so `--step-response` errs on
-  the long side, which is the safe one for Proposition 4.
-
-Whether run 5 sets `EKF2_GPS_DELAY` to 0, and how the simulated compass is aligned, is decided
-on the NCP box's flights.
+  the vehicle moved, and about 5 again in the last hover (on the server, with Z10: -5.9 on the
+  ground, 5.8 at the 95th percentile): Gazebo simulates a declination of -2.5 degrees where PX4
+  corrects for +3.4. That is almost half of the 13 degrees of Y3; phase B aligns the simulated
+  compass in the vehicle model it generates.
+- The plant, from the true velocity: `T_dead` 140-150 ms and `T_lag` 526-546 ms here, 140 and
+  538 ms on the server (the mock: 240 and 500 ms). From the stack's estimate: 170-180 and
+  586-629 ms, so `--step-response` errs on the long side, which is the safe one for
+  Proposition 4. With Z10, the vertical error was 0.031 m at the 95th percentile on the server.
 
 ## Not in this release
 
