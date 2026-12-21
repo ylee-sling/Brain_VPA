@@ -20,7 +20,8 @@ In ACTIVE every new runtime command becomes one setpoint, so the cross-faded ref
 brainstem reaches PX4 sample for sample. Fallbacks (the largest request wins):
 
 * runtime commands older than ``command_timeout_us`` or telemetry older than
-  ``telemetry_timeout_us``: HOVER, a zero-velocity setpoint faded in over ``fallback_fade_us``;
+  ``telemetry_timeout_us``: HOVER, a zero-velocity setpoint faded in over ``fallback_fade_us``
+  (also until the runtime's first command in ACTIVE, with its own reason);
 * commands stale for ``command_loss_land_us`` or telemetry stale for
   ``telemetry_loss_land_us``: LAND;
 * the operator's and the plant supervisor's requests (HOVER or LAND).
@@ -29,16 +30,28 @@ LAND asks PX4 for its land mode and stops streaming once PX4 confirms; if PX4 re
 link descends in offboard at ``descent_rate_mps`` and disarms on the ground. When PX4 leaves
 offboard mode or disarms on its own (operator, failsafe), the link stops streaming and never
 takes the vehicle back (PREEMPTED).
+
+PX4 answers a command it cannot execute yet (arming before its estimator and pre-arm checks
+are ready) with ``TEMPORARILY_REJECTED``: the bring-up repeats it every ``command_retry_us``
+for up to ``ready_timeout_us``, apart from the retries of unanswered commands, and the status
+says what PX4 reported (``STATUSTEXT``). A refusal still ends the bring-up at once.
+
+The link also keeps PX4's clock in view: a clock map from the timestamps of ``ODOMETRY``
+(:class:`~brain_vpa.embodiments.px4.clock.ClockMap`), ``TIMESYNC`` round trips (it answers
+PX4's requests too), and the inter-arrival times and gaps of ``ODOMETRY``.
 """
 
 from __future__ import annotations
 
 import enum
 import math
+from collections import deque
 from dataclasses import dataclass
 
 import numpy as np
 
+from ...contracts.timing import DurationHistogram, HistogramSnapshot
+from .clock import RESTART_US, ClockMap, TimesyncEstimate, TimesyncTracker
 from .config import Px4SitlConfig, SafetyEnvelope
 from .frames import (
     attitude_enu_flu,
@@ -57,6 +70,7 @@ from .mavlink import (
     MAV_FRAME_LOCAL_NED,
     MAV_MODE_FLAG_CUSTOM_MODE_ENABLED,
     MAV_STATE_ACTIVE,
+    MAV_TYPE_GCS,
     MAV_TYPE_ONBOARD_CONTROLLER,
     MSG_ID_ODOMETRY,
     TYPE_MASK_VELOCITY_YAW_RATE,
@@ -75,7 +89,10 @@ from .mavlink import (
     Px4MainMode,
     Px4SubMode,
     SetPositionTargetLocalNed,
+    Severity,
+    StatusText,
     SysStatus,
+    Timesync,
 )
 from .ports import Fallback, LinkPorts, LinkState, LinkStatus, Px4Telemetry
 
@@ -90,6 +107,14 @@ _NAN = float("nan")
 _REFUSED = frozenset(
     {MavResult.DENIED, MavResult.UNSUPPORTED, MavResult.FAILED, MavResult.CANCELLED}
 )
+#: Answers that mean "not now": the bring-up waits for PX4 to be ready (``ready_timeout_us``).
+_NOT_YET = frozenset({MavResult.TEMPORARILY_REJECTED, MavResult.IN_PROGRESS})
+#: Period of the clock map's estimate and of TIMESYNC's check of it [us].
+_CLOCK_PERIOD_US = 1_000_000
+_FIRST_COMMAND = "waiting for the runtime's first command"  # the hold on entering ACTIVE
+_MAX_CHUNKS = 8  #: chunks joined into one STATUSTEXT at most (400 characters)
+_QUOTED_TEXTS = 3  #: PX4 warnings quoted in a reason at most
+_HEARTBEAT_TYPES = {"gcs": MAV_TYPE_GCS, "onboard_controller": MAV_TYPE_ONBOARD_CONTROLLER}
 _LOCAL_FRAMES = frozenset({MAV_FRAME_LOCAL_NED, MAV_FRAME_LOCAL_FRD})
 _BODY_FRAMES = frozenset({MAV_FRAME_BODY_FRD, MAV_FRAME_BODY_NED})
 #: A heartbeat counts against a confirmed mode or arming state only if it arrived this long
@@ -104,14 +129,23 @@ class _Outcome(enum.Enum):
     ACCEPTED = "accepted"
     REFUSED = "refused"
     EXHAUSTED = "exhausted"
+    NOT_READY = "not ready"
 
 
 @dataclass(slots=True)
 class _Request:
+    """One command until PX4 accepts or refuses it. ``attempts`` counts transmissions since
+    the last answer (the confirmation field and the limit of unanswered retries);
+    ``rejected_since_us`` is when PX4 first answered "not now"."""
+
     params: Params
     attempts: int = 0
+    transmissions: int = 0
+    first_sent_us: int | None = None
     sent_us: int = 0
     result: int | None = None
+    answered_us: int | None = None
+    rejected_since_us: int | None = None
 
 
 def _same(a: Params, b: Params) -> bool:
@@ -175,6 +209,7 @@ class Px4Link:
         self._safety = cfg.safety
         self._ports = ports
         self._codec = MavlinkCodec(cfg.link.system_id, cfg.link.component_id)
+        self._mav_type = _HEARTBEAT_TYPES[cfg.link.heartbeat_type]
         self._state = LinkState.WAITING
         self._reason = "waiting for an autopilot heartbeat"
         self._t0_us: int | None = None
@@ -191,8 +226,9 @@ class Px4Link:
         self._requests: dict[Command, _Request] = {}
         self._interval_done = cfg.link.odometry_interval_us == 0
         self.interval_outcome = "not requested" if self._interval_done else "pending"
+        self._interval_accepted_us: int | None = None
         self._next_heartbeat_us = 0
-        self._status_key: tuple[LinkState, Fallback, str, str] | None = None
+        self._status_key: tuple[LinkState, Fallback, str, str, str] | None = None
         self._status_us: int | None = None
         self._override = Fallback.NONE
         self._override_reason = ""
@@ -209,6 +245,28 @@ class Px4Link:
         self._fade_t0: int | None = None
         self._forwarded_seq = 0
         self._climb_rx_us: int | None = None
+        # PX4's messages, clock and telemetry timing.
+        self._px4_text = ""  # PX4's newest warning, for the status
+        self._last_chunk: tuple[int, int] | None = None  # (id, seq) of the newest chunk
+        self._last_text = ""  # the newest text as received, before trailing blanks are dropped
+        #: Every ``STATUSTEXT`` received: ``(rx_us, severity, text)``, the newest 64.
+        self.px4_messages: deque[tuple[int, int, str]] = deque(maxlen=64)
+        self.clock = ClockMap(window_us=cfg.link.clock_window_us)
+        self.timesync = TimesyncTracker()
+        self._timesync_estimate: TimesyncEstimate | None = None
+        self._timesync_answers: deque[int] = deque(maxlen=8)
+        self._next_timesync_us = 0
+        self._next_clock_us = 0
+        self.odometry_interarrival = DurationHistogram("odometry.interarrival_us")
+        #: Gaps between consecutive ``ODOMETRY`` timestamps, on PX4's clock.
+        self.odometry_px4_gap = DurationHistogram("odometry.px4_gap_us")
+        self._last_odometry_px4_us: int | None = None
+        self._last_odometry_rx_us: int | None = None
+        self._odometry_first_px4_us: int | None = None
+        self._odometry_counted = 0
+        self._odometry_missing_before = 0
+        #: Time between two setpoints sent to PX4: what PX4 sees of the command stream.
+        self.setpoint_gap = DurationHistogram("link.setpoint_gap_us")
         # Counters.
         self.setpoints_sent = 0
         self.commands_forwarded = 0
@@ -238,6 +296,31 @@ class Px4Link:
     def codec(self) -> MavlinkCodec:
         return self._codec
 
+    @property
+    def odometry_missing(self) -> int:
+        """``ODOMETRY`` samples short of the requested interval, by PX4's own timestamps:
+        lost datagrams, and a stream slower than requested. A gap alone is not a loss: PX4
+        schedules streams on its simulation step (4 ms under SIH and Gazebo), so samples
+        requested every 10 ms arrive 8 or 16 ms apart in PX4's time, 10 ms on average."""
+        missing = self._odometry_missing_before
+        first, interval = self._odometry_first_px4_us, self._cfg.odometry_interval_us
+        last = self._last_odometry_px4_us
+        if first is not None and last is not None and interval:
+            expected = (2 * (last - first) + interval) // (2 * interval) + 1
+            missing += max(0, expected - self._odometry_counted)
+        return missing
+
+    def timing(self) -> dict[str, HistogramSnapshot]:
+        """Snapshots of the link's histograms (any thread; :mod:`brain_vpa.contracts.timing`)."""
+        histograms = (
+            self.odometry_interarrival,
+            self.odometry_px4_gap,
+            self.clock.excess,
+            self.timesync.rtt,
+            self.setpoint_gap,
+        )
+        return {h.name: h.snapshot() for h in histograms}
+
     def release_writers(self) -> None:
         """Hand the telemetry and status mailboxes to the thread that runs the link next."""
         self._ports.telemetry.release_writer()
@@ -254,11 +337,14 @@ class Px4Link:
             self._t0_us = self._t_state_us = now_us
         out: list[bytes] = []
         if now_us >= self._next_heartbeat_us:
-            own = Heartbeat(
-                MAV_TYPE_ONBOARD_CONTROLLER, MAV_AUTOPILOT_INVALID, 0, 0, MAV_STATE_ACTIVE
-            )
+            own = Heartbeat(self._mav_type, MAV_AUTOPILOT_INVALID, 0, 0, MAV_STATE_ACTIVE)
             out.append(self._codec.encode(own))
             self._next_heartbeat_us = now_us + self._cfg.heartbeat_period_us
+        if self._target_system:
+            self._timesync_step(now_us, out)
+        if now_us >= self._next_clock_us:
+            self._timesync_estimate = self.timesync.estimate(self.clock.estimate())
+            self._next_clock_us = now_us + _CLOCK_PERIOD_US
         state = self._state
         if state is LinkState.CONNECTED:
             self._connected(now_us, out)
@@ -298,7 +384,14 @@ class Px4Link:
         elif isinstance(message, SysStatus):
             self._battery = message.battery_remaining
         elif isinstance(message, CommandAck):
-            self._on_ack(message)
+            self._on_ack(message, now_us)
+        elif isinstance(message, StatusText):
+            self._on_statustext(message, now_us)
+        elif isinstance(message, Timesync):
+            if message.tc1_ns == 0:
+                self._timesync_answers.append(message.ts1_ns)  # PX4 asks for our time
+            else:
+                self.timesync.reply(message.tc1_ns, message.ts1_ns, now_us)
 
     def _on_heartbeat(self, heartbeat: Heartbeat, now_us: int) -> None:
         if heartbeat.autopilot == MAV_AUTOPILOT_INVALID:
@@ -321,7 +414,62 @@ class Px4Link:
                 now_us,
             )
 
-    def _on_ack(self, ack: CommandAck) -> None:
+    def _on_statustext(self, message: StatusText, now_us: int) -> None:
+        """Log PX4's message, joining chunks. PX4 sends a text longer than 50 characters as
+        consecutive chunks of one id (its first text has id 0) and a text of exactly 50 as one
+        chunk with no terminator, so a chunk is logged at once and the next chunk of the same
+        id extends it in place. PX4 ends a text that has an event of its own with a tab, which
+        is dropped from the log only: a chunk may end in a space that belongs to the text."""
+        key = (message.chunk_id, message.chunk_seq)
+        last = self._last_chunk
+        joins = (
+            last is not None
+            and key == (last[0], last[1] + 1)
+            and message.chunk_seq < _MAX_CHUNKS
+            and bool(self.px4_messages)
+        )
+        self._last_text = self._last_text + message.text if joins else message.text
+        text = self._last_text.rstrip()
+        if joins:
+            rx_us, severity, _ = self.px4_messages[-1]
+            self.px4_messages[-1] = (rx_us, severity, text)
+        else:
+            severity = message.severity
+            self.px4_messages.append((now_us, severity, text))
+        self._last_chunk = key
+        if severity <= Severity.WARNING:
+            try:
+                level = Severity(severity).name
+            except ValueError:
+                level = f"severity {severity}"
+            self._px4_text = f"{level}: {text}"
+
+    def _px4_says(self, since_us: int | None) -> str:
+        """PX4's warnings since ``since_us`` as a suffix of a reason: the newest
+        ``_QUOTED_TEXTS`` distinct ones, oldest first. PX4 states the failed check
+        ("Preflight Fail: ...") before its refusal ("Arming denied: ..."), and repeats both
+        on every attempt."""
+        quoted: list[str] = []
+        for rx_us, severity, text in reversed(self.px4_messages):
+            if since_us is not None and rx_us < since_us:
+                break
+            if severity <= Severity.WARNING and text not in quoted:
+                quoted.append(text)
+                if len(quoted) == _QUOTED_TEXTS:
+                    break
+        return f"; PX4: {' / '.join(reversed(quoted))}" if quoted else ""
+
+    def _timesync_step(self, now_us: int, out: list[bytes]) -> None:
+        while self._timesync_answers:
+            out.append(
+                self._codec.encode(Timesync(now_us * 1000, self._timesync_answers.popleft()))
+            )
+        period = self._cfg.timesync_period_us
+        if period and now_us >= self._next_timesync_us:
+            out.append(self._codec.encode(Timesync(0, self.timesync.request(now_us))))
+            self._next_timesync_us = now_us + period
+
+    def _on_ack(self, ack: CommandAck, now_us: int) -> None:
         if ack.target_system not in (0, self._cfg.system_id):
             return
         if ack.target_component not in (0, self._cfg.component_id):
@@ -333,6 +481,7 @@ class Px4Link:
         request = self._requests.get(command)
         if request is not None and request.attempts:
             request.result = ack.result
+            request.answered_us = now_us
 
     def _on_odometry(self, odometry: Odometry, now_us: int) -> None:
         if not _finite(*odometry.position, *odometry.q, *odometry.velocity, *odometry.body_rates):
@@ -348,9 +497,34 @@ class Px4Link:
             self.rejected_samples += 1
             return
         self._odometry_rx_us = now_us
+        self._odometry_timing(odometry.time_usec, now_us)
         self._publish_sample(
             now_us, odometry.position, velocity, odometry.q, odometry.body_rates, odometry.time_usec
         )
+
+    def _odometry_timing(self, px4_us: int, now_us: int) -> None:
+        if px4_us <= 0:
+            return
+        self.clock.add(px4_us, now_us)
+        if self._last_odometry_rx_us is not None:
+            self.odometry_interarrival.record(now_us - self._last_odometry_rx_us)
+        self._last_odometry_rx_us = now_us
+        last = self._last_odometry_px4_us
+        if last is not None and px4_us <= last:
+            if px4_us < last - RESTART_US:  # PX4 restarted: count from its new clock
+                self._odometry_missing_before = self.odometry_missing
+                self._odometry_first_px4_us = None
+                self._last_odometry_px4_us = px4_us
+            return  # a repeated or reordered sample is not a new one
+        if last is not None:
+            self.odometry_px4_gap.record(px4_us - last)
+        self._last_odometry_px4_us = px4_us
+        accepted = self._interval_accepted_us
+        if accepted is None or now_us <= accepted + _CLOCK_PERIOD_US:
+            return  # PX4 is still switching to the requested interval
+        if self._odometry_first_px4_us is None:
+            self._odometry_first_px4_us, self._odometry_counted = px4_us, 0
+        self._odometry_counted += 1
 
     def _on_local_position(self, local: LocalPositionNed, now_us: int) -> None:
         timeout = self._cfg.telemetry_timeout_us
@@ -453,6 +627,8 @@ class Px4Link:
                     self._offboard_us = now_us
                 elif outcome is not _Outcome.PENDING:
                     self._fail(Command.DO_SET_MODE, "PX4 refused offboard mode", outcome, now_us)
+                else:
+                    self._waiting_for(Command.DO_SET_MODE, "accept offboard mode")
                 return
         if self._armed_us is None:
             if heartbeat is not None and heartbeat.armed:
@@ -465,6 +641,8 @@ class Px4Link:
                     self._armed_us = now_us
                 elif outcome is not _Outcome.PENDING:
                     self._fail(Command.COMPONENT_ARM_DISARM, "PX4 refused to arm", outcome, now_us)
+                else:
+                    self._waiting_for(Command.COMPONENT_ARM_DISARM, "be ready to arm")
                 return
         self._enter(
             LinkState.TAKEOFF,
@@ -585,7 +763,11 @@ class Px4Link:
                 detail = f"result {MavResult(request.result).name}"
             except ValueError:
                 detail = f"result {request.result}"
-        self._enter(LinkState.FAILED, f"{what} ({detail})", now_us)
+        if outcome is _Outcome.NOT_READY and request is not None:
+            waited = 0 if request.rejected_since_us is None else now_us - request.rejected_since_us
+            detail = f"{detail} for {waited / 1e6:.1f} s, {request.transmissions} commands"
+        since = None if request is None else request.first_sent_us
+        self._enter(LinkState.FAILED, f"{what} ({detail}){self._px4_says(since)}", now_us)
 
     def _begin_landing(self, reason: str, now_us: int) -> None:
         self._enter(LinkState.LANDING, reason, now_us)
@@ -651,12 +833,17 @@ class Px4Link:
         if commands:
             command = self._ports.commands.read()
             if command is None or now_us - command.t_us > self._cfg.command_timeout_us:
+                # None since this state began: the runtime has not taken over yet (it starts
+                # once the link is ACTIVE), which the transition log keeps apart from a stall.
+                first = command is None or command.t_us < self._t_state_us
                 since = self._t_state_us if command is None else max(command.t_us, self._t_state_us)
                 age = now_us - since
                 if age > self._safety.command_loss_land_us and level < Fallback.LAND:
-                    level, reason = Fallback.LAND, f"runtime commands lost for {age / 1e6:.2f} s"
+                    lost = "no runtime command" if first else "runtime commands lost"
+                    level, reason = Fallback.LAND, f"{lost} for {age / 1e6:.2f} s"
                 elif level < Fallback.HOVER:
-                    level, reason = Fallback.HOVER, "runtime commands stale"
+                    level = Fallback.HOVER
+                    reason = _FIRST_COMMAND if first else "runtime commands stale"
         self._override, self._override_reason = level, reason
         return level, reason
 
@@ -708,6 +895,8 @@ class Px4Link:
             yaw_rate=setpoint[3],
         )
         out.append(self._codec.encode(message))
+        if self._last_sp_us is not None:
+            self.setpoint_gap.record(now_us - self._last_sp_us)
         self._last_sp, self._last_sp_us = setpoint, now_us
         self.setpoints_sent += 1
 
@@ -721,6 +910,19 @@ class Px4Link:
                 return _Outcome.ACCEPTED
             if request.result in _REFUSED:
                 return _Outcome.REFUSED
+            if request.result in _NOT_YET:
+                if request.rejected_since_us is None:
+                    request.rejected_since_us = request.answered_us
+                since = (
+                    request.rejected_since_us if request.rejected_since_us is not None else now_us
+                )
+                if now_us - since >= self._cfg.ready_timeout_us:
+                    return _Outcome.NOT_READY
+                if request.result == MavResult.IN_PROGRESS or (
+                    now_us - request.sent_us < self._cfg.command_retry_us
+                ):
+                    return _Outcome.PENDING
+                request.attempts = 0  # answered: the next send is a new command
         if request.attempts and now_us - request.sent_us < self._cfg.command_retry_us:
             return _Outcome.PENDING
         if request.attempts > self._cfg.max_command_retries:
@@ -734,9 +936,19 @@ class Px4Link:
         )
         out.append(self._codec.encode(message))
         request.attempts += 1
+        request.transmissions += 1
+        if request.first_sent_us is None:
+            request.first_sent_us = now_us
         request.sent_us = now_us
         request.result = None
         return _Outcome.PENDING
+
+    def _waiting_for(self, command: Command, what: str) -> None:
+        """While PX4 answers "not now", say so in the status (state unchanged)."""
+        request = self._requests.get(command)
+        if request is None or request.rejected_since_us is None:
+            return
+        self._reason = f"waiting for PX4 to {what}{self._px4_says(request.first_sent_us)}"
 
     def _request_interval(self, now_us: int, out: list[bytes]) -> None:
         params: Params = (
@@ -746,13 +958,15 @@ class Px4Link:
         if outcome is not _Outcome.PENDING:
             self._interval_done = True
             self.interval_outcome = outcome.value
+            if outcome is _Outcome.ACCEPTED:
+                self._interval_accepted_us = now_us
 
     def _boot_ms(self, now_us: int) -> int:
         start = self._t0_us if self._t0_us is not None else now_us
         return ((now_us - start) // 1000) & 0xFFFF_FFFF
 
     def _publish_status(self, now_us: int) -> None:
-        key = (self._state, self._override, self._reason, self._override_reason)
+        key = (self._state, self._override, self._reason, self._override_reason, self._px4_text)
         if (
             key == self._status_key
             and self._status_us is not None
@@ -780,6 +994,9 @@ class Px4Link:
                 setpoints_sent=self.setpoints_sent,
                 commands_forwarded=self.commands_forwarded,
                 envelope_interventions=self.envelope_interventions,
+                px4_text=self._px4_text,
+                clock=self.clock.last,
+                timesync=self._timesync_estimate,
             )
         )
         self._status_key, self._status_us = key, now_us

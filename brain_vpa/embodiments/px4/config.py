@@ -25,6 +25,11 @@ class Px4LinkConfig:
         system_id, component_id: this endpoint's MAVLink ids (191 = onboard computer).
         target_system, target_component: PX4's ids; 0 learns them from the first autopilot
             heartbeat.
+        heartbeat_type: the MAVLink type this endpoint's heartbeat claims: ``"gcs"`` (the
+            default) or ``"onboard_controller"``. PX4 streams ``STATUSTEXT`` only on a link
+            that receives a ground-station heartbeat, and its data-link arming check
+            (``NAV_DLL_ACT`` > 0, 2 in the x500's SITL airframe) refuses to arm until one
+            arrives; with ``"gcs"``, PX4's data-link-loss failsafe also covers this process.
         heartbeat_period_us: period of this endpoint's heartbeat.
         keepalive_period_us: largest gap between two setpoints; PX4 leaves offboard mode
             when setpoints stop for ``COM_OF_LOSS_T``.
@@ -35,7 +40,14 @@ class Px4LinkConfig:
         telemetry_timeout_us: pose telemetry older than this is stale.
         command_timeout_us: a runtime command older than this is stale.
         prestream_us: setpoints streamed before offboard mode is requested.
-        command_retry_us, max_command_retries: retry policy of ``COMMAND_LONG``.
+        command_retry_us, max_command_retries: retry policy of ``COMMAND_LONG`` that PX4
+            does not answer.
+        ready_timeout_us: how long the bring-up keeps repeating a command that PX4 answers
+            with ``TEMPORARILY_REJECTED`` (arming before its estimator and checks are ready)
+            or ``IN_PROGRESS``; a refusal (``DENIED``, ``FAILED``, ...) still ends it at once.
+        timesync_period_us: period of ``TIMESYNC`` requests (0: none); the link also answers
+            PX4's own requests.
+        clock_window_us: window of the clock map from ``ODOMETRY`` timestamps (PX4 time).
         odometry_interval_us: requested ``ODOMETRY`` period (0: leave PX4's default).
         takeoff_altitude_m, climb_rate_mps, altitude_tolerance_m: offboard climb after arming.
         descent_rate_mps: offboard descent when PX4 refuses its land mode.
@@ -48,6 +60,7 @@ class Px4LinkConfig:
     component_id: int = 191
     target_system: int = 0
     target_component: int = 0
+    heartbeat_type: str = "gcs"
     heartbeat_period_us: int = 500_000
     keepalive_period_us: int = 50_000
     poll_period_us: int = 1_000
@@ -58,6 +71,9 @@ class Px4LinkConfig:
     prestream_us: int = 1_000_000
     command_retry_us: int = 500_000
     max_command_retries: int = 10
+    ready_timeout_us: int = 60_000_000
+    timesync_period_us: int = 1_000_000
+    clock_window_us: int = 10_000_000
     odometry_interval_us: int = 10_000
     takeoff_altitude_m: float = 1.5
     climb_rate_mps: float = 0.8
@@ -75,9 +91,14 @@ class Px4LinkConfig:
             "telemetry_timeout_us",
             "command_timeout_us",
             "command_retry_us",
+            "clock_window_us",
         ):
             if int(getattr(self, name)) <= 0:
                 raise ValueError(f"{name} must be positive")
+        if self.ready_timeout_us < self.command_retry_us:
+            raise ValueError("ready_timeout_us must be at least command_retry_us")
+        if self.timesync_period_us < 0:
+            raise ValueError("timesync_period_us must be non-negative")
         if self.keepalive_period_us >= 500_000:
             raise ValueError("keepalive_period_us must stay below 0.5 s (PX4 needs > 2 Hz)")
         if self.prestream_us < 0 or self.fallback_fade_us < 0 or self.odometry_interval_us < 0:
@@ -88,6 +109,8 @@ class Px4LinkConfig:
             raise ValueError("altitude_tolerance_m must be positive")
         if self.max_command_retries < 0:
             raise ValueError("max_command_retries must be non-negative")
+        if self.heartbeat_type not in ("gcs", "onboard_controller"):
+            raise ValueError("heartbeat_type must be 'gcs' or 'onboard_controller'")
         if not (0 < self.system_id < 256 and 0 < self.component_id < 256):
             raise ValueError("system_id and component_id must lie in 1..255")
         if not (0 <= self.target_system < 256 and 0 <= self.target_component < 256):

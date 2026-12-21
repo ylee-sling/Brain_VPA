@@ -1,0 +1,212 @@
+# Copyright (C) 2026 SLING AI Inc.
+# SPDX-License-Identifier: GPL-3.0-only
+"""Run-time timing statistics: fixed-bin histograms of integer-microsecond durations.
+
+A :class:`DurationHistogram` belongs to the one thread that records into it (the reflex, fast,
+slow or I/O thread), so recording takes no lock: one bit length, one index and one list
+increment, with no allocation. Other threads read a :meth:`DurationHistogram.snapshot`, which
+copies the counters; a snapshot taken while the writer records may miss the sample in flight,
+which is the only inconsistency and is harmless for reports.
+
+Bins follow HdrHistogram's layout: exact below 64 us, then 32 bins per octave, so a bin is at
+most 1/32 (about 3 %) of its value wide, up to ``2**34`` us (about 4.8 h); larger values go
+to an overflow count. A percentile is reported as the upper edge of its bin (never below the
+true value, at most one bin above it) and never above the largest value recorded.
+
+:class:`TimingRecorder` names the histograms of one run, keeps their owners apart, and turns
+them into one report (Milestone 14, Phase A; the gates of Phase D read the same report).
+"""
+
+from __future__ import annotations
+
+import math
+import threading
+from dataclasses import dataclass
+from typing import Any
+
+__all__ = ["DurationHistogram", "HistogramSnapshot", "TimingRecorder"]
+
+_SUB_BITS = 5  #: 32 bins per octave above the exact range
+_EXACT = 1 << (_SUB_BITS + 1)  #: values below 64 us have a bin each
+_MAX_SHIFT = 28  #: the largest bin starts at 63 * 2**28 us
+_BINS = _EXACT + _MAX_SHIFT * (1 << _SUB_BITS)
+_UNOWNED = -1
+
+
+def _index(value_us: int) -> int:
+    if value_us < _EXACT:
+        return value_us
+    shift = value_us.bit_length() - (_SUB_BITS + 1)
+    if shift > _MAX_SHIFT:
+        return _BINS
+    return _EXACT + (shift - 1) * (1 << _SUB_BITS) + (value_us >> shift) - (1 << _SUB_BITS)
+
+
+def _upper(index: int) -> int:
+    """Largest value of bin ``index``."""
+    if index < _EXACT:
+        return index
+    shift, sub = divmod(index - _EXACT, 1 << _SUB_BITS)
+    shift += 1
+    return ((sub + (1 << _SUB_BITS) + 1) << shift) - 1
+
+
+@dataclass(frozen=True, slots=True)
+class HistogramSnapshot:
+    """Immutable copy of a histogram's counters.
+
+    Attributes:
+        name: what was measured (``"reflex.lateness_us"``).
+        counts: one count per bin.
+        count: samples recorded; ``negative`` of them were below zero and ``overflow`` above
+            the bins (both are kept out of ``counts``).
+        total_us, min_us, max_us: sum, smallest and largest value of the samples.
+    """
+
+    name: str
+    counts: tuple[int, ...]
+    count: int
+    negative: int
+    overflow: int
+    total_us: int
+    min_us: int | None
+    max_us: int | None
+
+    def percentile_us(self, q: float) -> int | None:
+        """The upper edge of the bin that holds the ``q``-quantile (``0 <= q <= 1``), capped
+        at the largest value; None without samples. Negative samples count as below every
+        bin and overflowing ones above."""
+        if not 0.0 <= q <= 1.0:
+            raise ValueError("q must lie in [0, 1]")
+        if self.count == 0 or self.max_us is None:
+            return None
+        rank = max(1, math.ceil(q * self.count - 1e-9))  # the sample at the q-quantile
+        seen = self.negative
+        if seen >= rank:
+            return self.min_us
+        for index, n in enumerate(self.counts):
+            seen += n
+            if seen >= rank:
+                return min(_upper(index), self.max_us)
+        return self.max_us
+
+    def summary(self) -> dict[str, Any]:
+        """Count, mean, median, 95th and 99th percentile and maximum [us]."""
+        mean = None if self.count == 0 else self.total_us / self.count
+        return {
+            "n": self.count,
+            "mean_us": None if mean is None else round(mean, 1),
+            "p50_us": self.percentile_us(0.5),
+            "p95_us": self.percentile_us(0.95),
+            "p99_us": self.percentile_us(0.99),
+            "max_us": self.max_us,
+            "negative": self.negative,
+            "overflow": self.overflow,
+        }
+
+
+class DurationHistogram:
+    """Fixed-bin histogram of durations in integer microseconds, written by one thread.
+
+    Args:
+        name: what is measured; appears in reports.
+    """
+
+    __slots__ = ("_counts", "count", "max_us", "min_us", "name", "negative", "overflow", "total_us")
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self._counts = [0] * _BINS
+        self.count = 0
+        self.negative = 0
+        self.overflow = 0
+        self.total_us = 0
+        self.min_us: int | None = None
+        self.max_us: int | None = None
+
+    def record(self, value_us: int) -> None:
+        """Add one sample [us]. Integers only: a float duration would hide a unit error."""
+        if not isinstance(value_us, int) or isinstance(value_us, bool):
+            raise TypeError(f"{self.name}: durations are integer microseconds")
+        self.count += 1
+        self.total_us += value_us
+        if self.min_us is None or value_us < self.min_us:
+            self.min_us = value_us
+        if self.max_us is None or value_us > self.max_us:
+            self.max_us = value_us
+        if value_us < 0:
+            self.negative += 1
+            return
+        index = _index(value_us)
+        if index >= _BINS:
+            self.overflow += 1
+            return
+        self._counts[index] += 1
+
+    def snapshot(self) -> HistogramSnapshot:
+        """A copy for readers in any thread (see the module docstring)."""
+        return HistogramSnapshot(
+            name=self.name,
+            counts=tuple(self._counts),
+            count=self.count,
+            negative=self.negative,
+            overflow=self.overflow,
+            total_us=self.total_us,
+            min_us=self.min_us,
+            max_us=self.max_us,
+        )
+
+
+class TimingRecorder:
+    """The named histograms of one run.
+
+    Each histogram is created by the thread that will write it (:meth:`histogram` records the
+    creating thread as its owner); with ``enforce_ownership`` a second thread asking for the
+    same name gets a :class:`RuntimeError` instead of a shared writer. Creating histograms is
+    set-up work, done before the loops start; recording never touches the recorder.
+    """
+
+    def __init__(self, *, enforce_ownership: bool = True) -> None:
+        self._histograms: dict[str, DurationHistogram] = {}
+        self._owners: dict[str, int] = {}
+        self._enforce = enforce_ownership
+
+    def histogram(self, name: str) -> DurationHistogram:
+        """The histogram ``name``, created on first use and owned by the calling thread."""
+        caller = threading.get_ident()
+        existing = self._histograms.get(name)
+        if existing is not None:
+            if self._enforce and self._owners[name] != caller:
+                raise RuntimeError(f"timing histogram {name!r} belongs to another thread")
+            return existing
+        histogram = DurationHistogram(name)
+        self._histograms[name] = histogram
+        self._owners[name] = caller
+        return histogram
+
+    def release(self, name: str) -> None:
+        """Hand ``name`` over: the next thread to :meth:`adopt` it becomes its writer (a loop
+        that is built on one thread and run on another)."""
+        if name in self._owners:
+            self._owners[name] = _UNOWNED
+
+    def adopt(self, name: str) -> DurationHistogram:
+        """Take over ``name`` from the calling thread (created if it does not exist yet)."""
+        if name not in self._histograms:
+            return self.histogram(name)
+        caller = threading.get_ident()
+        if self._enforce and self._owners[name] not in (_UNOWNED, caller):
+            raise RuntimeError(f"timing histogram {name!r} belongs to another thread")
+        self._owners[name] = caller
+        return self._histograms[name]
+
+    @property
+    def names(self) -> tuple[str, ...]:
+        return tuple(sorted(self._histograms))
+
+    def snapshots(self) -> dict[str, HistogramSnapshot]:
+        return {name: self._histograms[name].snapshot() for name in self.names}
+
+    def report(self) -> dict[str, dict[str, Any]]:
+        """Summary per histogram, in name order (JSON-ready)."""
+        return {name: snap.summary() for name, snap in self.snapshots().items()}

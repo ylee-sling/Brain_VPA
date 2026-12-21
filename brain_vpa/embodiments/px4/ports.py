@@ -24,6 +24,7 @@ import enum
 from dataclasses import dataclass
 
 from ...contracts.buses import LatestValue
+from .clock import ClockEstimate, TimesyncEstimate
 
 __all__ = [
     "ActuatorCommand",
@@ -102,7 +103,12 @@ class Px4Telemetry:
 
 @dataclass(frozen=True, slots=True)
 class LinkStatus:
-    """Snapshot of the link for the operator, the supervisor and the logs."""
+    """Snapshot of the link for the operator, the supervisor and the logs.
+
+    ``px4_text`` is PX4's last ``STATUSTEXT`` (``"CRITICAL: Arming denied ..."``), ``clock``
+    the map of PX4's clock onto the stack's and ``timesync`` its round-trip check
+    (:mod:`~brain_vpa.embodiments.px4.clock`).
+    """
 
     state: LinkState
     reason: str
@@ -121,6 +127,9 @@ class LinkStatus:
     setpoints_sent: int = 0
     commands_forwarded: int = 0
     envelope_interventions: int = 0
+    px4_text: str = ""
+    clock: ClockEstimate | None = None
+    timesync: TimesyncEstimate | None = None
 
 
 @dataclass(frozen=True, slots=True)
