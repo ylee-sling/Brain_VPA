@@ -443,10 +443,79 @@ false pass. Missions here end at one waypoint, and success is a stay within
 0.75 m, so a gate that waits for the yaw costs no success; it costs firings, and with them the
 arrival frames that `tau` and the latent gate need.
 
+## PX4 SITL bring-up (Milestone 14, phase A)
+
+Phase A brings the adapter of Milestone 7 up against PX4. Before the NCP box ran it, the link
+flew PX4 v1.17.0 here, on two x86 cores: first PX4's own SITL build with its built-in SIH
+quadrotor (airframe 10040, no Gazebo), with `NAV_DLL_ACT 2` as the x500's Gazebo airframe
+(4001) sets it, then that x500 in Gazebo. What SIH showed is in the rows below and in the first
+table after them, what Gazebo added in the second.
+
+| # | Decision | Reason |
+|---|---|---|
+| Z1 | An arming or OFFBOARD command that PX4 answers with `TEMPORARILY_REJECTED` or `IN_PROGRESS` is "not yet". The link sends it again every `command_retry_us` (0.5 s), as a new command (confirmation 0), for up to `link.ready_timeout_us` (60 s), then fails with the time and the number of commands. `DENIED`, `UNSUPPORTED`, `FAILED` and `CANCELLED` still end the bring-up at once, and an unanswered command is still sent 11 times. | Milestone 7 retransmitted a rejected command and failed after 11 commands over 5.5 s, which a PX4 still aligning its estimator after a Gazebo start can outlast. PX4 v1.17 answers every refused arming with `TEMPORARILY_REJECTED` (`Commander.cpp`), whether a check will pass soon or never, so the timeout is also how a permanent refusal ends, with PX4's words (Z3). SIH: the first arming, 1.2 s after PX4 started, was refused ("Arming denied: Resolve system health failures first"); the next, 0.5 s later, armed. |
+| Z2 | The link's heartbeat claims a ground station (`link.heartbeat_type: gcs`, the default; `onboard_controller` is Milestone 7's). | PX4 sends `STATUSTEXT` only on a link that has received a ground station's heartbeat within 2.5 s (`streams/STATUSTEXT.hpp`, `is_gcs_connected`). With `NAV_DLL_ACT` above 0, its data-link check refuses to arm until such a heartbeat arrives (`gcs_connection_lost` starts true), and the x500's Gazebo airframe sets 2. SIH with `NAV_DLL_ACT 2`: the onboard controller's heartbeat was refused for the whole 10 s test, and the link heard nothing from PX4 (PX4's console said "Preflight Fail: No connection to the GCS"). With the ground station's heartbeat PX4 armed at once, and its messages arrived. In exchange, PX4's data-link-loss action covers this process too: after the launcher was killed, the offboard-loss failsafe started a return at once, and PX4 declared the data link lost 10.9 s later, after landing. |
+| Z3 | `STATUSTEXT` is decoded as PX4 sends it. A text gets one id (the first is 0), a longer text comes as consecutive 50-character chunks, and a text of exactly 50 characters is a single chunk with no terminator. So a chunk is logged at once, and the next chunk of the same id extends it in place. PX4's trailing tab (a text that also has an event) is dropped from the log only, since a chunk may end in a space of its text. The newest 64 are kept and written to the timing report. `LinkStatus.px4_text` is the newest warning or worse, and a reason for waiting or failing quotes up to three distinct warnings received since the command was first sent. | A `COMMAND_ACK` carries only a result code, while PX4 says why in text, the failed check first ("Preflight Fail: ...") and the refusal after it ("Arming denied: ..."), both repeated on every attempt. Waiting for a terminator would lose PX4's 50-character texts. |
+| Z4 | A clock map of PX4's time onto ours (`embodiments/px4/clock.py`): from every `ODOMETRY` stamp and its arrival, the line below all pairs that minimises their mean distance to it (Moon, Skelly and Towsley 1999), the supporting line of their lower convex hull at the mean PX4 time, over two 5 s halves of a 10 s window (`link.clock_window_us`). It gives PX4's clock rate (the real-time factor of a lockstep simulation) and the earliest arrival of a PX4 time. The distance of each pair above the line is recorded (`odometry.excess_delay_us`). A stamp that goes back more than 1 s starts the map over, and an older one is skipped. | Milestone 7 kept `ODOMETRY.time_usec` and never used it. Chunk age on PX4's clock and the real-time factor (Phase D) need the map, and a delayed packet cannot move a lower hull, while a least-squares line follows it (the test's control moves by more than 1 ms). PX4 stamps `ODOMETRY` with the estimator's sample time, on SIH's 4 ms step, so the line also holds PX4's own latency from a sample to its sending. SIH: PX4's clock ran at 0.981-0.989 of ours. One line per window cannot follow a lockstep clock that stalls under load: the excess delay had a 99th percentile of 13 ms in a capture with nothing else running and in one flight, and 76 ms in another flight with the stack on the same two cores. |
+| Z5 | Missing `ODOMETRY` samples are the shortfall against the requested interval by PX4's own stamps: the samples the span since counting began (1 s after PX4 accepted the interval) should hold, minus those received. Gaps between stamps go to `odometry.px4_gap_us`. | A gap is not a loss. Asked for 10 ms, PX4 sent stamps 8 or 16 ms apart (440 and 148 of 588 gaps), 10 ms on average, because it schedules streams on its simulation step. The first rule (a gap of at least 1.5 intervals hides samples) counted 205 and 900 missing samples in runs that lost none. The shortfall counted 0 or 1, and 3 when the test dropped 3. |
+| Z6 | `TIMESYNC`: the link answers PX4's requests and sends its own once a second. The round trips go to `timesync.rtt_us`. The *map check* is the map's arrival time of PX4's answer time minus the middle of the round trip, over the recent replies inside the map's window (minimum, median, maximum). | It checks the map independently of `ODOMETRY`. It belongs between minus one simulator step (PX4 answered late in its step) and PX4's smallest latency from a sample to its arrival. Values far below that band mean PX4's clock stalled, which is what Phase D has to know. SIH: round trips of 135-175 µs at the median. With nothing else running, the check was +1.8 ms at the median (-3.2 to +3.9 ms, over replies with round trips below 1 ms); in a loaded flight it was -5.4 ms (-61 to -0.7 ms), with the stall of Z4. |
+| Z7 | Run-time timing in fixed-bin histograms (`contracts/timing.py`): exact below 64 µs, then 32 bins per octave (a bin at most about 3 % of its value wide) up to 2^34 µs, with negative and overflow counts. Each histogram has one writer thread, which creates it (checked), so recording takes no lock and allocates nothing; readers take snapshots. The threaded runner records the lateness, period and compute of the reflex, fast and slow threads and the age of every chunk the fast loop publishes. The link records the gap between setpoints PX4 receives, the `ODOMETRY` inter-arrival and PX4-time gaps, the excess delay and the round trips. The I/O thread records its wake-up period and its work. `brain-vpa-sitl --timing-report` writes them with the clock map, the map check and PX4's messages. | D1's real-time run needs distributions, not Milestone 7's largest reflex lateness. A percentile is the upper edge of its bin, so it is never below the true value and at most a bin above it. SIH, one flight on two cores with the tiny stack: decision compute 7.2 ms at the median and 12.3 ms at the 99th percentile; chunk age 5.2 and 12.5 ms (none late at `ell_max` 45 ms); reflex lateness 0.15 and 1.5 ms; setpoint gap 10 and 50 ms (50 ms is the keep-alive outside ACTIVE). |
+| Z8 | In ACTIVE before the runtime's first command, the link hovers with its own reason ("waiting for the runtime's first command"), and if none comes it lands with "no runtime command for N s". A stall keeps "runtime commands stale" and "runtime commands lost for N s". | The launcher starts the runtime once the link is ACTIVE, so every flight began with a "stale" hover of 10-30 ms, and a fallback test could not tell it from a stall. |
+| Z9 | Bring-up tests in the launcher: `--stall-runtime-after S` (the runtime's threads stop), `--drop-telemetry S,D` (the driver discards what PX4 sends for `D` seconds), `--step-response` (a forward-velocity step sequence on a 10 ms grid instead of the stack, for `identify_delay`), and the summary's `transitions` (every change of the link's state and override, sampled every 10 ms). The operator's take-over is a mode change from PX4's console (`commander mode auto:loiter`). `scripts/sitl_sim.sh` starts, stops and reports one simulator per instance: Gazebo's server rendering headless through EGL and PX4 standalone bound to its x500 (`-s gz`), or PX4 alone with SIH (`-s sih`). Every start has its own tmux server and begins from the airframe's parameters. | Phase A's exit is every row of the fallback table observed on PX4, and the plant's delays for Proposition 4. Each test runs on the fake (CI) and ran here on PX4 (below). A tmux server that already runs would start Gazebo with the groups of an older login (without `render`), and PX4 keeps an instance's parameters between runs, so a value tried once would stay. |
+
+PX4 v1.17.0 with SIH (airframe 10040, `NAV_DLL_ACT 2`), the tiny stack, two x86 cores. Times count
+from the event each row names:
+
+| Test | What happened |
+|---|---|
+| Shadow run | connected within 0.9 s; `ODOMETRY` at 100 Hz accepted; nothing sent but heartbeats, the interval request and `TIMESYNC` |
+| Engage, hover, land | armed in offboard 1.0 s after engaging; PX4 spun up and left the ground about 1.8 s after arming ("Takeoff detected"); the climb to 1.5 m took 5-8 s more (the link's climb, 1/s capped at 0.8 m/s, followed at 0.3-0.4 m/s), so ACTIVE came 7-10 s after arming; after a land request, PX4's land mode had the vehicle "landed and disarmed" in 8-13 s (18 s once) |
+| Arming at PX4's start | one refusal (Z1), armed 0.5 s later (1.5 s after engaging) |
+| Onboard controller's heartbeat | arming refused until the 10 s timeout, no text from PX4 (Z2) |
+| Runtime stalled after 4 s | hover 0.1 s after the stall ("runtime commands stale"), land 5.0 s after it, landed 8.6 s later |
+| Runtime never starts | hover on entering ACTIVE ("waiting for the runtime's first command"), land 5.0 s later ("no runtime command for 5.00 s"), landed |
+| Telemetry lost for 0.8 s | hover after 307 ms ("telemetry stale"), forwarding again when telemetry returned |
+| Telemetry lost for 4 s | hover after 302 ms, land after 3.0 s ("telemetry lost for 3.00 s"), landed |
+| Cortex killed after 3 s | the stack went terminal (L4), the plant supervisor requested land, landed |
+| Operator: hover request, then release | hover while requested ("operator requested hover"), forwarding again on release |
+| Operator: Hold from PX4's console | PREEMPTED ("PX4 left offboard mode (now AUTO)"), streaming stopped, never re-engaged |
+| Launcher killed | PX4's offboard-loss failsafe: return at once (without RC the offboard-loss action falls back to it), landed at home; data link lost 10.9 s later |
+| Step response | `T_dead` 160 and 170 ms, `T_lag` 939 and 871 ms in two flights (residuals below 0.004); the mock's are 240 and 500 ms |
+
+PX4 never refused its land mode and never gave a hard refusal (`DENIED`, `FAILED`), so the
+offboard descent and that end of the bring-up have run on the fake only.
+
+**The x500 in Gazebo** (Gazebo Harmonic 8.16.0, PX4's default world, no cameras; the same
+stack and cores). The shadow run, engage and land, the stalled runtime, both telemetry losses,
+the killed cortex, Hold from PX4's console, the killed launcher and the step response went as
+with SIH. ACTIVE came 9-10 s after arming, and the vehicle was landed about 6 s after a land
+request. No chunk was late, at most one `ODOMETRY` sample was missing (apart from those the
+telemetry test drops), and PX4's clock ran within 0.1 % of ours. A scripted pattern through the adapter (54 s, up to 1 m/s on both axes, a
+quarter turn) then compared the pose the stack receives with Gazebo's true pose, on
+simulation time:
+
+| `EKF2_GPS_DELAY` | Flights | Estimate ahead of the vehicle | Horizontal error, 95 % | Largest |
+|---|---|---|---|---|
+| 110 ms (PX4's default) | 3 | 110, 122, 132 ms | 0.145, 0.148, 0.152 m | 0.190 m |
+| 0 | 3 | -3, -8, -1 ms | 0.067, 0.085, 0.057 m | 0.105 m |
+
+- PX4's estimator takes GPS measurements to be 110 ms old, and Gazebo's are new, so the estimate
+  is ahead by the speed times 110 ms. PX4's clock was 3.5 ms behind Gazebo's: this is not a
+  clock error.
+- The yaw estimate was 6 degrees off after a fresh start and in the first hover, 0 to 4 while
+  the vehicle moved, and about 5 again in the last hover: Gazebo simulates a declination of
+  -2.5 degrees where PX4 corrects for +3.4. That is almost half of the 13 degrees of Y3.
+- The plant, from the true velocity: `T_dead` 140-150 ms and `T_lag` 526-546 ms (the mock: 240
+  and 500 ms). From the stack's estimate: 170-180 and 593-629 ms, so `--step-response` errs on
+  the long side, which is the safe one for Proposition 4.
+
+Whether run 5 sets `EKF2_GPS_DELAY` to 0, and how the simulated compass is aligned, is decided
+on the NCP box's flights.
+
 ## Not in this release
 
 C++20 reflex tier, trained weights, measured latency, power and memory on a Jetson, Stage S1
 results, ablation results (the harness exists; A3's sleep-cycle protocol and three arms'
-switches do not). The PX4 adapter is tested against the fake PX4, not yet against a PX4 binary, and has
-no camera bridge. The `llama.cpp`, TensorRT-LLM and CLIP adapters and the Jetson sysfs sensor
-are written and tested against doubles, not against real weights or hardware.
+switches do not). The PX4 adapter has flown PX4 v1.17.0 with SIH and in Gazebo (Z1-Z9), and
+has no camera bridge. The `llama.cpp`, TensorRT-LLM and CLIP adapters and the Jetson sysfs
+sensor are written and tested against doubles, not against real weights or hardware.

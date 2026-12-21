@@ -44,6 +44,15 @@ exercises the link, the frames, the fallbacks and the timing.
    PX4's SITL MAVLink instance for offboard APIs sends to UDP port 14540 on the local
    machine, which is the adapter's default (`link.connection: udpin:0.0.0.0:14540`).
 
+   The link's heartbeat claims a ground station (`link.heartbeat_type: gcs`). PX4 sends its
+   text messages (`STATUSTEXT`) only on a link that hears a ground station, and the x500's
+   SITL airframe sets `NAV_DLL_ACT 2`, under which PX4 does not arm, and does not print "Ready
+   for takeoff", until a ground station's heartbeat arrives ("Preflight Fail: No connection to
+   the GCS" on PX4's console until then). In exchange, PX4's data-link-loss action also covers
+   this process: if it dies, PX4's offboard-loss failsafe comes first, its data-link-loss
+   action follows `COM_DL_LOSS_T` later. `onboard_controller` restores Milestone 7's heartbeat
+   (then set `NAV_DLL_ACT 0`, and expect no text from PX4).
+
 2. Shadow run first. The link connects and requests `ODOMETRY` at 100 Hz, the stack runs on
    PX4's telemetry, and nothing is streamed, switched or armed:
 
@@ -68,6 +77,64 @@ exercises the link, the frames, the fallbacks and the timing.
 
 `--calibration` and `--registry` work as for `brain-vpa-run`. Without `--checkpoint` the
 models are random: use `--tiny` and treat the flight as a test of the plumbing.
+
+### On a headless server (Milestone 14)
+
+A server without a display runs Gazebo's server alone, rendering through EGL, and PX4 in
+standalone mode. `scripts/sitl_sim.sh` starts one such simulator per instance `I`: the Gazebo
+server (`gz sim -s -r --headless-rendering`, PX4's default world unless `-w`), then PX4
+(`PX4_GZ_STANDALONE=1`, airframe 4001), which spawns the x500 as `x500_I`. Each instance has
+its own Gazebo partition (`brainvpa_I`), its own PX4 instance number (its API link sends to UDP
+`14540 + I`), a log directory and a tmux server of its own, so that Gazebo and PX4 start with
+the groups (`render`) and the environment of the shell that runs the script. PX4 starts from
+the airframe's parameters every time; `PX4_PARAM_<NAME>=<VALUE>` in the environment sets one
+for that start. `start` waits until PX4 is up ("Ready for takeoff", or with `NAV_DLL_ACT` set,
+its request for a ground station). `-s sih` runs PX4 alone with its built-in SIH quadrotor
+(airframe 10040), no Gazebo and no camera: the quickest check of the link against a real PX4.
+
+```bash
+scripts/sitl_sim.sh start -i 0              # Gazebo + PX4, waits until PX4 is up
+brain-vpa-sitl --duration 10 --tiny          # shadow run against instance 0
+scripts/sitl_sim.sh px4 -i 0 commander mode auto:loiter   # PX4's console: operator take-over
+scripts/sitl_sim.sh stop -i 0
+```
+
+Without a remote control PX4 refuses its manual modes (position, altitude), so an operator's
+take-over from the console is Hold (`auto:loiter`) or Land (`auto:land`).
+
+PX4 builds its Gazebo bridge only if gz-transport is installed when it is configured, so a
+PX4 build made before Gazebo has to be rebuilt.
+
+With PX4 v1.17's defaults, the pose PX4 reports in Gazebo differs from the true one in two ways
+that are settings, not noise (measured on a scripted flight of 54 s at up to 1 m/s):
+
+* It runs 110-130 ms ahead of the vehicle. PX4's estimator takes a GPS measurement to be
+  `EKF2_GPS_DELAY` old, 110 ms by default, and Gazebo's GPS has no delay. PX4's SIH airframes
+  set the parameter to 0, its Gazebo airframes do not. With
+  `PX4_PARAM_EKF2_GPS_DELAY=0 scripts/sitl_sim.sh start` the shift is gone, and the horizontal
+  error at the 95th percentile falls from 0.15 m to 0.06-0.09 m.
+* Its yaw is 5-6 degrees off in hover, and 0-4 while the vehicle moves, when GPS corrects it
+  in part. At the default world's coordinates Gazebo's magnetometer simulates a declination of
+  -2.5 degrees and PX4 corrects for +3.4. A yaw tolerance has to leave room for it.
+
+Bring-up tests of the launcher:
+
+* `--stall-runtime-after S` stops the runtime's threads after `S` seconds of flight; the link
+  must hover once its commands are stale and land after `safety.command_loss_land_us`;
+* `--drop-telemetry S,D` discards everything PX4 sends for `D` seconds, `S` seconds into the
+  flight; the link must hover once telemetry is stale and land if the loss outlasts
+  `safety.telemetry_loss_land_us`;
+* `--step-response steps.npz` flies a forward-velocity step sequence (20 s, about 3 m) instead
+  of the stack and writes the command/response log for `brain-vpa-calibrate --delay-log`; the
+  fitted `T_dead` and `T_lag` (Proposition 4) are in the summary;
+* `--timing-report timing.json` writes the run's timing (below);
+* the summary lists every change of the link's state and override with its time
+  (`transitions`); `--transitions-log t.jsonl` writes them as they happen, so a script can
+  wait for ACTIVE.
+
+Against PX4 v1.17.0 with SIH (`docs/DECISIONS.md`, Z1-Z9), on two x86 cores: PX4 armed 1 s
+after `engage()`, spun up and left the ground about 1.8 s after arming, and reached ACTIVE at
+1.5 m 7-10 s after arming; a land request had it landed and disarmed in 8-13 s.
 
 Waypoints and obstacle centres are in the stack's world frame: ENU metres relative to PX4's
 EKF origin (x east, y north, z up). With `perception.source: known_map` the views and the
@@ -96,16 +163,17 @@ velocity, yaw rate (ENU sign), attitude quaternion of FLU in ENU, altitude.
 |---|---|
 | no autopilot heartbeat | WAITING; nothing sent but its own heartbeat |
 | heartbeat, not engaged | CONNECTED; requests `ODOMETRY` at 100 Hz; streams nothing |
-| `engage()` | hold setpoints for 1 s, OFFBOARD, arm (each retried every 0.5 s, 10 times), offboard climb, ACTIVE |
+| `engage()` | hold setpoints for 1 s, OFFBOARD, arm (an unanswered command is retried every 0.5 s, 10 times; one PX4 answers with `TEMPORARILY_REJECTED`, as when arming before its estimator is ready, is repeated every 0.5 s for up to 60 s), offboard climb, ACTIVE |
 | ACTIVE | one setpoint per runtime command (the cross-faded reference, sample for sample); keep-alive after 50 ms of silence |
+| ACTIVE, no runtime command yet | HOVER ("waiting for the runtime's first command"): the runtime starts once the link is ACTIVE |
 | runtime command older than 100 ms | HOVER: zero velocity, faded in over 10 ms (`w`) |
 | pose telemetry older than 300 ms | HOVER |
-| commands stale 5 s, or telemetry stale 3 s | LAND |
+| commands stale 5 s (or none since ACTIVE for 5 s), or telemetry stale 3 s | LAND |
 | stack terminal (L4) for 10 s | the plant supervisor requests LAND |
 | operator | `request_fallback(HOVER / LAND / NONE)` |
 | LAND | PX4 land mode (`MAV_CMD_NAV_LAND`); if refused, offboard descent at 0.5 m/s and disarm on the ground |
 | PX4 leaves OFFBOARD or disarms on its own | PREEMPTED: stop streaming, never re-engage |
-| OFFBOARD or arming refused | FAILED: stop streaming |
+| OFFBOARD or arming refused (`DENIED`, `FAILED`, ...) or still rejected after 60 s | FAILED: stop streaming; the reason quotes PX4's warnings since the first attempt (`STATUSTEXT`, up to three) |
 
 The platform envelope applied after the shield only reduces motion: one scale factor for all
 speeds (3 m/s horizontal, 1 m/s vertical), a yaw-rate clip (1.5 rad/s), an altitude band
@@ -132,14 +200,32 @@ Measured on the development machine (x86, Python 3.11; not a Jetson):
 | I/O thread total at 100 Hz telemetry and 100 Hz commands | about 2 % of one core |
 
 A command reaches the socket at most one poll period (1 ms) after the reflex tick wrote it.
-All of this runs in CPython threads: the I/O thread holds the interpreter lock for well under
-a millisecond at a time, but the fast thread's model inference and the garbage collector can
-delay the reflex thread by more (the stack reports `max_reflex_lateness_us`). Hard real time is
-the job of the C++20 reflex tier of Stage S1.
+
+`--timing-report` measures a run instead of a benchmark. Every thread records into fixed-bin
+histograms of its own (exact below 64 us, then 32 bins per octave; no lock, no allocation):
+lateness, period and compute time of the reflex, fast and slow threads, the age of every
+chunk the fast loop publishes (`ell_max` decides which are late), the time between two
+setpoints PX4 receives, the I/O thread's wake-up period and work, and `ODOMETRY`'s
+inter-arrival, the gaps between its stamps on PX4's clock, and the samples short of the
+requested interval. The link also maps PX4's clock onto the stack's: from the `ODOMETRY`
+stamps it fits the minimum-delay line under every (PX4 time, arrival) pair, which gives PX4's
+clock rate (the real-time factor of a lockstep simulation) and the earliest arrival of a PX4
+time, and which delayed packets cannot move. `TIMESYNC` round trips (one a second; PX4's own
+requests are answered) check the map: PX4's answer time, placed by the map, should arrive no
+earlier than one simulator step before the middle of the round trip.
+
+PX4 in SITL advances its clock in simulator steps (4 ms under SIH and under Gazebo's default
+250 Hz physics) and stamps `ODOMETRY` with the estimator's sample time, so stamps requested
+every 10 ms come 8 or 16 ms apart (10 ms on average), and the line also holds PX4's own latency
+from a sample to its sending. A lockstep clock stalls when the host is busy, which one line
+per 10 s window cannot follow: on two cores shared with the stack, the excess delay above the
+line reached 76 ms at its 99th percentile, and the map check went down to -61 ms.
 
 ## Limits of this release
 
-* Tested against the fake PX4 (virtual time and loopback UDP), not yet against a PX4 binary.
+* Flown against PX4 v1.17.0, with SIH and with the x500 in Gazebo Harmonic, and tested against
+  the fake PX4 (virtual time and loopback UDP). The offboard descent after a refused land mode
+  and a hard refusal (`DENIED`, `FAILED`) have run on the fake only: PX4 gave neither.
 * No camera bridge: `known_map` perception only.
 * The SITL launcher runs the mock planner in a worker process; the token budget of an LLM
   planner is not yet forwarded to the worker.

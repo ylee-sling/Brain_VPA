@@ -8,7 +8,8 @@ wired. Design choices that the paper leaves open are listed in `DECISIONS.md`.
 
 ```
 brain_vpa/
-  contracts/            L0  clock.py, packets.py, buses.py, world.py, rules.py   (NumPy only)
+  contracts/            L0  clock.py, packets.py, buses.py, world.py, rules.py, timing.py
+                            (NumPy only; timing.py: run-time histograms, one writer each)
   numerics.py           L1  k-NN score, small geometry helpers
   threads.py            L1  thread pools: one BLAS thread in k-NN queries, worker plans
   platform/             L1  traffic.py (Eq. 1, Prop. 1), jetson.py (profiles, memory plans),
@@ -16,7 +17,8 @@ brain_vpa/
   embodiments/          L1  quadrotor.py (state layout, goal features, mock plant), rendering.py
     px4/                    adapter.py (PX4SITLPlantAdapter), link.py (offboard state machine),
                             mavlink.py (typed codec), frames.py, ports.py, perception.py,
-                            supervisor.py, fake.py (fake PX4, lockstep loopback)
+                            supervisor.py, clock.py (PX4's clock on ours, TIMESYNC),
+                            fake.py (fake PX4, lockstep loopback)
   cortex/               L2  planner.py, prompt.py, backends.py, text.py, worker.py
   basal_ganglia/        L2  selector.py, milestone_fsm.py, escalation.py
   association/          L2  callosum.py, projectors.py, composer.py
@@ -52,7 +54,8 @@ brain_vpa/
 configs/                    quadrotor_px4_sitl.yaml, sitl_px4.yaml, train_stage1.yaml,
                             train_pdown.yaml, train_stage2.yaml, consolidation.yaml,
                             dagger.yaml, eval_ablations.yaml
-scripts/                    run_px4_sitl.py, pilot.sh (the one-day GPU pilot)
+scripts/                    run_px4_sitl.py, sitl_sim.sh (one PX4 simulator: Gazebo or SIH),
+                            pilot.sh (the one-day GPU pilot)
 tests/                      one file per milestone, test_px4_adapter.py
 ```
 
@@ -89,7 +92,7 @@ party.
 | Cortex worker | own process | `cortex/worker.py` | the planner and the text encoder |
 | Consolidation | offline, docked | `hippocampus/swr/daemon.py` | registry versions |
 | Slow thread (threaded runs) | `T_d`, governor every `T_g` | `runtime/lockstep.py` (`ThreadedRunner`) | the governor's outputs above; plant supervisor (`supervisor_fallback`) |
-| PX4 link (I/O thread) | 1 ms poll and every datagram | `drivers/mavlink_udp.py`, `embodiments/px4/link.py` | the MAVLink socket; PX4 telemetry and link status mailboxes |
+| PX4 link (I/O thread) | 1 ms poll and every datagram | `drivers/mavlink_udp.py`, `embodiments/px4/link.py` | the MAVLink socket; PX4 telemetry and link status mailboxes; the clock map of PX4's time and the link's timing histograms |
 | Operator | main thread | `app/run_px4_sitl.py` | `engage` and the operator's fallback request |
 
 Every cross-tier value travels through a `LatestValue` mailbox or a bounded `SpscRing`; neither

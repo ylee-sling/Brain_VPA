@@ -42,6 +42,11 @@ Gate labels (P1-P10, L1, C1, V1-V5) follow the paper and its verification script
 
 Total: 448 tests (four of them check that the YAML files state the defaults), strict `mypy` on 121 source files, `ruff` clean, readiness report 12/12.
 
+In progress, M14 Gazebo and PX4 SITL in the loop: phase 0 (milestones as poses, the
+per-flight UNCERTAINTY sustain by default; `docs/DECISIONS.md` Y1-Y6, 14 tests) and phase A
+(PX4 bring-up, PX4's clock and run-time timing, flown against PX4 v1.17.0 with SIH and in
+Gazebo; Z1-Z9, 17 tests). With them: 479 tests, strict `mypy` on 123 source files.
+
 ## Next: from pre-training to Stage S1
 
 0. **Run 4: the M13 pilot** (`scripts/pilot.sh` in a new `WORK_DIR`: renderer-2 data from
@@ -79,9 +84,9 @@ Total: 448 tests (four of them check that the YAML files state the defaults), st
    from frozen latents) before choosing between objective and representation remedies.
 5. **Calibration** on held-out data of the target domain: conformal `tau`, dispersion
    thresholds, k-NN banks, plant delays, latency profile per power mode.
-6. **PX4 SITL in the loop**: run the adapter (M7) against a PX4 SITL binary
-   (`docs/PX4_SITL.md`), add a Gazebo or ROS 2 camera bridge for `perception.source:
-   external`, and build a `MissionSuite` on it for the promotion gate.
+6. **PX4 SITL in the loop** (Milestone 14): the adapter has flown PX4 v1.17.0 with SIH and in
+   Gazebo (`docs/PX4_SITL.md`, Z1-Z9); next the same flights on the NCP box, a Gazebo camera
+   bridge for `perception.source: external`, and a `MissionSuite` on it for the promotion gate.
 7. **Measurements on the boards**: sustained DRAM bandwidth per power mode, resident memory
    with the quantised planner loaded, decision latency and age, power and junction temperature.
    These replace the planning values in `platform/jetson.py` and `hypothalamus/profiles.py`.
