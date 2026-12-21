@@ -228,10 +228,14 @@ brain-vpa-eval --out runs/eval --arms A2.none,A2.shield,A2.attenuation,A2.both \
 brain-vpa-eval --out runs/eval-s0 --tiny --policy expert --gate geometric --episodes 10   # S0 dry run
 ```
 
-The milestone gate is chosen with `--gate`: `geometric` (the waypoint within 0.5 m, for random
+The milestone gate is chosen with `--gate`: `geometric` (the pose test: the waypoint within
+0.5 m along both body axes and its yaw within `--gate-yaw-deg` of the vehicle's, for random
 weights; `--bootstrap`), `latent` (`||z_t - z_g|| < tau` with the calibrated `tau`;
 `--no-bootstrap`) or `combined` (both terms of Eq. 28: `tau` and the waypoint within
-`--combined-radius-m`, 1 m by default). Goal latents come from `P_down` (`--goal projected`, the
+`--combined-radius-m`, 1 m by default, with the same yaw test). Milestones are poses (Milestone
+14): a waypoint's yaw is the bearing of the leg that approaches it, `--gate-yaw-deg off` drops
+the yaw test, and reports count the segments with a pose arrival and the delay from entering
+the radius to the gate's firing. Goal latents come from `P_down` (`--goal projected`, the
 system); `--goal-support retrieval` replaces a projected goal outside the calibrated latent
 support by the nearest stored latent (G1), and the report gives the fallback rate. `--goal
 oracle` uses the encoded view at each milestone's waypoint, rendered by the simulator: a
@@ -324,13 +328,15 @@ brain-vpa-train-stage2 --config configs/train_stage2.yaml \
 #   at least 38 for --ood-eps 0.05): conformal gate threshold on replayed episodes (Lemma 1),
 #   dispersion thresholds, k-NN banks, the support scale of P_down's goals (split conformal
 #   against a bank of other episodes, --support-eps: the fallback rate), the NOVEL scale
-#   (--ood-eps), plant delays T_dead and T_lag from a logged step response, latency profile
+#   (--ood-eps), plant delays T_dead and T_lag from a logged step response, latency profile;
+#   writes the per-flight UNCERTAINTY sustain, clamped to 5-25 decisions
+#   (--no-apply-uncertainty-sustain reports it only)
 brain-vpa-calibrate --checkpoint runs/stage2/best.pt --data /data/brain_vpa/cal \
     --out runs/calibration --delay-log logs/step_response.npz --profile-latency 200
 # On 50 held-out flights (gate recording only, geometric milestone gate): theta_0 of the
 #   LC-NE gate (Eq. 27), tau of the latent gate on the run-time goal route (Lemma 1: decisions
 #   farther than 1 m from their waypoint, --tau-eps; reports the certified false-pass level
-#   and the arrival power within 0.5 m) and kappa_stale (Eq. 37, --stale-alpha); writes
+#   and the arrival power at the pose test) and kappa_stale (Eq. 37, --stale-alpha); writes
 #   lcne.theta0, fast.gate_threshold and bus.kappa_stale into runs/calibration
 brain-vpa-calibrate-wake --checkpoint runs/stage2/best.pt --calibration runs/calibration \
     --flights 50 --workers 8 --goal-support retrieval
@@ -376,8 +382,9 @@ Covariance-term variants for Stage 1 are selected with `vicreg.mode` in the YAML
 One-day pilot on a GPU box (`scripts/pilot.sh`): DAgger round 0 and round 1, each collected,
 trained (Stage 1, `P_down`, Stage 2), calibrated (2 x 50 held-out episodes, then `theta_0`,
 `tau` and `kappa_stale` on 50 held-out flights, also on the oracle goal route) and evaluated on
-50 paired test worlds with the geometric, latent and combined milestone gates (the geometric
-one also with the per-flight UNCERTAINTY sustain) and every CPU as an evaluation worker.
+50 paired test worlds with the geometric, latent and combined milestone gates (the latent,
+combined and oracle gates also with the expert driving; the geometric one also at the stack's
+UNCERTAINTY sustain of 5, the control arm) and every CPU as an evaluation worker.
 Settings are
 environment variables at the top of the script; it copies itself to `$WORK_DIR/pilot.sh`
 before it pulls the repository, resumes after an interruption, and logs every step's wall time:

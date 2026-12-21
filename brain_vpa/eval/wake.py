@@ -32,8 +32,12 @@ The same flights calibrate two more thresholds (Milestone 13):
   physical tolerance ball; ``tau`` is the ``k``-th smallest of their ``n`` distances with
   ``k = floor(eps (n + 1))``, so a new exchangeable such decision passes the latent term with
   probability at most ``k / (n + 1) <= eps`` (the certified false-pass level, per decision).
-  The arrival power is the share of decisions within ``arrival_m`` of the waypoint whose
-  distance is below ``tau``: how often the latent term holds where the milestone is reached.
+  The arrival power is the share of decisions at arrival whose distance is below ``tau``: how
+  often the latent term holds where the milestone is reached. Arrival is the pose test since
+  Milestone 14 (the geometric gate's precondition: the waypoint within ``arrival_m`` along
+  both horizontal body axes and its yaw within the yaw tolerance), so that a goal view
+  rendered at the waypoint's yaw is compared with views that face it; the tolerance ball of the
+  false passes stays a distance.
   The geometric gate of the flights moves the pointer, so ``tau`` does not shape its own data.
   A flight asks the gate hundreds of times per milestone, and the gate fires after ``n_dw``
   consecutive passes, so a per-decision level says little about a milestone: the same order
@@ -71,6 +75,7 @@ from ..basal_ganglia.milestone_fsm import conformal_threshold
 from ..config import StackConfig
 from ..embodiments.rendering import RENDERER_VERSION
 from ..training.calibrate import conformal_minimum
+from .registry import ARRIVAL_M
 from .runner import EvalConfig, run_paired
 
 __all__ = [
@@ -101,8 +106,6 @@ DEFAULT_SEED_BASE = 600_000
 DEFAULT_FLIGHTS = 50
 #: Physical tolerance ball of Lemma 1 [m]: farther from the waypoint, a milestone must not pass.
 TOLERANCE_M = 1.0
-#: Arrival radius [m] (the geometric gate's): this close, the milestone should pass.
-ARRIVAL_M = 0.5
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -121,11 +124,13 @@ class GateCalibration:
             debounced false pass; tau_segment: that threshold.
         decision_pass_rate: share of decisions outside the ball below ``tau``.
         tolerance_m, arrival_m: radii of the ball and of arrival [m].
-        arrivals, arrival_power: decisions within ``arrival_m`` and the share of them whose
-            distance is below ``tau``.
+        arrival_yaw_rad: yaw tolerance of the pose test that defines arrival [rad] (``None``:
+            arrival is ``offsets <= arrival_m``, the definition before Milestone 14).
+        arrivals, arrival_power: decisions at arrival and the share of them whose distance is
+            below ``tau``.
         arrival_segments, segment_arrival_power: segments with ``n_dw`` consecutive decisions
-            ending within ``arrival_m``, and the share of them in which the debounced latent
-            term holds there.
+            ending at an arrival, and the share of them in which the debounced latent term
+            holds there.
         route: the goal route the flights composed (``projected`` or ``oracle``).
         tau_before: the threshold the calibration directory held before (filled in by
             :func:`write_wake_calibration`).
@@ -155,6 +160,7 @@ class GateCalibration:
     decision_pass_rate: float = math.nan
     arrival_segments: int = 0
     segment_arrival_power: float = math.nan
+    arrival_yaw_rad: float | None = None
 
     def summary(self) -> dict[str, Any]:
         """The ``gate`` block of ``summary.json`` (``None`` for undefined values)."""
@@ -173,6 +179,9 @@ class GateCalibration:
             "decision_pass_rate": _finite(self.decision_pass_rate),
             "tolerance_m": self.tolerance_m,
             "arrival_m": self.arrival_m,
+            "arrival_yaw_deg": (
+                None if self.arrival_yaw_rad is None else math.degrees(self.arrival_yaw_rad)
+            ),
             "decisions_at_arrival": self.arrivals,
             "arrival_power": _finite(self.arrival_power),
             "arrival_segments": self.arrival_segments,
@@ -229,9 +238,16 @@ def gate_threshold(
     arrival_m: float = ARRIVAL_M,
     route: str = "projected",
     tau_before: float | None = None,
+    arrived: npt.ArrayLike | None = None,
+    arrival_yaw_rad: float | None = None,
 ) -> GateCalibration:
     """``tau`` from per-decision latent distances ``scores``, horizontal distances to the
     waypoint ``offsets`` [m] and milestone ``segments`` (module docstring).
+
+    ``arrived`` marks the decisions at arrival, the pose test with radius ``arrival_m`` and yaw
+    tolerance ``arrival_yaw_rad`` (:func:`~brain_vpa.eval.missions.pose_test`, recorded per
+    flight as ``EpisodeMetrics.goal_arrived``); without it, arrival is ``offsets <=
+    arrival_m``. It sets only the arrival power: ``tau`` comes from the draws outside the ball.
 
     Two split-conformal certificates at level ``eps``, both over draws outside the tolerance
     ball: per decision (Lemma 1: the ``k``-th smallest distance, ``k = floor(eps (n + 1))``)
@@ -252,9 +268,16 @@ def gate_threshold(
     )
     if segment.shape != score.shape:
         raise ValueError("one segment per latent distance")
+    at_arrival = (
+        offset <= arrival_m if arrived is None else np.asarray(arrived, dtype=np.bool_).reshape(-1)
+    )
+    if at_arrival.shape != score.shape:
+        raise ValueError("one arrival flag per latent distance")
+    if arrived is not None and bool(np.any(at_arrival & (offset > tolerance_m))):
+        raise ValueError("a decision at arrival lies outside the tolerance ball")
     debounce = 1 if segments is None else n_dw
     outside = np.sort(score[offset > tolerance_m])
-    arrival = score[offset <= arrival_m]
+    arrival = score[at_arrival]
     n = int(outside.shape[0])
     k = math.floor(eps * (n + 1) + 1e-12)
     warnings: list[str] = []
@@ -293,7 +316,7 @@ def gate_threshold(
     # The gate holds strictly below tau (M1), as Lemma 1 assumes.
     power = float(np.mean(arrival < tau)) if tau is not None and arrival.size else math.nan
     reached = (
-        debounced_minima(score, offset <= arrival_m, segment, debounce)
+        debounced_minima(score, at_arrival, segment, debounce)
         if segments is not None
         else np.zeros(0, dtype=np.float64)
     )
@@ -330,6 +353,7 @@ def gate_threshold(
         decision_pass_rate=float(np.mean(outside < tau)) if tau is not None and n else math.nan,
         arrival_segments=int(reached.shape[0]),
         segment_arrival_power=segment_power,
+        arrival_yaw_rad=None if arrived is None else arrival_yaw_rad,
     )
 
 
@@ -624,6 +648,12 @@ def calibrate_wake(
             tolerance_m=tolerance_m,
             arrival_m=arrival_m,
             route=str(dict(cfg.runtime).get("goal", "projected")),
+            arrived=(
+                np.concatenate([e.goal_arrived for e in episodes])
+                if arrival_m == ARRIVAL_M
+                else None
+            ),
+            arrival_yaw_rad=cfg.base_runtime().precondition_yaw_rad,
         )
     stale = None
     if stale_alpha is not None:

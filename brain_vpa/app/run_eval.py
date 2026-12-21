@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import math
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -42,7 +43,7 @@ from typing import Any
 from ..config import StackConfig, from_mapping, load_yaml
 from ..embodiments.rendering import LEGACY_RENDERER, RENDERER_VERSION, RENDERERS
 from ..eval.dagger import BOOTSTRAP_RUNTIME, BOOTSTRAP_STACK
-from ..eval.registry import ARMS, FAMILIES
+from ..eval.registry import ARMS, FAMILIES, POSE_YAW_RAD
 from ..eval.report import write_report
 from ..eval.runner import EvalConfig, run_paired
 from ..models import TINY_MODEL, ModelConfig
@@ -129,9 +130,9 @@ def add_goal_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--gate",
         choices=GATES,
-        help="milestone gate: geometric (waypoint within 0.5 m; = --bootstrap), latent "
-        "(calibrated tau; = --no-bootstrap) or combined (tau and the waypoint within "
-        "--combined-radius-m)",
+        help="milestone gate: geometric (the pose test: the waypoint within 0.5 m and its yaw "
+        "within --gate-yaw-deg; = --bootstrap), latent (calibrated tau; = --no-bootstrap) or "
+        "combined (tau and the waypoint within --combined-radius-m and --gate-yaw-deg)",
     )
     parser.add_argument(
         "--combined-radius-m",
@@ -140,6 +141,14 @@ def add_goal_arguments(parser: argparse.ArgumentParser) -> None:
         metavar="M",
         help="radius of the geometric term of the combined gate (default 1.0 m, the tolerance "
         "ball of tau's calibration)",
+    )
+    parser.add_argument(
+        "--gate-yaw-deg",
+        metavar="DEG|off",
+        help="yaw tolerance of the pose test (Milestone 14): the waypoint's yaw within DEG of "
+        "the vehicle's in the geometric and combined gates' precondition, in tau's arrival set "
+        "and in the reports' arrivals (default "
+        f"{math.degrees(POSE_YAW_RAD):g}); 'off' tests position only, as before",
     )
     parser.add_argument(
         "--goal",
@@ -173,9 +182,25 @@ def add_uncertainty_sustain_argument(parser: argparse.ArgumentParser) -> None:
         "--uncertainty-sustain",
         metavar="N|calibrated",
         help="decisions sigma_bar must stay at or above sigma_crit to raise UNCERTAINTY "
-        "(fast.sustain): a number, or 'calibrated' for the per-flight sustain that "
-        "brain-vpa-calibrate reported for --calibration (Milestone 13 A/B)",
+        "(fast.sustain), overriding the calibration: a number (5, the stack's own, is the "
+        "control arm of Milestone 14), or 'calibrated' for the per-flight sustain that "
+        "brain-vpa-calibrate reported for --calibration, clamped to [5, 25] (since Milestone "
+        "14 calibration.yaml carries it already unless it was calibrated with "
+        "--no-apply-uncertainty-sustain)",
     )
+
+
+def gate_yaw(value: str) -> float | None:
+    """Resolve ``--gate-yaw-deg``: a tolerance in ``(0, 180]`` degrees, in radians, or ``off``."""
+    if value == "off":
+        return None
+    try:
+        degrees = float(value)
+    except ValueError:
+        raise SystemExit(f"--gate-yaw-deg: expected degrees or 'off', got {value!r}") from None
+    if not 0.0 < degrees <= 180.0:
+        raise SystemExit("--gate-yaw-deg must lie in (0, 180] degrees, or be 'off'")
+    return math.radians(degrees)
 
 
 def uncertainty_sustain(value: str, calibration: Path | None) -> int:
@@ -245,6 +270,8 @@ def apply_shared_options(cfg: EvalConfig, args: argparse.Namespace) -> EvalConfi
             if not args.combined_radius_m > 0.0:
                 raise SystemExit("--combined-radius-m must be positive")
             runtime.update(preconditions=True, precondition_radius_m=args.combined_radius_m)
+    if getattr(args, "gate_yaw_deg", None) is not None:
+        runtime["precondition_yaw_rad"] = gate_yaw(args.gate_yaw_deg)
     if getattr(args, "goal", None) is not None:
         runtime["goal"] = args.goal
     if getattr(args, "goal_support", None) is not None:

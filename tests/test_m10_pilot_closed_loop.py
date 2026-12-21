@@ -351,7 +351,10 @@ def test_non_positive_tau_is_left_out_with_a_warning(
     models = SubcorticalModels(spec, tiny_cfg).eval()
     flat = EpisodeSet(_episodes(spec, constant_views=True), spec, nu=tiny_cfg.nu)
     result = calibrate.calibrate_from_episodes(models, flat)
-    assert "fast" not in result.overrides and "attenuation" in result.overrides
+    # (The fast block may still carry the per-flight UNCERTAINTY sustain, written by default
+    # since Milestone 14; tau is what is left out.)
+    assert "gate_threshold" not in result.overrides.get("fast", {})
+    assert "attenuation" in result.overrides
     # (A few episodes also draw M11's warning that they cannot certify the NOVEL level.)
     taus = [w for w in result.warnings if "tau" in w]
     assert len(taus) == 1 and "tau = 0" in taus[0]
@@ -369,7 +372,7 @@ def test_non_positive_tau_is_left_out_with_a_warning(
     assert calibrate.main(["--data", str(data_dir), "--tiny", "--out", str(out)]) == 0
     assert "warning: conformal gate threshold tau = 0" in capsys.readouterr().err
     summary = json.loads((out / "summary.json").read_text())
-    assert summary["warnings"] and "fast" not in summary["thresholds"]
+    assert summary["warnings"] and "gate_threshold" not in summary["thresholds"].get("fast", {})
     applied = load_calibration(out)
     assert "gate_threshold" not in applied.overrides.get("fast", {})
 

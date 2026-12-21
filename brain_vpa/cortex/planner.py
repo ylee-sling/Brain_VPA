@@ -12,6 +12,12 @@ the way to the current milestone blocked, inserts a detour towards the freest se
 by the shield (A3). An interrupt on a clear path (a novel view, uncertain dispersion) gets the
 remaining plan back. It can also draft the recovery rule a real planner would propose, so
 that consolidation has something to verify.
+
+Its milestones are poses that match how the vehicle arrives (Milestone 14): each waypoint's
+yaw is the bearing of the leg that approaches it, from the snapshot pose or from the
+milestone before it, and a sidestep's yaw is the heading of its own leg. A vehicle that faces
+its direction of travel then arrives facing the waypoint's yaw, so the goal view, the gate's
+yaw test and ``P_down``'s target agree.
 """
 
 from __future__ import annotations
@@ -24,6 +30,7 @@ import numpy as np
 
 from ..contracts.packets import AllostaticEnvelope, InterruptCause, SymbolicPrecondition
 from ..contracts.rules import Guard, MilestoneSpec, PlanRequest, PlanResponse, RuleDraft
+from ..contracts.world import Pose, leg_bearing
 
 __all__ = ["SIDESTEP", "MockCortex", "PlanError", "Planner"]
 
@@ -63,6 +70,12 @@ class MockCortex:
             milestone blocked (:meth:`path_blocked`); ``"always"`` sidesteps on every
             BLOCKED, DWELL, UNCERTAINTY or NOVEL interrupt, the behaviour before Milestone 11
             (tests of rule drafting use it to get a draft from a stall no obstacle causes).
+        pose_yaw: milestones as poses (Milestone 14, :meth:`aimed`); ``False`` keeps the given
+            waypoints' yaw and gives a sidestep the vehicle's yaw, as before.
+        reaim_min_leg_m: a waypoint closer than this to the point before it in the plan keeps
+            its yaw [m]: that close, the bearing follows the vehicle's position, not the route,
+            and a vehicle that faces its travel has already begun to turn to the waypoint's yaw
+            (the expert does so within 2 m, ``ExpertConfig.face_travel_m``).
     """
 
     def __init__(
@@ -80,9 +93,15 @@ class MockCortex:
         min_free_index: int = 0,
         min_free_range_m: float = 1.0,
         sidestep: str = "blocked",
+        pose_yaw: bool = True,
+        reaim_min_leg_m: float = 1.0,
     ) -> None:
         if not waypoints:
             raise ValueError("the mission needs at least one waypoint")
+        if not math.isfinite(reaim_min_leg_m) or reaim_min_leg_m < 0.0:
+            raise ValueError("reaim_min_leg_m must be finite and >= 0")
+        self._pose_yaw = bool(pose_yaw)
+        self._reaim_min_leg_m = float(reaim_min_leg_m)
         if not math.isfinite(min_free_range_m) or min_free_range_m < 0.0:
             raise ValueError("min_free_range_m must be finite and >= 0")
         if sidestep not in ("blocked", "always"):
@@ -151,7 +170,31 @@ class MockCortex:
         heading = pose.yaw_rad + float(centers[best])
         x = float(pose.position_m[0]) + leg * math.cos(heading)
         y = float(pose.position_m[1]) + leg * math.sin(heading)
-        return (SIDESTEP, (x, y, float(pose.position_m[2]), pose.yaw_rad))
+        # A sidestep is flown along its leg: as a pose, it faces the leg's heading.
+        yaw = (heading + math.pi) % (2.0 * math.pi) - math.pi if self._pose_yaw else pose.yaw_rad
+        return (SIDESTEP, (x, y, float(pose.position_m[2]), yaw))
+
+    def aimed(
+        self, plan: Sequence[tuple[str, Sequence[float]]], pose: Pose | None
+    ) -> list[tuple[str, tuple[float, ...]]]:
+        """``plan`` with milestones as poses (Milestone 14): each waypoint's yaw becomes the
+        bearing of the leg that approaches it, from the snapshot ``pose`` for the first
+        milestone and from the milestone before it for the others. A leg shorter than
+        ``reaim_min_leg_m`` keeps the waypoint's yaw, and so does the first milestone without a
+        pose; a sidestep keeps the heading of its own leg (:meth:`_detour`)."""
+        previous: tuple[float, float] | None = None
+        if pose is not None:
+            previous = (float(pose.position_m[0]), float(pose.position_m[1]))
+        out: list[tuple[str, tuple[float, ...]]] = []
+        for text, waypoint in plan:
+            w = tuple(float(v) for v in waypoint)
+            yaw = w[3]
+            if text != SIDESTEP and previous is not None:
+                bearing = leg_bearing(previous, w[:2], min_length_m=self._reaim_min_leg_m)
+                yaw = yaw if bearing is None else bearing
+            out.append((text, (w[0], w[1], w[2], yaw)))
+            previous = (w[0], w[1])
+        return out
 
     def _draft_rule(self, request: PlanRequest) -> RuleDraft | None:
         interrupt = request.interrupt
@@ -209,6 +252,8 @@ class MockCortex:
                 rule = self._draft_rule(request)
             else:
                 self._plan = list(remaining)
+        if self._pose_yaw:
+            self._plan = self.aimed(self._plan, request.pose)
         milestones = tuple(
             MilestoneSpec(description=text, waypoint=wp, dwell_timeout_us=self._dwell_us)
             for text, wp in self._plan

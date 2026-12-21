@@ -224,23 +224,24 @@ def test_uncertainty_sustain_is_a_split_conformal_order_statistic() -> None:
         calibrate_uncertainty_sustain(held_out, 1.0, sustain=0)
 
 
-def test_calibration_reports_the_sustain_and_applies_it_only_on_request(
+def test_calibration_reports_the_sustain_and_applies_it_unless_opted_out(
     spec: InterfaceSpec, tiny_cfg: ModelConfig
 ) -> None:
+    # Milestone 14 made applying the default; opting out reports it only (the control arm).
     torch.manual_seed(0)
     models = SubcorticalModels(spec, tiny_cfg).eval()
     data = EpisodeSet(synthetic_episodes(spec, n_episodes=6, length=40, seed=3), spec, nu=5)
-    reported = calibrate_from_episodes(models, data, ood_bank_frames=64)
+    reported = calibrate_from_episodes(
+        models, data, ood_bank_frames=64, apply_uncertainty_sustain=False
+    )
     assert reported.uncertainty is not None and not reported.uncertainty_applied
     assert "sustain" not in reported.overrides.get("fast", {})
     block = reported.uncertainty.summary(applied=False)
     assert block["episodes"] == 6 and block["conformal_sustain"] >= 1 and not block["applied"]
     assert block["sigma_crit"] == reported.overrides["attenuation"]["sigma_crit"]
-    applied = calibrate_from_episodes(
-        models, data, ood_bank_frames=64, apply_uncertainty_sustain=True
-    )
-    assert applied.uncertainty_applied
-    assert applied.overrides["fast"]["sustain"] == applied.uncertainty.conformal_sustain  # type: ignore[union-attr]
+    applied = calibrate_from_episodes(models, data, ood_bank_frames=64)
+    assert applied.uncertainty is not None and applied.uncertainty_applied
+    assert applied.overrides["fast"]["sustain"] == applied.uncertainty.clamped_sustain
 
 
 def test_eval_option_resolves_the_calibrated_sustain(tmp_path: Path) -> None:

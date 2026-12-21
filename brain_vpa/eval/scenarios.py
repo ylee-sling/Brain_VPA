@@ -7,6 +7,11 @@ same world, start and waypoints (Section 4.1). The worlds follow :class:`Lockste
 cylinders scattered beside the straight line to the goal and, with probability
 ``p_blocker``, one cylinder on that line, so that the mission needs a recovery.
 Development and test worlds come from disjoint seed ranges.
+
+Milestones are poses (Milestone 14): a waypoint's yaw is the bearing of the leg that
+approaches it, from the start or from the previous waypoint, the heading a vehicle that flies
+the route arrives with. The default worlds have one waypoint straight ahead, whose yaw stays
+0, so they are the worlds of Milestone 13 bit for bit.
 """
 
 from __future__ import annotations
@@ -17,6 +22,7 @@ from typing import Any
 import numpy as np
 import numpy.typing as npt
 
+from ..contracts.world import leg_bearing
 from ..embodiments.rendering import RENDERER_VERSION, RENDERERS
 
 __all__ = ["Scenario", "ScenarioConfig", "episode_seed", "make_scenario", "scenario_seeds"]
@@ -86,7 +92,8 @@ class Scenario:
         seed: the seed it was generated from.
         obstacles_xy: cylinder centres in the odometry frame, shape ``(n, 2)`` [m].
         obstacle_radius_m: cylinder radius [m].
-        waypoints: ``(x, y, z, yaw)`` in the odometry frame [m, m, m, rad].
+        waypoints: ``(x, y, z, yaw)`` in the odometry frame [m, m, m, rad]; the yaw is the
+            bearing of the leg that approaches the waypoint (Milestone 14).
         start_xy, start_yaw_rad: initial pose.
         blocked: a cylinder sits on the straight line to the first waypoint.
         instruction: the task instruction.
@@ -127,7 +134,9 @@ def make_scenario(seed: int, cfg: ScenarioConfig | None = None) -> Scenario:
     config = cfg if cfg is not None else ScenarioConfig()
     rng = np.random.default_rng([int(seed), 20261215])
     g, alt = config.goal_distance_m, config.altitude_m
+    start_xy, start_yaw = (0.0, 0.0), 0.0
     waypoints: list[tuple[float, float, float, float]] = []
+    previous, heading = start_xy, start_yaw
     for i in range(1, config.n_waypoints + 1):
         x = g * i / config.n_waypoints
         y = (
@@ -135,7 +144,11 @@ def make_scenario(seed: int, cfg: ScenarioConfig | None = None) -> Scenario:
             if i == config.n_waypoints
             else float(rng.choice([-1.0, 1.0])) * config.side_offset_m
         )
-        waypoints.append((x, y, alt, 0.0))
+        # The yaw a vehicle arrives with when it flies the leg: its bearing.
+        bearing = leg_bearing(previous, (x, y))
+        heading = heading if bearing is None else bearing
+        waypoints.append((x, y, alt, heading))
+        previous = (x, y)
     lo, hi = config.scatter_lateral_m
     targets = np.array([w[:2] for w in waypoints], dtype=np.float64)
     keep_out = config.obstacle_radius_m + config.waypoint_clearance_m
@@ -160,6 +173,8 @@ def make_scenario(seed: int, cfg: ScenarioConfig | None = None) -> Scenario:
         obstacles_xy=np.asarray(obstacles, dtype=np.float64).reshape(-1, 2),
         obstacle_radius_m=config.obstacle_radius_m,
         waypoints=tuple(waypoints),
+        start_xy=start_xy,
+        start_yaw_rad=start_yaw,
         blocked=blocked,
         instruction=config.instruction,
         renderer=config.renderer,

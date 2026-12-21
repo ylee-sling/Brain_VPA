@@ -152,7 +152,8 @@ of the D-bus.
    against `kappa_stale`, calibrated on held-out flights).
 3. The milestone gate (Eq. 28) advances the pointer; progress resets the ladder. Its latent
    term uses `tau`, calibrated on held-out flights on the run-time goal route (Lemma 1); the
-   geometric gate (random weights) and the combined gate add the waypoint precondition.
+   geometric gate (random weights) and the combined gate add the waypoint precondition, a
+   pose test since Milestone 14 (position and yaw).
 4. The selector picks `u_t` under the mask; `P_omega` predicts `z_hat` and its dispersion,
    which the filter of Eq. (5) turns into `sigma_bar` (the statistic `sigma_lo` and
    `sigma_crit` are calibrated on); the solver integrates `K` Euler steps to a chunk (absolute

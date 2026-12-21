@@ -29,6 +29,7 @@ against it.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, fields, replace
 from typing import Any, TypeVar
@@ -37,8 +38,10 @@ from ..config import from_mapping, to_mapping
 
 __all__ = [
     "ARMS",
+    "ARRIVAL_M",
     "FAMILIES",
     "KINDS",
+    "POSE_YAW_RAD",
     "Arm",
     "Family",
     "RuntimeOptions",
@@ -49,6 +52,18 @@ __all__ = [
 ]
 
 T = TypeVar("T")
+
+#: The pose test of a milestone (Milestone 14): the waypoint within ``ARRIVAL_M`` of the vehicle
+#: along both horizontal body axes and its yaw within ``POSE_YAW_RAD`` of the vehicle's. It is
+#: the geometric gate's precondition (``Gamma`` of Eq. 28,
+#: :func:`~brain_vpa.eval.missions.goal_precondition`), the arrival set of ``tau``'s flight
+#: calibration and the arrivals of the reports. ``POSE_YAW_RAD`` is a planning value: the 95th
+#: percentile of the expert's yaw error on entering the arrival box over 100 development worlds
+#: (seeds 700,000 to 700,099, mock plant), rounded up to a whole degree and never below 10
+#: degrees: 13 degrees, with the expert turning to the waypoint's yaw from 2 m at 2/s
+#: (``docs/DECISIONS.md``, Y3 and Y6).
+ARRIVAL_M = 0.5
+POSE_YAW_RAD = math.radians(13.0)
 
 KINDS = ("runtime", "training", "calibration", "consolidation", "hardware", "missing")
 _RUNNABLE = ("runtime", "training", "calibration")
@@ -68,7 +83,10 @@ class RuntimeOptions:
         shield: ``"enforce"`` or ``"monitor"`` (ablation A2, "no shield").
         attenuation: apply Eq. (7) (``False`` only in ablation A2).
         preconditions: the planner attaches a symbolic precondition to every milestone:
-            the waypoint lies within ``precondition_radius_m`` in the body frame (A5).
+            the waypoint lies within ``precondition_radius_m`` in the body frame (A5) and, with
+            ``precondition_yaw_rad``, its yaw within that of the vehicle's.
+        precondition_yaw_rad: yaw tolerance of the precondition and of the reports' arrivals
+            [rad] (Milestone 14, the pose test); ``None`` tests position only, as before.
         goal_support: ``"none"`` or ``"retrieval"``: goals outside the latent support are
             replaced by the nearest admissible stored latent (A10).
         admissibility: the D-bus refuses goals outside the latent support (G1, A10).
@@ -87,6 +105,7 @@ class RuntimeOptions:
     attenuation: bool = True
     preconditions: bool = False
     precondition_radius_m: float = 1.0
+    precondition_yaw_rad: float | None = POSE_YAW_RAD
     goal_support: str = "none"
     admissibility: bool = False
     goal: str = "projected"
@@ -102,6 +121,11 @@ class RuntimeOptions:
             raise ValueError(f"unknown shield mode {self.shield!r}")
         if self.goal_support not in ("none", "retrieval"):
             raise ValueError(f"unknown goal support {self.goal_support!r}")
+        if not self.precondition_radius_m > 0.0:
+            raise ValueError("precondition_radius_m must be positive")
+        yaw = self.precondition_yaw_rad
+        if yaw is not None and not 0.0 < yaw <= math.pi:
+            raise ValueError(f"precondition_yaw_rad must lie in (0, pi] or be None, got {yaw}")
         for name in ("euler_steps", "ensemble_heads"):
             value = getattr(self, name)
             if value is not None and (not value or min(value) < 1):

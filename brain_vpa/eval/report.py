@@ -158,11 +158,14 @@ def _settle(episodes: Sequence[EpisodeMetrics]) -> dict[str, Any]:
 def _goals(episodes: Sequence[EpisodeMetrics]) -> dict[str, Any]:
     """Goal latents pooled over the arm's flights (Milestone 13): milestones composed, those
     replaced by retrieval (the fallback rate, G1), gate firings and false passes (firings more
-    than ``false_pass_radius_m`` from the waypoint)."""
+    than ``false_pass_radius_m`` from the waypoint). Milestones as poses (Milestone 14): the
+    segments with a pose arrival (the pose test held for ``n_dw`` decisions) and the firing
+    delay from entering the arrival radius to a firing that is not a false pass."""
     composed = sum(e.goals_composed for e in episodes)
     retrieved = sum(e.goals_retrieved for e in episodes)
     firings = sum(e.gate_firings for e in episodes)
     false = sum(e.false_passes for e in episodes)
+    delays = np.array([x for e in episodes for x in e.firing_delays_ms], dtype=np.float64)
     return {
         "composed": composed,
         "retrieved": retrieved,
@@ -170,6 +173,13 @@ def _goals(episodes: Sequence[EpisodeMetrics]) -> dict[str, Any]:
         "gate_firings": firings,
         "false_passes": false,
         "false_pass_share": false / firings if firings else math.nan,
+        "pose_arrivals": sum(e.pose_arrivals for e in episodes),
+        "firing_delay_ms": {
+            "n": int(delays.size),
+            "median": float(np.median(delays)) if delays.size else math.nan,
+            "p95": float(np.percentile(delays, 95)) if delays.size else math.nan,
+            "max": float(delays.max()) if delays.size else math.nan,
+        },
     }
 
 
@@ -408,17 +418,23 @@ def to_markdown(report: dict[str, Any]) -> str:
         "Milestones composed by the cortex and those whose projected goal fell outside the "
         "latent support and was replaced by retrieval (G1: the fallback rate); milestone-gate "
         "firings and false passes (firings farther than the false-pass radius from the "
-        "waypoint).",
+        "waypoint); pose arrivals (milestone segments in which the pose test held for the "
+        "gate's debounce: the waypoint within the arrival radius and its yaw within the "
+        "tolerance) and the firing delay from entering the arrival radius to a firing, median "
+        "and 95th percentile.",
         "",
-        "| arm | goals composed | retrieved (fallback) | gate firings | false passes |",
-        "|---|---|---|---|---|",
+        "| arm | goals composed | retrieved (fallback) | gate firings | false passes "
+        "| pose arrivals | firing delay [ms] |",
+        "|---|---|---|---|---|---|---|",
     ]
     for arm_id, s in report["arms"].items():
         g = s["goals"]
+        delay = g.get("firing_delay_ms") or {}
         lines.append(
             f"| {arm_id} | {g['composed']} | {g['retrieved']} ({_pct_value(g['fallback_rate'])}) "
             f"| {g['gate_firings']} | {g['false_passes']} "
-            f"({_pct_value(g['false_pass_share'])}) |"
+            f"({_pct_value(g['false_pass_share'])}) | {g.get('pose_arrivals', '-')} "
+            f"| {_num(delay.get('median'))} / {_num(delay.get('p95'))} |"
         )
     execution = report.get("execution") or {}
     if execution:

@@ -11,12 +11,14 @@
   amygdala compares: the filtered dispersion of Eq. (5), replayed over whole held-out
   episodes from zero as in a mission, standstill and hold decisions included. The release
   rate ``alpha_sigma`` is written with them;
-* the sustain of the UNCERTAINTY cause per flight (Milestone 13, reported; applied with
-  ``--apply-uncertainty-sustain``): the cause is "sustained ``sigma_bar >= sigma_crit``", and a
-  flight raises it exactly when its longest run of such decisions reaches ``fast.sustain``, so
-  the split-conformal quantile of the held-out episodes' longest runs bounds the share of
-  in-distribution flights that raise it. ``sigma_crit`` stays the per-decision quantile (S3,
-  Lemma 1), which also sets the brake-and-hold of Eq. (5);
+* the sustain of the UNCERTAINTY cause per flight (Milestone 13; written as ``fast.sustain``
+  by default since Milestone 14, ``--no-apply-uncertainty-sustain`` reports it only): the cause
+  is "sustained ``sigma_bar >= sigma_crit``", and a flight raises it exactly when its longest
+  run of such decisions reaches ``fast.sustain``, so the split-conformal quantile of the
+  held-out episodes' longest runs bounds the share of in-distribution flights that raise it.
+  The value written is clamped to ``UNCERTAINTY_SUSTAIN_RANGE`` (5 to 25 decisions), with a
+  warning when clamped. ``sigma_crit`` stays the per-decision quantile (S3, Lemma 1), which also
+  sets the brake-and-hold of Eq. (5);
 * k-NN bank for the latent support test (G1). With a ``P_down`` in the checkpoint (Milestone
   13) its scale is split conformal for ``P_down``'s goals: the held-out episodes are split
   into bank episodes, whose frames form the bank, and calibration episodes, whose frames
@@ -73,6 +75,7 @@ from .data import Episode, EpisodeSet, GoalFeatures, dataset_renderer, synthetic
 from .shards import cached_episodes
 
 __all__ = [
+    "UNCERTAINTY_SUSTAIN_RANGE",
     "CalibrationResult",
     "DelayModel",
     "GoalSupportCalibration",
@@ -82,6 +85,7 @@ __all__ = [
     "calibrate_goal_support",
     "calibrate_novelty",
     "calibrate_uncertainty_sustain",
+    "clamp_uncertainty_sustain",
     "dispersion_episodes",
     "dispersion_profile",
     "episode_tokens",
@@ -94,6 +98,31 @@ __all__ = [
 ]
 
 F64 = npt.NDArray[np.float64]
+
+#: Bounds of the per-flight UNCERTAINTY sustain that is written into a calibration (Milestone
+#: 14) [decisions]: never below the stack's sustain (5), so the calibration never makes the
+#: alarm faster than the stack's own, and never above 25 (0.5 s at 50 Hz), so that a lasting
+#: uncertainty still reaches the cortex within half a second. Eq. (5)'s brake does not wait for
+#: the sustain.
+UNCERTAINTY_SUSTAIN_RANGE: tuple[int, int] = (5, 25)
+
+
+def clamp_uncertainty_sustain(
+    sustain: int, bounds: tuple[int, int] = UNCERTAINTY_SUSTAIN_RANGE
+) -> tuple[int, str | None]:
+    """``sustain`` [decisions] clamped to ``bounds``, and a warning when the clamp changed it."""
+    low, high = (int(b) for b in bounds)
+    if not 1 <= low <= high:
+        raise ValueError(f"sustain bounds must satisfy 1 <= low <= high, got {bounds}")
+    value = int(sustain)
+    clamped = min(max(value, low), high)
+    if clamped == value:
+        return value, None
+    side = "floor" if value < low else "ceiling"
+    return clamped, (
+        f"UNCERTAINTY sustain: the per-flight sustain {value} lies outside [{low}, {high}] "
+        f"decisions and is clamped to {clamped} (the {side})"
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -319,6 +348,9 @@ class UncertaintySustain:
         rank: the order statistic used (1-based).
         level: ``1 - rank / (n + 1)``, the bound certified (``nan`` with too few episodes).
         warnings: what limits the calibration.
+        bounds: the range the written sustain is clamped to (Milestone 14).
+        clamped_sustain: ``conformal_sustain`` clamped to ``bounds``: the value written as
+            ``fast.sustain``. Above the ceiling the bound ``alpha`` is not certified.
     """
 
     sigma_crit: float
@@ -330,6 +362,8 @@ class UncertaintySustain:
     rank: int
     level: float
     warnings: tuple[str, ...]
+    bounds: tuple[int, int] = UNCERTAINTY_SUSTAIN_RANGE
+    clamped_sustain: int = 0
 
     def summary(self, *, applied: bool) -> dict[str, Any]:
         """The ``uncertainty`` block of ``summary.json``."""
@@ -348,16 +382,26 @@ class UncertaintySustain:
             "rank": self.rank,
             "level": self.level,
             "episodes_alarmed_at_conformal_sustain": int((runs >= self.conformal_sustain).sum()),
+            "sustain_bounds": list(self.bounds),
+            "clamped_sustain": self.clamped_sustain,
+            "clamped": self.clamped_sustain != self.conformal_sustain,
+            "episodes_alarmed_at_clamped_sustain": int((runs >= self.clamped_sustain).sum()),
             "applied": applied,
             "warnings": list(self.warnings),
         }
 
 
 def calibrate_uncertainty_sustain(
-    filtered: Sequence[F64], sigma_crit: float, *, sustain: int, alpha: float = 0.05
+    filtered: Sequence[F64],
+    sigma_crit: float,
+    *,
+    sustain: int,
+    alpha: float = 0.05,
+    bounds: tuple[int, int] = UNCERTAINTY_SUSTAIN_RANGE,
 ) -> UncertaintySustain:
     """The per-flight sustain of UNCERTAINTY from the filtered dispersion of held-out
-    episodes (each replayed from zero, as in a mission); see :class:`UncertaintySustain`."""
+    episodes (each replayed from zero, as in a mission); see :class:`UncertaintySustain`. The
+    value to write is clamped to ``bounds``, with a warning when the clamp changes it."""
     if not 0.0 < alpha < 1.0:
         raise ValueError("alpha must lie in (0, 1)")
     if sustain < 1:
@@ -381,6 +425,9 @@ def calibrate_uncertainty_sustain(
     else:
         level = 1.0 - rank / (n + 1)
     statistic = int(np.sort(runs)[rank - 1])
+    clamped, note = clamp_uncertainty_sustain(statistic + 1, bounds)
+    if note is not None:
+        warnings.append(note)
     return UncertaintySustain(
         sigma_crit=float(sigma_crit),
         sustain=int(sustain),
@@ -391,6 +438,8 @@ def calibrate_uncertainty_sustain(
         rank=rank,
         level=level,
         warnings=tuple(warnings),
+        bounds=(int(bounds[0]), int(bounds[1])),
+        clamped_sustain=clamped,
     )
 
 
@@ -838,7 +887,7 @@ def calibrate_from_episodes(
     ood_bank_frames: int = 2048,
     uncertainty_alpha: float = 0.05,
     uncertainty_sustain: int = FastLoopConfig().sustain,
-    apply_uncertainty_sustain: bool = False,
+    apply_uncertainty_sustain: bool = True,
     support_eps: float = 0.05,
     support_bank_frames: int = 4096,
     support_goals: int = 4096,
@@ -862,8 +911,9 @@ def calibrate_from_episodes(
         uncertainty_alpha, uncertainty_sustain: the bound on the share of flights that raise
             UNCERTAINTY, and the stack's sustain the current alarm rate is reported for (see
             :func:`calibrate_uncertainty_sustain`).
-        apply_uncertainty_sustain: write the calibrated sustain as ``fast.sustain`` (off by
-            default: Milestone 13 reports it and compares it in run 4).
+        apply_uncertainty_sustain: write the calibrated sustain, clamped to
+            ``UNCERTAINTY_SUSTAIN_RANGE``, as ``fast.sustain`` (the default since Milestone 14,
+            after run 4's A/B; ``False`` reports it only).
         support_eps, support_bank_frames, support_goals: the bound on the fallback rate, and
             the sizes of the bank and the calibration goals of :func:`calibrate_goal_support`
             (used when the models carry a ``P_down``).
@@ -928,7 +978,7 @@ def calibrate_from_episodes(
     )
     warnings.extend(uncertainty.warnings)
     if apply_uncertainty_sustain:
-        fast["sustain"] = uncertainty.conformal_sustain
+        fast["sustain"] = uncertainty.clamped_sustain
     k = min(5, latents.shape[0] - 1)
     # The scale is never below the FP16 resolution of the stored features.
     support = KnnScore(latents, k=k, min_scale=_resolution(latents))
@@ -1075,9 +1125,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument(
         "--apply-uncertainty-sustain",
-        action="store_true",
-        help="write the per-flight sustain as fast.sustain into calibration.yaml (default: "
-        "report it only; brain-vpa-eval --uncertainty-sustain calibrated applies it)",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="write the per-flight sustain, clamped to "
+        f"[{UNCERTAINTY_SUSTAIN_RANGE[0]}, {UNCERTAINTY_SUSTAIN_RANGE[1]}] decisions, as "
+        "fast.sustain into calibration.yaml (default since Milestone 14; "
+        "--no-apply-uncertainty-sustain reports it only and keeps the stack's sustain)",
     )
     parser.add_argument(
         "--support-eps",
@@ -1209,8 +1262,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(
                 f"UNCERTAINTY: {block['episodes_alarmed_at_sustain']} of {block['episodes']} "
                 f"held-out episodes raise it at sustain {block['sustain']}; the per-flight "
-                f"sustain at alpha = {block['alpha']} is {block['conformal_sustain']} decisions "
-                f"({'applied' if block['applied'] else 'reported only'})"
+                f"sustain at alpha = {block['alpha']} is {block['conformal_sustain']} decisions, "
+                f"{block['clamped_sustain']} within [{block['sustain_bounds'][0]}, "
+                f"{block['sustain_bounds'][1]}] "
+                f"({'written as fast.sustain' if block['applied'] else 'reported only'})"
             )
         if "ood_statistics" in arrays:
             stats = arrays["ood_statistics"]
