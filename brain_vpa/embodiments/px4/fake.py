@@ -14,7 +14,15 @@ what the adapter relies on, in PX4's frames (NED, FRD):
 * offboard semantics: OFFBOARD is granted only while setpoints stream; setpoints that stop for
   ``offboard_loss_timeout_us`` trigger a failsafe to land or hold (PX4's ``COM_OF_LOSS_T``);
   ``MAV_CMD_NAV_LAND`` lands, and the vehicle disarms on the ground;
-* operator hooks: a mode change or disarm from outside, refused arming, refused landing.
+* operator hooks: a mode change or disarm from outside, refused arming, refused landing;
+* readiness: arming answered ``TEMPORARILY_REJECTED`` until ``ready_after_us`` after boot (PX4
+  before its estimator and pre-arm checks pass), and while ``nav_dll_act`` > 0 and no ground
+  station's heartbeat is fresh (PX4's data-link check); PX4 v1.17 answers every refused arming
+  this way. ``STATUSTEXT`` goes out as PX4 sends it: chunks of 50 characters under one id,
+  and only while a ground station's heartbeat is fresh;
+* PX4's own clock: timestamps (``ODOMETRY.time_usec``, ``time_boot_ms``, ``TIMESYNC``) run at
+  ``clock_rate`` times the stack's clock, as in lockstep SITL slower or faster than real time;
+  ``TIMESYNC`` requests are answered, and :meth:`FakePx4Vehicle.request_timesync` sends one.
 
 It is not a flight model: there is no thrust, drag, wind, battery or failure model, and a
 vehicle disarmed in the air keeps its altitude. Its purpose is the protocol and the frames.
@@ -25,6 +33,7 @@ them in virtual time, so the full stack runs against "PX4" under the lockstep ru
 
 from __future__ import annotations
 
+import heapq
 import math
 from collections import deque
 from collections.abc import Callable
@@ -51,6 +60,7 @@ from .mavlink import (
     MAV_MODE_FLAG_SAFETY_ARMED,
     MAV_STATE_ACTIVE,
     MAV_STATE_STANDBY,
+    MAV_TYPE_GCS,
     MAV_TYPE_QUADROTOR,
     MSG_ID_ODOMETRY,
     TYPE_MASK_VELOCITY_YAW_RATE,
@@ -69,7 +79,10 @@ from .mavlink import (
     Px4MainMode,
     Px4SubMode,
     SetPositionTargetLocalNed,
+    Severity,
+    StatusText,
     SysStatus,
+    Timesync,
     px4_custom_mode,
 )
 from .perception import Perception, make_perception
@@ -88,6 +101,10 @@ _STREAM_IDS = {
     "odometry": MSG_ID_ODOMETRY,
 }
 _FORCE_DISARM = 21196.0
+_GCS_TIMEOUT_US = 2_500_000  #: PX4's telemetry_status HEARTBEAT_TIMEOUT_US
+# PX4 v1.17's texts (Commander::arm, rcAndDataLinkCheck); the tab marks a text with an event.
+_ARMING_DENIED = "Arming denied: Resolve system health failures first\t"
+_NO_GCS = "Preflight Fail: No connection to the GCS"
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -107,6 +124,13 @@ class FakePx4Config:
         land_speed_mps: descent speed of the land mode.
         disarm_after_landing_us: auto-disarm delay on the ground after a flight.
         max_tilt_rad: tilt limit of the attitude model.
+        clock_rate: PX4's clock against the stack's (the real-time factor of lockstep SITL).
+        boot_time_us: PX4's clock at the vehicle's first step (PX4 has been up a while when
+            the companion connects; never 0, which ``TIMESYNC`` reserves for requests).
+        ready_after_us: arming is answered ``TEMPORARILY_REJECTED`` (with ``not_ready_text``
+            and PX4's refusal as ``STATUSTEXT``) until this long after boot.
+        nav_dll_act: PX4's data-link-loss action; above 0, arming needs a ground station's
+            heartbeat (``MAV_TYPE_GCS``, fresh within 2.5 s), as in PX4's x500 SITL airframe.
     """
 
     system_id: int = 1
@@ -128,10 +152,21 @@ class FakePx4Config:
     land_speed_mps: float = 0.7
     disarm_after_landing_us: int = 2_000_000
     max_tilt_rad: float = 0.6
+    clock_rate: float = 1.0
+    boot_time_us: int = 1_000_000
+    ready_after_us: int = 0
+    not_ready_text: str = "Preflight Fail: ekf2 not ready"
+    nav_dll_act: int = 0
 
     def __post_init__(self) -> None:
         if self.physics_step_us <= 0 or self.t_dead_us < 0 or self.t_lag_us < 0:
             raise ValueError("physics step must be positive, dead time and lag non-negative")
+        if not (math.isfinite(self.clock_rate) and self.clock_rate > 0.0):
+            raise ValueError("clock_rate must be positive")
+        if self.nav_dll_act < 0:
+            raise ValueError("nav_dll_act must be non-negative")
+        if self.ready_after_us < 0 or self.boot_time_us <= 0:
+            raise ValueError("ready_after_us must be non-negative and boot_time_us positive")
         if self.offboard_loss_action not in ("land", "hold"):
             raise ValueError("offboard_loss_action must be 'land' or 'hold'")
 
@@ -188,11 +223,22 @@ class FakePx4Vehicle:
         self.companion_heartbeats = 0
         self.rejected_setpoints = 0
         self.failsafes: list[tuple[int, str]] = []
+        #: Answers to this vehicle's TIMESYNC requests: ``(rx_us, tc1_ns, ts1_ns)``.
+        self.timesync_answers: list[tuple[int, int, int]] = []
+        self.timesync_requests = 0
+        self._gcs_heartbeat_us: int | None = None
+        self._text_id = 0
+        #: Every ``STATUSTEXT`` sent: ``(t_us, severity, text)``.
+        self.texts_sent: list[tuple[int, int, str]] = []
 
     # -- ground truth (NED) ------------------------------------------------------------------
     @property
     def now_us(self) -> int | None:
         return self._t_us
+
+    def px4_time_us(self, now_us: int) -> int:
+        """PX4's own boot time at the stack's ``now_us`` (``clock_rate`` times as fast)."""
+        return self.cfg.boot_time_us + round(self.cfg.clock_rate * (now_us - self._boot_us))
 
     @property
     def position_ned(self) -> F64:
@@ -268,16 +314,46 @@ class FakePx4Vehicle:
     def operator_disarm(self) -> None:
         self.armed = False
 
+    def gcs_connected(self, now_us: int) -> bool:
+        """A ground station's heartbeat within PX4's 2.5 s (``HEARTBEAT_TIMEOUT_US``)."""
+        last = self._gcs_heartbeat_us
+        return last is not None and now_us - last <= _GCS_TIMEOUT_US
+
+    def send_text(self, severity: int, text: str, now_us: int) -> bool:
+        """PX4's ``mavlink_log``: 50-character chunks under one id (a text of exactly 50 is
+        one chunk), sent only while a ground station is connected; returns whether sent."""
+        if not self.gcs_connected(now_us):
+            return False
+        ident, self._text_id = self._text_id, (self._text_id + 1) & 0xFFFF
+        for seq, start in enumerate(range(0, max(len(text), 1), 50)):
+            chunk = StatusText(severity, text[start : start + 50], ident, seq)
+            self._outbox.append(self._codec.encode(chunk))
+        self.texts_sent.append((now_us, severity, text))
+        return True
+
+    def request_timesync(self, now_us: int) -> None:
+        """Send a ``TIMESYNC`` request stamped with PX4's time, as PX4 does on its links."""
+        self._outbox.append(self._codec.encode(Timesync(0, self.px4_time_us(now_us) * 1000)))
+
     # -- I/O ---------------------------------------------------------------------------------
     def receive(self, data: bytes, now_us: int) -> None:
         for message in self._codec.decode(data):
             if isinstance(message, Heartbeat):
                 if message.autopilot == MAV_AUTOPILOT_INVALID:
                     self.companion_heartbeats += 1
+                if message.type == MAV_TYPE_GCS:
+                    self._gcs_heartbeat_us = now_us
             elif isinstance(message, SetPositionTargetLocalNed):
                 self._on_setpoint(message, now_us)
             elif isinstance(message, CommandLong):
                 self._on_command(message, now_us)
+            elif isinstance(message, Timesync):
+                if message.tc1_ns == 0:
+                    self.timesync_requests += 1
+                    answer = Timesync(self.px4_time_us(now_us) * 1000, message.ts1_ns)
+                    self._outbox.append(self._codec.encode(answer))
+                else:
+                    self.timesync_answers.append((now_us, message.tc1_ns, message.ts1_ns))
 
     def step(self, now_us: int) -> list[bytes]:
         """Advance to ``now_us``; returns what PX4 sent meanwhile."""
@@ -344,6 +420,14 @@ class FakePx4Vehicle:
                     return MavResult.ACCEPTED
                 if self.deny_arming:
                     return MavResult.DENIED
+                not_ready = (
+                    self._t_us is not None and self._t_us - self._boot_us < self.cfg.ready_after_us
+                )
+                if not_ready or (self.cfg.nav_dll_act > 0 and not self.gcs_connected(now_us)):
+                    why = self.cfg.not_ready_text if not_ready else _NO_GCS
+                    self.send_text(int(Severity.WARNING), why, now_us)
+                    self.send_text(int(Severity.CRITICAL), _ARMING_DENIED, now_us)
+                    return MavResult.TEMPORARILY_REJECTED
                 if self.main_mode == Px4MainMode.OFFBOARD and not self._setpoints_fresh(
                     now_us, self.cfg.offboard_entry_timeout_us
                 ):
@@ -431,7 +515,7 @@ class FakePx4Vehicle:
             self._outbox.append(self._codec.encode(self._message(name, now_us)))
 
     def _message(self, name: str, now_us: int) -> Outgoing:
-        boot_us = now_us - self._boot_us
+        boot_us = self.px4_time_us(now_us)
         boot_ms = (boot_us // 1000) & 0xFFFF_FFFF
         position = (float(self._position[0]), float(self._position[1]), float(self._position[2]))
         velocity = (float(self._velocity[0]), float(self._velocity[1]), float(self._velocity[2]))
@@ -499,6 +583,13 @@ class LoopbackPx4Plant:
         #: Fault injection: drop every datagram from PX4 (downlink) or to PX4 (uplink).
         self.drop_downlink = False
         self.drop_uplink = False
+        #: Transport delay per datagram [us] (None: delivered at once). A seeded callable
+        #: makes the delays reproducible; datagrams arrive in order of their due times.
+        self.downlink_delay: Callable[[], int] | None = None
+        self.uplink_delay: Callable[[], int] | None = None
+        self._down: list[tuple[int, int, bytes]] = []
+        self._up: list[tuple[int, int, bytes]] = []
+        self._sent = 0
         self.downlink_datagrams = 0
         self.uplink_datagrams = 0
 
@@ -550,12 +641,29 @@ class LoopbackPx4Plant:
                 clock.set(self._t)
             for packet in self.vehicle.step(self._t):
                 if not self.drop_downlink:
-                    self.downlink_datagrams += 1
-                    self.link.receive(packet, self._t)
+                    self._send(self._down, self.downlink_delay, packet)
+            for packet in self._due(self._down):
+                self.downlink_datagrams += 1
+                self.link.receive(packet, self._t)
             for packet in self.link.poll(self._t):
                 if not self.drop_uplink:
-                    self.uplink_datagrams += 1
-                    self.vehicle.receive(packet, self._t)
+                    self._send(self._up, self.uplink_delay, packet)
+            for packet in self._due(self._up):
+                self.uplink_datagrams += 1
+                self.vehicle.receive(packet, self._t)
+
+    def _send(
+        self, queue: list[tuple[int, int, bytes]], delay: Callable[[], int] | None, packet: bytes
+    ) -> None:
+        due = self._t + (0 if delay is None else max(int(delay()), 0))
+        self._sent += 1
+        heapq.heappush(queue, (due, self._sent, packet))
+
+    def _due(self, queue: list[tuple[int, int, bytes]]) -> list[bytes]:
+        out: list[bytes] = []
+        while queue and queue[0][0] <= self._t:
+            out.append(heapq.heappop(queue)[2])
+        return out
 
     def run_until(
         self, condition: Callable[[], bool], timeout_us: int, clock: ManualClock | None = None

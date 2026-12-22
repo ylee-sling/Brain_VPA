@@ -37,7 +37,7 @@ and read data sets larger than host RAM. `brain-vpa-eval` runs the paired ablati
 | Tests | 404 passing (`pytest`), strict `mypy`, `ruff` |
 | Trained weights | **none**: nothing has been trained beyond one-step smoke runs on synthetic data |
 | Closed-loop results, latency, power, memory on a Jetson | **not measured**: budget figures below are analytic or planning values |
-| Plant | kinematic mock quadrotor (Stage S0); PX4 SITL adapter (MAVLink offboard), tested against a built-in fake PX4, not yet against a PX4 binary; the C++ reflex tier is Stage S1 work |
+| Plant | kinematic mock quadrotor (Stage S0); PX4 SITL adapter (MAVLink offboard), tested against a built-in fake PX4 and flown against PX4 v1.17.0, with its SIH simulator and in Gazebo Harmonic; the C++ reflex tier is Stage S1 work |
 | `llama.cpp`, TensorRT-LLM and CLIP adapters, Jetson sysfs sensor | written; exercised against test doubles only, not against real weights or a board |
 
 ## Architecture
@@ -177,12 +177,21 @@ The PX4 plant adapter flies the threaded stack through MAVLink offboard control
 brain-vpa-sitl --fake --engage --tiny --duration 10      # or: python scripts/run_px4_sitl.py ...
 ```
 
-Against PX4 SITL (`make px4_sitl gz_x500` in a PX4-Autopilot checkout), run once without
-`--engage` (shadow: telemetry only, nothing armed), then:
+Against PX4 SITL (`make px4_sitl gz_x500` in a PX4-Autopilot checkout, or
+`scripts/sitl_sim.sh start` on a headless server, Gazebo or PX4's own SIH quadrotor), run once
+without `--engage` (shadow: telemetry only, nothing armed), then:
 
 ```bash
 brain-vpa-sitl --engage --duration 30 --waypoints "4,0,1.5,0" --tiny
 ```
+
+Bring-up tests (Milestone 14): `--stall-runtime-after S` (the runtime falls silent: the link
+hovers, then lands on its own), `--drop-telemetry S,D` (PX4's messages lost for `D` seconds),
+`--kill-cortex-after S`, `--step-response steps.npz` (the plant's `T_dead` and `T_lag`) and
+`--timing-report timing.json` (latency, period, chunk age and setpoint-gap distributions,
+PX4's clock and messages). The link has flown PX4 v1.17.0, with SIH and in Gazebo (here and on
+the NCP L4 server), through the fallbacks of `docs/PX4_SITL.md`, except the descent for a PX4 that refuses its land mode (fake
+PX4 only).
 
 ## Evaluation and data collection
 

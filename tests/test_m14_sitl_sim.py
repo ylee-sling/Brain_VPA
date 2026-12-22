@@ -1,0 +1,162 @@
+# Copyright (C) 2026 SLING AI Inc.
+# SPDX-License-Identifier: GPL-3.0-only
+"""Milestone 14: ``scripts/sitl_sim.sh`` against stand-ins for tmux, Gazebo and PX4.
+
+The stand-ins record what reaches PX4's environment, so the tests check the script's own logic:
+PX4's GPS delay is off under Gazebo unless asked for, SIH keeps its airframe's, each instance has
+its own tmux server and partition, and PX4 starts from the airframe's parameters every time.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import os
+import shutil
+import signal
+import subprocess
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "sitl_sim.sh"
+
+pytestmark = pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+
+_TMUX = r"""#!/usr/bin/env bash
+# tmux stand-in: -L SERVER {new-session|new-window} ... CMD runs CMD in the background.
+server=""
+[ "$1" = -L ] && { server=$2; shift 2; }
+echo "$server $1" >> "$STUB_STATE/tmux.log"
+case "$1" in
+  new-session|new-window)
+    cmd="${!#}"
+    bash -c "$cmd" < /dev/null > /dev/null 2>&1 &  # detached, as tmux's server is
+    echo $! >> "$STUB_STATE/tmux-$server.pids" ;;
+  kill-server)
+    [ -f "$STUB_STATE/tmux-$server.pids" ] || exit 1
+    while read -r p; do kill -TERM "$p" 2> /dev/null; done < "$STUB_STATE/tmux-$server.pids"
+    rm -f "$STUB_STATE/tmux-$server.pids" ;;
+esac
+"""
+_GZ = r"""#!/usr/bin/env bash
+# gz stand-in: lists the world's clock topic; "gz sim" runs until it is stopped.
+case "$1" in
+  topic) echo /clock; echo /world/default/clock ;;
+  sim) trap 'exit 0' TERM; while :; do sleep 0.1; done ;;
+esac
+"""
+_PX4 = r"""#!/usr/bin/env bash
+# PX4 stand-in: records its environment and reports as PX4 v1.17 does.
+env | sort > "$STUB_STATE/px4.env"
+trap 'exit 0' TERM
+if [ "$PX4_SYS_AUTOSTART" = 4001 ]; then
+  echo "WARN  [health_and_arming_checks] Preflight Fail: No connection to the GCS"
+else
+  echo "INFO  [commander] Ready for takeoff!"
+fi
+while :; do sleep 0.1; done
+"""
+
+
+def _executable(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    path.chmod(0o755)
+
+
+@pytest.fixture
+def layout(tmp_path: Path) -> Iterator[dict[str, str]]:
+    """A PX4 checkout with a Gazebo build, stand-ins on PATH, and the environment to run in."""
+    px4 = tmp_path / "PX4-Autopilot"
+    build = px4 / "build" / "px4_sitl_default"
+    worlds = px4 / "Tools" / "simulation" / "gz" / "worlds"
+    _executable(build / "bin" / "px4", _PX4)
+    worlds.mkdir(parents=True)
+    (worlds / "default.sdf").write_text('<sdf><world name="default"></world></sdf>\n')
+    (build / "rootfs").mkdir(parents=True)
+    (build / "rootfs" / "gz_env.sh").write_text(
+        f"export PX4_GZ_WORLDS={worlds}\nexport GZ_SIM_RESOURCE_PATH=$GZ_SIM_RESOURCE_PATH:x\n"
+    )
+    stubs, state = tmp_path / "stubs", tmp_path / "state"
+    state.mkdir()
+    _executable(stubs / "tmux", _TMUX)
+    _executable(stubs / "gz", _GZ)
+    env = {
+        "PATH": f"{stubs}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "HOME": str(tmp_path),
+        "PX4": str(px4),
+        "SIM_DIR": str(tmp_path / "sim"),
+        "STUB_STATE": str(state),
+        "READY_TIMEOUT": "20",
+    }
+    yield env
+    # Whatever a failed test left running: the script's own PID files, then the stand-ins'.
+    pids = [p for f in (tmp_path / "sim").glob("*/*.pid") for p in f.read_text().split()]
+    pids += [p for f in state.glob("tmux-*.pids") for p in f.read_text().split()]
+    for pid in pids:
+        with contextlib.suppress(ProcessLookupError, ValueError):
+            os.kill(int(pid), signal.SIGKILL)
+
+
+def _run(env: dict[str, str], *args: str, **extra: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["bash", str(SCRIPT), *args],
+        env={**env, **extra},
+        capture_output=True,
+        text=True,
+        timeout=90,
+        check=False,
+    )
+
+
+def _px4_env(env: dict[str, str]) -> dict[str, str]:
+    text = (Path(env["STUB_STATE"]) / "px4.env").read_text()
+    return dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def test_gazebo_starts_px4_without_its_gps_delay(layout: dict[str, str]) -> None:
+    params = Path(layout["PX4"]) / "build/px4_sitl_default/rootfs/3/parameters.bson"
+    params.parent.mkdir(parents=True)
+    params.write_bytes(b"EKF2_GPS_DELAY 110, left by an earlier run")
+    started = _run(layout, "start", "-i", "3")
+    assert started.returncode == 0, started.stdout + started.stderr
+    env = _px4_env(layout)
+    assert env["PX4_PARAM_EKF2_GPS_DELAY"] == "0"
+    assert env["GZ_PARTITION"] == "brainvpa_3" and env["PX4_GZ_STANDALONE"] == "1"
+    assert env["PX4_SYS_AUTOSTART"] == "4001" and env["PX4_GZ_WORLD"] == "default"
+    assert not params.exists()  # the airframe's parameters, not the earlier run's
+    sim = Path(layout["SIM_DIR"]) / "3"
+    assert "ekf2_gps_delay_ms=0" in (sim / "instance.txt").read_text()
+    assert "waiting for a ground station's heartbeat" in started.stdout
+    servers = {line.split()[0] for line in (Path(layout["STUB_STATE"]) / "tmux.log").open()}
+    assert servers == {"brainvpa-sim-3"}  # this instance's own tmux server, never the default
+    pids = [int((sim / f"{p}.pid").read_text()) for p in ("gz", "px4")]
+    assert all(_alive(pid) for pid in pids)
+    stopped = _run(layout, "stop", "-i", "3")
+    assert stopped.returncode == 0 and "instance 3 stopped" in stopped.stdout
+    assert not any(_alive(pid) for pid in pids)
+
+
+def test_the_gps_delay_can_be_set_and_sih_keeps_its_airframes(layout: dict[str, str]) -> None:
+    started = _run(layout, "start", "-i", "1", PX4_PARAM_EKF2_GPS_DELAY="110")
+    assert started.returncode == 0, started.stdout + started.stderr
+    assert _px4_env(layout)["PX4_PARAM_EKF2_GPS_DELAY"] == "110"  # PX4's own value, on request
+    assert _run(layout, "stop", "-i", "1").returncode == 0
+    # Negative control: SIH sets the parameter in its airframe, so the script leaves it alone.
+    started = _run(layout, "start", "-i", "1", "-s", "sih")
+    assert started.returncode == 0, started.stdout + started.stderr
+    env = _px4_env(layout)
+    assert "PX4_PARAM_EKF2_GPS_DELAY" not in env and env["PX4_SIMULATOR"] == "sihsim"
+    assert "ready for takeoff" in started.stdout
+    assert _run(layout, "stop", "-i", "1").returncode == 0
+    refused = _run(layout, "start", "-i", "1", PX4_PARAM_EKF2_GPS_DELAY="soon")
+    assert refused.returncode != 0 and "must be a number of ms" in refused.stderr

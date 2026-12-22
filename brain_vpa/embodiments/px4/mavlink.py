@@ -51,7 +51,10 @@ __all__ = [
     "Px4MainMode",
     "Px4SubMode",
     "SetPositionTargetLocalNed",
+    "Severity",
+    "StatusText",
     "SysStatus",
+    "Timesync",
     "px4_custom_mode",
     "px4_modes",
 ]
@@ -95,6 +98,19 @@ class MavResult(enum.IntEnum):
     FAILED = 4
     IN_PROGRESS = 5
     CANCELLED = 6
+
+
+class Severity(enum.IntEnum):
+    """``MAV_SEVERITY`` of a ``STATUSTEXT``: lower is more severe."""
+
+    EMERGENCY = 0
+    ALERT = 1
+    CRITICAL = 2
+    ERROR = 3
+    WARNING = 4
+    NOTICE = 5
+    INFO = 6
+    DEBUG = 7
 
 
 class LandedState(enum.IntEnum):
@@ -256,6 +272,33 @@ class SetPositionTargetLocalNed:
     src_component: int = 0
 
 
+@dataclass(frozen=True, slots=True)
+class StatusText:
+    """``STATUSTEXT`` (253): a message for the operator, at most 50 characters. PX4 sends a
+    longer text as consecutive chunks that share ``chunk_id`` (one id per text, counted up from
+    0), with ``chunk_seq`` counting them from 0. A text of exactly 50 characters, or a multiple,
+    ends in a full chunk, so nothing in a full chunk says whether another follows."""
+
+    severity: int
+    text: str
+    chunk_id: int = 0
+    chunk_seq: int = 0
+    src_system: int = 0
+    src_component: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class Timesync:
+    """``TIMESYNC`` (111), in nanoseconds of each side's clock. A request carries ``tc1 = 0``
+    and the sender's time in ``ts1``; the reply carries the responder's time in ``tc1`` and
+    echoes ``ts1``."""
+
+    tc1_ns: int
+    ts1_ns: int
+    src_system: int = 0
+    src_component: int = 0
+
+
 Incoming = (
     Heartbeat
     | Odometry
@@ -266,6 +309,8 @@ Incoming = (
     | CommandAck
     | CommandLong
     | SetPositionTargetLocalNed
+    | StatusText
+    | Timesync
 )
 Outgoing = Incoming
 
@@ -318,6 +363,15 @@ def _to_typed(msg: Any) -> Incoming | None:
             int(msg.target_system), int(msg.target_component), int(msg.command),
             int(msg.confirmation), params, **head,  # type: ignore[arg-type]
         )  # fmt: skip
+    if kind == "STATUSTEXT":
+        raw = msg.text
+        text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
+        return StatusText(
+            int(msg.severity), text.split("\x00", 1)[0], int(getattr(msg, "id", 0)),
+            int(getattr(msg, "chunk_seq", 0)), **head,
+        )  # fmt: skip
+    if kind == "TIMESYNC":
+        return Timesync(int(msg.tc1), int(msg.ts1), **head)
     if kind == "SET_POSITION_TARGET_LOCAL_NED":
         return SetPositionTargetLocalNed(
             int(msg.time_boot_ms), int(msg.target_system), int(msg.target_component),
@@ -363,6 +417,11 @@ def _to_wire(mav: Any, message: Outgoing) -> Any:
             message.target_system, message.target_component, message.command,
             message.confirmation, *message.params,
         )  # fmt: skip
+    if isinstance(message, StatusText):
+        text = message.text.encode("utf-8")[:50]
+        return mav.statustext_encode(message.severity, text, message.chunk_id, message.chunk_seq)
+    if isinstance(message, Timesync):
+        return mav.timesync_encode(message.tc1_ns, message.ts1_ns)
     return mav.set_position_target_local_ned_encode(
         message.time_boot_ms, message.target_system, message.target_component,
         message.coordinate_frame, message.type_mask, *message.position, *message.velocity,

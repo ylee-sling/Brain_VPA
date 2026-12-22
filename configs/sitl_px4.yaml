@@ -7,6 +7,7 @@ link:
   component_id: 191
   target_system: 0              # PX4's ids; 0 learns them from the first autopilot heartbeat
   target_component: 0
+  heartbeat_type: gcs           # PX4 sends STATUSTEXT and counts a data link only for a GCS
   heartbeat_period_us: 500000
   keepalive_period_us: 50000    # largest gap between setpoints (PX4 needs > 2 Hz)
   poll_period_us: 1000          # I/O thread wake-up: bounds command forwarding latency
@@ -17,6 +18,9 @@ link:
   prestream_us: 1000000         # hold setpoints streamed before OFFBOARD is requested
   command_retry_us: 500000
   max_command_retries: 10
+  ready_timeout_us: 60000000    # repeat TEMPORARILY_REJECTED commands (arming before PX4 is ready)
+  timesync_period_us: 1000000   # TIMESYNC requests (0: none); PX4's own requests are answered
+  clock_window_us: 10000000     # window of the clock map from ODOMETRY timestamps (PX4 time)
   odometry_interval_us: 10000   # ODOMETRY requested at 100 Hz (SET_MESSAGE_INTERVAL)
   takeoff_altitude_m: 1.5
   climb_rate_mps: 0.8

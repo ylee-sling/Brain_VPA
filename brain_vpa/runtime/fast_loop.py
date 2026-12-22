@@ -70,6 +70,7 @@ from ..contracts.packets import (
     ShieldConstraintSummary,
 )
 from ..contracts.rules import rule_features
+from ..contracts.timing import DurationHistogram
 from ..contracts.world import (
     F64,
     SALIENT_FLAGS,
@@ -361,6 +362,11 @@ class FastLoop:
         if self._trace is not None:
             raise RuntimeError("this fast loop already has a decision trace")
         self._trace = ring
+
+    def record_chunk_ages(self, histogram: DurationHistogram | None) -> None:
+        """Record the age ``now - t_cap`` of every chunk this loop publishes on the X-bus in
+        ``histogram`` (a histogram of the thread that runs :meth:`decide`)."""
+        self._buses.x.record_ages(histogram)
 
     # -- helpers --------------------------------------------------------------------
     def _new_fsm(self, goal: GoalPacket, now_us: int) -> MilestoneFSM:

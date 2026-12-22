@@ -22,6 +22,7 @@ import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from ..contracts.timing import DurationHistogram, HistogramSnapshot
 from ..embodiments.px4.link import Px4Link
 
 __all__ = ["MavlinkUdpDriver", "UdpEndpoint", "parse_connection"]
@@ -82,8 +83,16 @@ class MavlinkUdpDriver:
         self._thread = threading.Thread(target=self._run, name=name, daemon=True)
         self.datagrams_in = 0
         self.datagrams_out = 0
+        self.datagrams_dropped = 0
         self.send_errors = 0
+        # Bring-up test hook: datagrams received before this time are discarded [us]. One
+        # writer (the operator's thread); the I/O thread reads it.
+        self._drop_until_us = -1
         self.errors: list[str] = []
+        #: Written by the I/O thread only: time between two wake-ups, and the work of one
+        #: wake-up (receive, poll, send).
+        self.loop_period = DurationHistogram("io.loop_period_us")
+        self.work = DurationHistogram("io.work_us")
 
     @property
     def local_address(self) -> tuple[str, int]:
@@ -96,9 +105,18 @@ class MavlinkUdpDriver:
     def peer(self) -> tuple[str, int] | None:
         return self._peer
 
+    def timing(self) -> dict[str, HistogramSnapshot]:
+        """Snapshots of the I/O thread's histograms (any thread)."""
+        return {h.name: h.snapshot() for h in (self.loop_period, self.work)}
+
     @property
     def running(self) -> bool:
         return self._thread.is_alive()
+
+    def drop_received(self, until_us: int) -> None:
+        """Discard every datagram received before ``until_us``: PX4's telemetry and answers
+        stop reaching the link while it keeps sending (the telemetry-loss test)."""
+        self._drop_until_us = int(until_us)
 
     def start(self) -> None:
         """Open the socket and start the I/O thread (once)."""
@@ -137,9 +155,14 @@ class MavlinkUdpDriver:
         sock = self._socket
         assert sock is not None
         link, clock = self._link, self._clock
+        last: int | None = None
         try:
             while not self._stop.is_set():
                 readable, _, _ = select.select([sock], [], [], self._timeout_s)
+                start = clock()
+                if last is not None:
+                    self.loop_period.record(start - last)
+                last = start
                 if readable:
                     for _ in range(_MAX_BATCH):
                         try:
@@ -152,17 +175,21 @@ class MavlinkUdpDriver:
                         self.datagrams_in += 1
                         if self._endpoint.mode == "udpin":
                             self._peer = (str(address[0]), int(address[1]))
-                        link.receive(data, clock())
+                        now = clock()
+                        if now < self._drop_until_us:
+                            self.datagrams_dropped += 1
+                            continue
+                        link.receive(data, now)
                 packets = link.poll(clock())
                 peer = self._peer
-                if peer is None:
-                    continue  # udpin before the first datagram: nowhere to send yet
-                for packet in packets:
-                    try:
-                        sock.sendto(packet, peer)
-                        self.datagrams_out += 1
-                    except OSError:
-                        self.send_errors += 1
+                if peer is not None:  # udpin before the first datagram: nowhere to send yet
+                    for packet in packets:
+                        try:
+                            sock.sendto(packet, peer)
+                            self.datagrams_out += 1
+                        except OSError:
+                            self.send_errors += 1
+                self.work.record(clock() - start)
         except Exception as exc:  # the link failed: record it; PX4's own failsafe takes over
             self.errors.append(f"{type(exc).__name__}: {exc}")
             self._stop.set()
