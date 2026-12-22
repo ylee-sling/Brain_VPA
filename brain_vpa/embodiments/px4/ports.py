@@ -27,6 +27,7 @@ from ...contracts.buses import LatestValue
 from .clock import ClockEstimate, TimesyncEstimate
 
 __all__ = [
+    "HISTORY_SAMPLES",
     "ActuatorCommand",
     "Fallback",
     "LinkPorts",
@@ -132,9 +133,18 @@ class LinkStatus:
     timesync: TimesyncEstimate | None = None
 
 
+#: Pose samples the link keeps for capture-time pairing (about 0.6 s of ``ODOMETRY`` at 100 Hz).
+HISTORY_SAMPLES = 64
+
+
 @dataclass(frozen=True, slots=True)
 class LinkPorts:
-    """The six mailboxes of one adapter (see the module docstring for their writers)."""
+    """The seven mailboxes of one adapter (see the module docstring for their writers).
+
+    ``history`` holds the last :data:`HISTORY_SAMPLES` telemetry samples, oldest first, written
+    by the link together with ``telemetry``: the adapter pairs a camera frame with the pose
+    and state at its capture time from it (Milestone 14).
+    """
 
     commands: LatestValue[ActuatorCommand | None]
     telemetry: LatestValue[Px4Telemetry | None]
@@ -142,6 +152,7 @@ class LinkPorts:
     engage: LatestValue[bool]
     operator_fallback: LatestValue[Fallback]
     supervisor_fallback: LatestValue[Fallback]
+    history: LatestValue[tuple[Px4Telemetry, ...]]
 
     @staticmethod
     def create(*, enforce_ownership: bool = True) -> LinkPorts:
@@ -158,4 +169,5 @@ class LinkPorts:
             engage=box(False, "px4 engage request"),  # type: ignore[arg-type]
             operator_fallback=box(Fallback.NONE, "px4 operator fallback"),  # type: ignore[arg-type]
             supervisor_fallback=box(Fallback.NONE, "px4 supervisor fallback"),  # type: ignore[arg-type]
+            history=box((), "px4 telemetry history"),  # type: ignore[arg-type]
         )

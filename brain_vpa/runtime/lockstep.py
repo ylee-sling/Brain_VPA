@@ -136,6 +136,11 @@ class LockstepRunner:
 class ThreadedRunner:
     """Reflex and fast tiers on separate threads against the wall clock.
 
+    A decision needs a new observation (Algorithm 1, line 6): the fast thread decides only on an
+    observation captured later than the last one it decided on, and after a start at time 0 (a
+    camera source's capture time before its first frame). A period without one is a missed
+    decision (``missed_decisions``, Eq. (36)); the executor plays on the chunk it has.
+
     Args:
         schedule, clock, plant, reflex, fast: as for :class:`LockstepRunner`.
         governor: called on governor ticks with ``(tick, now_us)`` on the slow thread.
@@ -174,6 +179,7 @@ class ThreadedRunner:
         self._errors: list[BaseException] = []
         self.reflex_ticks = 0
         self.decisions = 0
+        self.missed_decisions = 0
         self.governor_steps = 0
         self.slow_ticks = 0
         self.max_reflex_lateness_us = 0
@@ -221,20 +227,28 @@ class ThreadedRunner:
             late = timing.histogram("decision.lateness_us")
             spacing = timing.histogram("decision.period_us")
             compute = timing.histogram("decision.compute_us")
+            age = timing.histogram("decision.observation_age_us")
             self._fast.record_chunk_ages(timing.histogram("chunk.age_us"))
         last: int | None = None
+        captured = 0  # capture time of the last observation decided on
         try:
             while not self._stop.is_set():
                 self._sleep_until(t0_us + index * period)
                 now = self._clock.now_us()
                 due = t0_us + index * period
                 index = max(index, (now - t0_us) // period)
-                self._fast.decide(index * self._schedule.n_d, now, self._plant.observe(now))
-                self.decisions += 1
+                observation = self._plant.observe(now)
                 index += 1
+                if observation.t_cap_us <= captured:
+                    self.missed_decisions += 1
+                    continue
+                captured = observation.t_cap_us
+                self._fast.decide((index - 1) * self._schedule.n_d, now, observation)
+                self.decisions += 1
                 if timing is not None:
                     late.record(now - due)
                     compute.record(self._clock.now_us() - now)
+                    age.record(max(now - observation.t_cap_us, 0))
                     if last is not None:
                         spacing.record(now - last)
                 last = now

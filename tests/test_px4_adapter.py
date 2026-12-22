@@ -672,7 +672,9 @@ def test_known_map_and_external_perception(spec: InterfaceSpec) -> None:
     ) == pytest.approx(0.3)
     assert known.clearance_m(np.array([0.0, 0.0, 1.5])) == pytest.approx(2.7)
     external = ExternalPerception(spec)
-    assert external.views(pose, 7)[0] == 7 and external.obstacles(pose).shape == (0, 3)
+    assert external.timed and not known.timed
+    # Before its first frame a timed source is captured at time 0, which no runner decides on.
+    assert external.views(pose, 7)[0] == 0 and external.obstacles(pose).shape == (0, 3)
     frame = np.full((spec.n_views, *spec.obs_shape), 0.5, dtype=np.float32)
     external.frames.publish((99, frame))
     assert external.views(pose, 7)[0] == 99

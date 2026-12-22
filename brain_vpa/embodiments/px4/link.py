@@ -94,7 +94,7 @@ from .mavlink import (
     SysStatus,
     Timesync,
 )
-from .ports import Fallback, LinkPorts, LinkState, LinkStatus, Px4Telemetry
+from .ports import HISTORY_SAMPLES, Fallback, LinkPorts, LinkState, LinkStatus, Px4Telemetry
 
 __all__ = ["Px4Link", "Setpoint", "apply_envelope"]
 
@@ -223,6 +223,7 @@ class Px4Link:
         self._odometry_rx_us: int | None = None
         self._attitude: tuple[AttitudeQuaternion, int] | None = None
         self._telemetry: Px4Telemetry | None = None
+        self._history: deque[Px4Telemetry] = deque(maxlen=HISTORY_SAMPLES)
         self._requests: dict[Command, _Request] = {}
         self._interval_done = cfg.link.odometry_interval_us == 0
         self.interval_outcome = "not requested" if self._interval_done else "pending"
@@ -322,8 +323,10 @@ class Px4Link:
         return {h.name: h.snapshot() for h in histograms}
 
     def release_writers(self) -> None:
-        """Hand the telemetry and status mailboxes to the thread that runs the link next."""
+        """Hand the telemetry, history and status mailboxes to the thread that runs the link
+        next."""
         self._ports.telemetry.release_writer()
+        self._ports.history.release_writer()
         self._ports.status.release_writer()
 
     def receive(self, data: bytes, now_us: int) -> None:
@@ -577,6 +580,8 @@ class Px4Link:
             px4_time_us=int(px4_time_us),
         )
         self._telemetry = sample
+        self._history.append(sample)
+        self._ports.history.publish(tuple(self._history))
         self._ports.telemetry.publish(sample)
 
     # -- states --------------------------------------------------------------------------------

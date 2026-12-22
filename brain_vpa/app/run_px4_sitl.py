@@ -37,6 +37,15 @@ Bring-up tests (Milestone 14, Phase A):
 
 The summary lists every change of the link's state and override with its time
 (``transitions``), so a fallback test shows the sequence it went through.
+
+Gazebo's camera (Milestone 14, phase B): ``--gazebo-world DIR`` flies a world written by
+``brain-vpa-gz-world`` and started by ``scripts/sitl_sim.sh`` on its frames (renderer 3, from
+the camera bridge at ``--camera-socket``, default ``$BVGZ_SOCKET``), with the world's cylinders
+as the shield's known map (D3), its waypoints and instruction, and the points from depth in
+shadow. The launcher waits up to ``--camera-wait`` seconds for frames before it engages. The
+summary's ``camera`` block has the receiver's counters, the simulation clock's real-time factor,
+how frames were paired with poses, the decisions missed for want of a new frame, and the
+shadow's comparison with the known map.
 """
 
 from __future__ import annotations
@@ -44,6 +53,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import os
 import threading
 import time
 from collections.abc import Callable, Sequence
@@ -57,15 +67,19 @@ from ..config import from_mapping, load_yaml
 from ..contracts.clock import SystemMonotonicClock
 from ..contracts.timing import TimingRecorder
 from ..drivers.fake_px4_udp import FakePx4UdpServer
+from ..drivers.gz_camera import DepthShadow, GazeboCameraReceiver
 from ..drivers.mavlink_udp import MavlinkUdpDriver
+from ..embodiments.gazebo.camera import PinholeCamera
+from ..embodiments.gazebo.world import GazeboCamera
 from ..embodiments.px4.adapter import PX4SITLPlantAdapter
 from ..embodiments.px4.config import Px4SitlConfig
 from ..embodiments.px4.fake import FakePx4Vehicle
 from ..embodiments.px4.frames import swap_enu_ned
 from ..embodiments.px4.link import Px4Link
-from ..embodiments.px4.perception import make_perception
+from ..embodiments.px4.perception import GazeboPerception, make_perception
 from ..embodiments.px4.ports import Fallback, LinkState
 from ..embodiments.px4.supervisor import PlantSupervisor
+from ..embodiments.rendering import GAZEBO_RENDERER
 from ..platform.jetson import device_profile, online_memory_plan
 from ..runtime.cortex_link import ProcessCortexLink
 from ..runtime.lockstep import ThreadedRunner
@@ -101,7 +115,9 @@ class SitlRuntime:
     driver: MavlinkUdpDriver
     cortex: ProcessCortexLink
     supervisor: PlantSupervisor
+    timing: TimingRecorder
     fake: FakePx4UdpServer | None = None
+    camera: GazeboCameraReceiver | None = None
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -112,8 +128,31 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--fake", action="store_true", help="fly the built-in fake PX4 instead")
     parser.add_argument("--engage", action="store_true", help="take offboard control and arm")
     parser.add_argument("--duration", type=float, default=20.0, help="seconds of flight")
-    parser.add_argument("--waypoints", default="4,0,1.5,0", help='"x,y,z,yaw;..." [m, rad], ENU')
-    parser.add_argument("--instruction", default="fly the waypoints in order")
+    parser.add_argument(
+        "--waypoints",
+        help='"x,y,z,yaw;..." [m, rad], ENU (default: the Gazebo world\'s, or "4,0,1.5,0")',
+    )
+    parser.add_argument(
+        "--instruction", help="default: the Gazebo world's, or 'fly the waypoints in order'"
+    )
+    parser.add_argument(
+        "--gazebo-world",
+        type=Path,
+        metavar="DIR",
+        help="a world of brain-vpa-gz-world that sitl_sim.sh runs: Gazebo's camera frames "
+        "(renderer 3), its cylinders as the known map, its waypoints and instruction",
+    )
+    parser.add_argument(
+        "--camera-socket",
+        default=os.environ.get("BVGZ_SOCKET"),
+        help="the camera bridge's socket (default $BVGZ_SOCKET; sitl_sim.sh env prints it)",
+    )
+    parser.add_argument(
+        "--camera-wait", type=float, default=60.0, help="seconds to wait for camera frames"
+    )
+    parser.add_argument(
+        "--no-depth-shadow", action="store_true", help="no points from depth in shadow"
+    )
     parser.add_argument("--obstacles", help='"x,y;x,y" cylinder centres [m]; overrides the YAML')
     parser.add_argument("--checkpoint", type=Path, help="fast-loop models.pt")
     parser.add_argument("--calibration", type=Path, help="directory written by brain-vpa-calibrate")
@@ -209,12 +248,51 @@ class _Watch:
             self._sample()
 
 
+def _gazebo_world(args: argparse.Namespace) -> dict[str, Any] | None:
+    """The manifest of ``--gazebo-world``; fills ``--waypoints`` and ``--instruction`` from it
+    when they were not given."""
+    if args.gazebo_world is None:
+        if args.waypoints is None:
+            args.waypoints = "4,0,1.5,0"
+        if args.instruction is None:
+            args.instruction = "fly the waypoints in order"
+        return None
+    manifest: dict[str, Any] = json.loads(
+        (args.gazebo_world / "world.json").read_text(encoding="utf-8")
+    )
+    if manifest.get("renderer") != GAZEBO_RENDERER:
+        raise SystemExit(f"{args.gazebo_world}: not a world of brain-vpa-gz-world")
+    mission = manifest.get("mission") or {}
+    if args.waypoints is None:
+        waypoints = mission.get("waypoints") or [[4.0, 0.0, 1.5, 0.0]]
+        args.waypoints = ";".join(",".join(f"{v:.6g}" for v in w) for w in waypoints)
+    if args.instruction is None:
+        args.instruction = mission.get("instruction", "fly the waypoints in order")
+    return manifest
+
+
 def build_sitl_runtime(args: argparse.Namespace) -> SitlRuntime:
-    """Assemble stack, adapter, link, UDP driver, cortex worker and supervisor (not started)."""
+    """Assemble stack, adapter, link, UDP driver, cortex worker and supervisor (not started),
+    and the camera receiver with ``--gazebo-world``."""
+    manifest = _gazebo_world(args)
     inputs = load_stack_inputs(args)
     cfg, models = inputs.cfg, inputs.models
     sitl = load_sitl_config(args.sitl_config)
     link_cfg, perception_cfg = sitl.link, sitl.perception
+    camera_cfg = GazeboCamera()
+    if manifest is not None:
+        scene = manifest["scene"]
+        camera_cfg = GazeboCamera(**{k: v for k, v in scene["camera"].items() if k != "focal_px"})
+        perception_cfg = dataclasses.replace(
+            perception_cfg,
+            source="gazebo",
+            renderer=GAZEBO_RENDERER,
+            obstacles_xy=tuple((float(x), float(y)) for x, y in scene["obstacles_xy"]),
+            obstacle_radius_m=float(scene["obstacle_radius_m"]),
+            fov_rad=camera_cfg.hfov_rad,
+            depth_range_m=camera_cfg.depth_far_m,
+            texture_seed=int(scene["seed"]),
+        )
     if args.fake:
         link_cfg = dataclasses.replace(link_cfg, connection="udpin:127.0.0.1:0")
     elif args.connection is not None:
@@ -226,7 +304,7 @@ def build_sitl_runtime(args: argparse.Namespace) -> SitlRuntime:
         )
         perception_cfg = dataclasses.replace(perception_cfg, obstacles_xy=centres)
     sitl = dataclasses.replace(sitl, link=link_cfg, perception=perception_cfg)
-    if perception_cfg.source == "known_map":  # frames of a bridge carry no renderer record
+    if perception_cfg.source in ("known_map", "gazebo"):  # an external bridge records none
         inputs.require_renderer(perception_cfg.renderer)
     spec = cfg.spec()
     device = device_profile(args.device_profile)
@@ -235,7 +313,34 @@ def build_sitl_runtime(args: argparse.Namespace) -> SitlRuntime:
         device, fast_loop_params=18.13e6 if args.tiny else sum(report.values()), cortex=None
     ).require()
     clock = SystemMonotonicClock()
-    adapter = PX4SITLPlantAdapter(spec, make_perception(spec, sitl.perception))
+    timing = TimingRecorder()
+    perception = make_perception(spec, sitl.perception)
+    adapter = PX4SITLPlantAdapter(spec, perception)
+    camera: GazeboCameraReceiver | None = None
+    if isinstance(perception, GazeboPerception):
+        if not args.camera_socket:
+            raise SystemExit("Gazebo's camera needs --camera-socket (or BVGZ_SOCKET)")
+        _, height, width = spec.obs_shape
+        pinhole = PinholeCamera(
+            width, height, camera_cfg.hfov_rad, camera_cfg.near_m, camera_cfg.depth_far_m
+        )
+
+        def pose_at(t_us: int) -> tuple[np.ndarray, np.ndarray] | None:
+            sample = adapter.sample_at(t_us)
+            if sample is None:
+                return None
+            return np.asarray(sample.position_enu), np.asarray(sample.attitude)
+
+        camera = GazeboCameraReceiver(
+            args.camera_socket,
+            perception,
+            clock=clock,
+            camera=pinhole,
+            n_views=spec.n_views,
+            timing=timing,
+            pose_at=pose_at,
+            shadow=None if args.no_depth_shadow else DepthShadow(pinhole, perception.clearance_m),
+        )
     link = Px4Link(sitl, adapter.ports)
     driver = MavlinkUdpDriver(
         link, sitl.link.connection, clock.now_us, poll_period_us=sitl.link.poll_period_us
@@ -263,7 +368,9 @@ def build_sitl_runtime(args: argparse.Namespace) -> SitlRuntime:
         planner_path="brain_vpa.cortex.planner:MockCortex",
         planner_kwargs={"waypoints": parse_waypoints(args.waypoints)},
     )
-    return SitlRuntime(stack, sitl, adapter, link, driver, cortex, supervisor)
+    return SitlRuntime(
+        stack, sitl, adapter, link, driver, cortex, supervisor, timing, camera=camera
+    )
 
 
 def _until(condition: Callable[[], bool], timeout_s: float, period_s: float = 0.02) -> bool:
@@ -323,6 +430,12 @@ def _summary(rt: SitlRuntime, runner: ThreadedRunner | None, notes: list[str]) -
         "supervisor_land_requested": rt.supervisor.land_requested_us is not None,
         "notes": notes,
     }
+    if rt.camera is not None:
+        result["camera"] = {
+            **rt.camera.status(),
+            "pairings": dict(rt.adapter.pairings),
+            "missed_decisions": None if runner is None else runner.missed_decisions,
+        }
     if rt.fake is not None:
         vehicle = rt.fake.vehicle
         result["fake_vehicle"] = {
@@ -374,8 +487,16 @@ def _timing_report(rt: SitlRuntime, runner: ThreadedRunner | None) -> dict[str, 
     status = rt.adapter.status
     x_stats = rt.stack.buses.x.stats()
     clock_map = rt.link.clock
+    camera = None
+    if rt.camera is not None:
+        camera = {
+            **rt.camera.status(),
+            "pairings": dict(rt.adapter.pairings),
+            "missed_decisions": None if runner is None else runner.missed_decisions,
+        }
     return {
-        "runtime": {} if runner is None or runner.timing is None else runner.timing.report(),
+        "runtime": rt.timing.report(),
+        "camera": camera,
         "link": {name: snap.summary() for name, snap in rt.link.timing().items()},
         "io": {name: snap.summary() for name, snap in rt.driver.timing().items()},
         "x_bus": {
@@ -428,6 +549,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     watch = _Watch(rt, clock, log=args.transitions_log)
     code = 0
     rt.driver.start()
+    if rt.camera is not None:
+        rt.camera.start()
     watch.start()
     try:
         if args.fake:
@@ -445,6 +568,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.connect_timeout,
         ):
             notes.append(f"no PX4 heartbeat and telemetry on {rt.sitl.link.connection}")
+            return 2
+        if rt.camera is not None and not rt.camera.wait_for_frames(1, args.camera_wait):
+            notes.append(f"no camera frames on {args.camera_socket} in {args.camera_wait:.0f} s")
             return 2
         if args.engage:
             # The runtime takes over in ACTIVE: during the bring-up its commands would not be
@@ -473,7 +599,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             except ValueError as exc:
                 notes.append(f"step response not identified: {exc}")
         else:
-            runner = rt.stack.threaded(timing=TimingRecorder())
+            runner = rt.stack.threaded(timing=rt.timing)
             budget = args.duration + args.land_timeout + 10.0
 
             def fly(the_runner: ThreadedRunner = runner) -> None:
@@ -532,6 +658,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             flight.join(timeout=10.0)
         rt.cortex.stop()
         rt.driver.stop()
+        if rt.camera is not None:
+            rt.camera.stop()
         if rt.fake is not None:
             rt.fake.stop()
         watch.stop()
