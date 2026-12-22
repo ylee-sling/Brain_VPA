@@ -11,14 +11,20 @@
 # shell's groups and environment: a server that already runs would pass on those of the login
 # that started it, which may predate a membership of the render group.
 #
+# A world written by brain-vpa-gz-world (phase B) has a world.env beside its world.sdf. Then
+# Gazebo finds the world's models first on its resource path, PX4 binds by name to the x500 the
+# world places (PX4_GZ_MODEL_NAME; -p does not apply), and the camera bridge
+# (scripts/gz_bridge.py, run by GZ_PYTHON, a Python with Gazebo's bindings) serves the camera on
+# the Unix socket SIM_DIR/I/camera.sock.
+#
 #   scripts/sitl_sim.sh start  [-i I] [-s gz|sih] [-w WORLD.sdf] [-p "x,y,z,r,p,y"] [-a AIRFRAME]
 #   scripts/sitl_sim.sh stop   [-i I]
 #   scripts/sitl_sim.sh status [-i I]
 #   scripts/sitl_sim.sh px4    [-i I] MODULE ARGS...   # PX4's console, e.g. commander mode auto:loiter
-#   scripts/sitl_sim.sh env    [-i I]                  # the environment for gz CLI calls
+#   scripts/sitl_sim.sh env    [-i I]                  # the environment for gz CLI calls and the socket
 #
 # Settings (environment): PX4 (PX4-Autopilot checkout with a build that has its Gazebo bridge),
-# SIM_DIR (logs and state; default ~/brain-vpa-pilot/sim), READY_TIMEOUT (seconds to wait until
+# GZ_PYTHON (default python3), SIM_DIR (logs and state; default ~/brain-vpa-pilot/sim), READY_TIMEOUT (seconds to wait until
 # PX4 is up, default 120: "Ready for takeoff", or its request for a ground station, which the
 # x500's NAV_DLL_ACT 2 puts first), and PX4_PARAM_<NAME>=<VALUE> (a PX4 parameter for this start;
 # the next start is back at the airframe's own). The world's name is read from the SDF.
@@ -32,7 +38,9 @@ set -uo pipefail
 : "${PX4:=$HOME/PX4-Autopilot}"
 : "${SIM_DIR:=$HOME/brain-vpa-pilot/sim}"
 : "${READY_TIMEOUT:=120}"
+: "${GZ_PYTHON:=python3}"
 BUILD="$PX4/build/px4_sitl_default"
+REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 
 usage() { sed -n '5,/^set /{/^#/s/^# \{0,1\}//p}' "$0"; exit 2; }
 die() { echo "sitl_sim: $*" >&2; exit 1; }
@@ -71,6 +79,19 @@ gz_env() {  # PX4's Gazebo environment (resource and plugin paths), without set 
 world_name() {  # the name attribute of the first <world> in an SDF
   sed -n 's/.*<world[^>]*name="\([^"]*\)".*/\1/p' "$1" | head -n 1
 }
+read_world_env() {  # read_world_env FILE: the BVGZ_ settings of a generated world (not sourced)
+  local key value
+  while IFS='=' read -r key value; do
+    case "$key" in
+      BVGZ_MODEL) model=$value ;;
+      BVGZ_RESOURCES) resources=$value ;;
+      BVGZ_CAMERA) camera=$value ;;
+    esac
+  done < <(grep -E '^BVGZ_[A-Z]+=' "$1")
+  [[ "$model" =~ ^[A-Za-z0-9_]+$ ]] || die "$1: BVGZ_MODEL must be letters, digits and underscores"
+  [[ "$resources" =~ ^[A-Za-z0-9_-]+$ ]] || die "$1: BVGZ_RESOURCES must be a directory name"
+  [[ "$camera" =~ ^[01]$ ]] || die "$1: BVGZ_CAMERA must be 0 or 1"
+}
 running() { [ -f "$dir/$1.pid" ] && kill -0 "$(cat "$dir/$1.pid")" 2> /dev/null; }
 tm() { tmux -L "$session" "$@"; }  # this instance's own tmux server
 topic_up() {  # topic_up TOPIC: Gazebo of this instance lists TOPIC
@@ -91,7 +112,7 @@ start() {
   [ -x "$BUILD/bin/px4" ] || die "no PX4 build at $BUILD"
   running gz || running px4 && die "instance $instance is already running (stop it first)"
   mkdir -p "$dir"
-  rm -f "$dir"/*.pid "$dir"/gz.log "$dir"/px4.log
+  rm -f "$dir"/*.pid "$dir"/gz.log "$dir"/px4.log "$dir"/bridge.log
   tm kill-server 2> /dev/null || true
   # PX4 keeps an instance's parameters between runs: start from the airframe's every time, so that
   # a PX4_PARAM_ of an earlier start does not linger.
@@ -113,23 +134,44 @@ start() {
     world="$(set +u && . "$env_file" && echo "${PX4_GZ_WORLDS:-$PX4/Tools/simulation/gz/worlds}")/default.sdf"
   fi
   [ -f "$world" ] || die "no world file $world"
-  local name
+  local name world_dir model="" resources="" camera=0
   name=$(world_name "$world")
   [ -n "$name" ] || die "no <world name=...> in $world"
+  world_dir=$(cd "$(dirname "$world")" && pwd)
+  if [ -f "$world_dir/world.env" ]; then
+    read_world_env "$world_dir/world.env"
+    [ "$pose" = "0,0,0,0,0,0" ] || echo "sitl_sim: $world places the vehicle itself; -p does not apply" >&2
+  fi
   local gps_delay=${PX4_PARAM_EKF2_GPS_DELAY:-0}
   [[ "$gps_delay" =~ ^[0-9]+([.][0-9]+)?$ ]] || die "PX4_PARAM_EKF2_GPS_DELAY must be a number of ms"
-  printf 'instance=%s\nsimulator=gz\nworld=%s\nworld_name=%s\npartition=%s\nmavlink_api=udp:%s\npose=%s\nairframe=%s\nekf2_gps_delay_ms=%s\n' \
-    "$instance" "$world" "$name" "$partition" "$((14540 + instance))" "$pose" "$airframe" "$gps_delay" > "$dir/instance.txt"
+  printf 'instance=%s\nsimulator=gz\nworld=%s\nworld_name=%s\npartition=%s\nmavlink_api=udp:%s\npose=%s\nairframe=%s\nekf2_gps_delay_ms=%s\nmodel=%s\ncamera_socket=%s\n' \
+    "$instance" "$world" "$name" "$partition" "$((14540 + instance))" "$pose" "$airframe" "$gps_delay" \
+    "${model:-x500_$instance (spawned by PX4)}" "$([ "$camera" = 1 ] && echo "$dir/camera.sock" || echo none)" > "$dir/instance.txt"
+  local gz_env_line="set +u; . \"$env_file\"; export GZ_PARTITION=$partition"
+  [ -n "$resources" ] && gz_env_line+="; export GZ_SIM_RESOURCE_PATH=\"$world_dir/$resources:\$GZ_SIM_RESOURCE_PATH\""
   # Gazebo: server only, running, headless rendering through EGL (no X server).
   tm new-session -d -s "$session" -n gz \
-    "bash -c 'set +u; . \"$env_file\"; export GZ_PARTITION=$partition; echo \$\$ > \"$dir/gz.pid\"; exec gz sim -s -r -v 2 --headless-rendering \"$world\"' > \"$dir/gz.log\" 2>&1"
+    "bash -c '$gz_env_line; echo \$\$ > \"$dir/gz.pid\"; exec gz sim -s -r -v 2 --headless-rendering \"$world\"' > \"$dir/gz.log\" 2>&1"
   local i
   for ((i = 0; i < 60; i++)); do topic_up "/world/$name/clock" && break; sleep 1; done
   topic_up "/world/$name/clock" || { tail -n 20 "$dir/gz.log"; die "Gazebo published no clock in 60 s"; }
-  # PX4: standalone (it does not start Gazebo), spawns x500 as x500_<instance>, no shell.
+  if [ "$camera" = 1 ]; then  # the camera bridge, before PX4, so that it sees the first frames
+    rm -f "$dir/camera.sock"
+    tm new-window -t "$session" -n bridge \
+      "bash -c 'export GZ_PARTITION=$partition; echo \$\$ > \"$dir/bridge.pid\"; exec \"$GZ_PYTHON\" \"$REPO/scripts/gz_bridge.py\" --world \"$name\" --model \"$model\" --socket \"$dir/camera.sock\"' > \"$dir/bridge.log\" 2>&1"
+  fi
+  # PX4: standalone (it does not start Gazebo), no shell. In a generated world it binds to the
+  # world's x500; otherwise it spawns x500 as x500_<instance>.
+  local px4_model="PX4_SIM_MODEL=gz_x500 PX4_GZ_MODEL_POSE=$pose"
+  [ -n "$model" ] && px4_model="PX4_GZ_MODEL_NAME=$model"
   tm new-window -t "$session" -n px4 \
-    "bash -c 'set +u; . \"$env_file\"; export GZ_PARTITION=$partition PX4_GZ_STANDALONE=1 PX4_SYS_AUTOSTART=$airframe PX4_SIM_MODEL=gz_x500 PX4_GZ_WORLD=$name PX4_GZ_MODEL_POSE=$pose PX4_PARAM_EKF2_GPS_DELAY=$gps_delay; echo \$\$ > \"$dir/px4.pid\"; exec \"$BUILD/bin/px4\" -i $instance -d' > \"$dir/px4.log\" 2>&1"
+    "bash -c 'set +u; . \"$env_file\"; export GZ_PARTITION=$partition PX4_GZ_STANDALONE=1 PX4_SYS_AUTOSTART=$airframe $px4_model PX4_GZ_WORLD=$name PX4_PARAM_EKF2_GPS_DELAY=$gps_delay; echo \$\$ > \"$dir/px4.pid\"; exec \"$BUILD/bin/px4\" -i $instance -d' > \"$dir/px4.log\" 2>&1"
   wait_ready
+  if [ "$camera" = 1 ]; then
+    for ((i = 0; i < 20; i++)); do [ -S "$dir/camera.sock" ] && break; sleep 0.5; done
+    running bridge && [ -S "$dir/camera.sock" ] || { tail -n 20 "$dir/bridge.log"; die "the camera bridge is not serving $dir/camera.sock"; }
+    echo "  bridge: serving $dir/camera.sock"
+  fi
 }
 
 wait_ready() {  # PX4 is up: "Ready for takeoff", or (NAV_DLL_ACT > 0) it asks for a ground station
@@ -149,7 +191,7 @@ wait_ready() {  # PX4 is up: "Ready for takeoff", or (NAV_DLL_ACT > 0) it asks f
 
 stop() {
   local p
-  for p in px4 gz; do  # PX4 first: it must not fly on without its simulator
+  for p in px4 bridge gz; do  # PX4 first: it must not fly on without its simulator
     if running "$p"; then
       kill -TERM "$(cat "$dir/$p.pid")" 2> /dev/null
       for _ in 1 2 3 4 5 6 7 8 9 10; do running "$p" || break; sleep 0.5; done
@@ -164,8 +206,9 @@ stop() {
 status() {
   local p
   [ -f "$dir/instance.txt" ] && sed 's/^/  /' "$dir/instance.txt"
-  for p in gz px4; do
+  for p in gz bridge px4; do
     [ "$p" = gz ] && grep -q '^simulator=sih' "$dir/instance.txt" 2> /dev/null && continue
+    [ "$p" = bridge ] && ! grep -q '^camera_socket=/' "$dir/instance.txt" 2> /dev/null && continue
     if running "$p"; then echo "  $p: running (pid $(cat "$dir/$p.pid"))"; else echo "  $p: not running"; fi
   done
   if running px4 && grep -q 'Ready for takeoff' "$dir/px4.log" 2> /dev/null; then
@@ -186,6 +229,9 @@ case "$command" in
     shift
     exec "$BUILD/bin/px4-$module" --instance "$instance" "$@"
     ;;
-  env) printf 'export GZ_PARTITION=%s\n' "$partition" ;;
+  env)
+    printf 'export GZ_PARTITION=%s\n' "$partition"
+    grep -q '^camera_socket=/' "$dir/instance.txt" 2> /dev/null && printf 'export BVGZ_SOCKET=%s\n' "$dir/camera.sock"
+    ;;
   *) usage ;;
 esac

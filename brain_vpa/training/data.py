@@ -73,7 +73,7 @@ import torch
 from torch import Tensor
 
 from ..contracts.packets import InterfaceSpec
-from ..embodiments.rendering import LEGACY_RENDERER, RENDERERS
+from ..embodiments.rendering import LEGACY_RENDERER, RECORDED_RENDERERS
 
 __all__ = [
     "LEGACY_NAMES",
@@ -601,7 +601,7 @@ def shard_renderer(path: str | Path) -> int | None:
     if not isinstance(scenario, dict):
         return None
     version = int(scenario.get("renderer", LEGACY_RENDERER))
-    if version not in RENDERERS:
+    if version not in RECORDED_RENDERERS:
         raise ValueError(f"{sidecar}: unknown renderer {version}")
     return version
 

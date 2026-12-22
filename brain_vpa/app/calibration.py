@@ -27,7 +27,7 @@ import yaml
 from ..association.projectors import LatentSupport
 from ..config import StackConfig, from_mapping, to_mapping
 from ..diencephalon.thalamus.ood import NOVEL_SUSTAIN, OodMonitor
-from ..embodiments.rendering import LEGACY_RENDERER
+from ..embodiments.rendering import LEGACY_RENDERER, RECORDED_RENDERERS
 from ..numerics import KnnScore
 from ..training.calibrate import clamp_uncertainty_sustain
 
@@ -130,7 +130,11 @@ def calibration_renderer(folder: Path) -> int | None:
     if not isinstance(summary, dict) or "renderer" not in summary:
         return LEGACY_RENDERER
     value = summary["renderer"]
-    return None if value is None else int(value)
+    if value is None:
+        return None
+    if int(value) not in RECORDED_RENDERERS:
+        raise ValueError(f"{path}: unknown renderer {value!r}")
+    return int(value)
 
 
 def calibrated_uncertainty_sustain(path: str | Path) -> int:

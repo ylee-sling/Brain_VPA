@@ -36,7 +36,7 @@ from .diencephalon.thalamus.encoder import (
     ViTBackbone,
     load_backbone_weights,
 )
-from .embodiments.rendering import LEGACY_RENDERER, RENDERERS
+from .embodiments.rendering import LEGACY_RENDERER, RECORDED_RENDERERS
 
 __all__ = [
     "LEGACY_ROUTING",
@@ -141,7 +141,7 @@ def checkpoint_renderer(payload: Mapping[str, Any]) -> int | None:
     value = payload["renderer"]
     if value is None:
         return None
-    if int(value) not in RENDERERS:
+    if int(value) not in RECORDED_RENDERERS:
         raise ValueError(f"unknown renderer {value!r} in the checkpoint")
     return int(value)
 

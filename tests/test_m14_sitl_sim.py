@@ -160,3 +160,88 @@ def test_the_gps_delay_can_be_set_and_sih_keeps_its_airframes(layout: dict[str, 
     assert _run(layout, "stop", "-i", "1").returncode == 0
     refused = _run(layout, "start", "-i", "1", PX4_PARAM_EKF2_GPS_DELAY="soon")
     assert refused.returncode != 0 and "must be a number of ms" in refused.stderr
+
+
+_GZ_RECORDING = r"""#!/usr/bin/env bash
+# gz stand-in that records the server's resource path.
+case "$1" in
+  topic) echo /clock; echo /world/default/clock ;;
+  sim) echo "$GZ_SIM_RESOURCE_PATH" > "$STUB_STATE/gz.resource_path"
+       trap 'exit 0' TERM; while :; do sleep 0.1; done ;;
+esac
+"""
+_BRIDGE_PYTHON = r"""#!/usr/bin/env bash
+# GZ_PYTHON stand-in: records the bridge's arguments and serves its socket.
+echo "$@" > "$STUB_STATE/bridge.args"
+echo "$GZ_PARTITION" > "$STUB_STATE/bridge.partition"
+sock=""
+while [ $# -gt 0 ]; do [ "$1" = --socket ] && sock=$2; shift; done
+exec python3 -c 'import signal, socket, sys, time
+s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(1)
+signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
+while True: time.sleep(0.1)' "$sock"
+"""
+
+
+def _generated_world(root: Path, env_text: str) -> Path:
+    world = root / "worlds" / "7"
+    (world / "models").mkdir(parents=True)
+    (world / "world.sdf").write_text('<sdf><world name="default"></world></sdf>\n')
+    (world / "world.env").write_text(env_text)
+    return world
+
+
+def test_a_generated_world_binds_px4_by_name_and_serves_the_camera(
+    layout: dict[str, str], tmp_path: Path
+) -> None:
+    stubs = Path(layout["PATH"].split(":")[0])
+    _executable(stubs / "gz", _GZ_RECORDING)
+    _executable(tmp_path / "gzpython", _BRIDGE_PYTHON)
+    world = _generated_world(
+        tmp_path,
+        "# generated\nBVGZ_WORLD=default\nBVGZ_MODEL=x500_0\nBVGZ_RESOURCES=models\nBVGZ_CAMERA=1\n",
+    )
+    started = _run(
+        layout,
+        "start",
+        "-i",
+        "2",
+        "-w",
+        str(world / "world.sdf"),
+        GZ_PYTHON=str(tmp_path / "gzpython"),
+    )
+    assert started.returncode == 0, started.stdout + started.stderr
+    state = Path(layout["STUB_STATE"])
+    env = _px4_env(layout)
+    assert env["PX4_GZ_MODEL_NAME"] == "x500_0" and "PX4_SIM_MODEL" not in env
+    assert "PX4_GZ_MODEL_POSE" not in env and env["PX4_GZ_WORLD"] == "default"
+    resource_path = (state / "gz.resource_path").read_text().strip()
+    assert resource_path.startswith(f"{world}/models:")  # the world's models come first
+    sim = Path(layout["SIM_DIR"]) / "2"
+    args = (state / "bridge.args").read_text().split()
+    assert args[0].endswith("scripts/gz_bridge.py")
+    assert args[1:] == ["--world", "default", "--model", "x500_0", "--socket", f"{sim}/camera.sock"]
+    assert (state / "bridge.partition").read_text().strip() == "brainvpa_2"
+    assert f"camera_socket={sim}/camera.sock" in (sim / "instance.txt").read_text()
+    assert "bridge: serving" in started.stdout
+    printed = _run(layout, "env", "-i", "2").stdout
+    assert f"export BVGZ_SOCKET={sim}/camera.sock" in printed
+    pids = {p: int((sim / f"{p}.pid").read_text()) for p in ("gz", "bridge", "px4")}
+    stopped = _run(layout, "stop", "-i", "2")
+    assert stopped.returncode == 0 and not any(_alive(pid) for pid in pids.values())
+
+
+@pytest.mark.parametrize(
+    "line",
+    ["BVGZ_MODEL=x500;touch /tmp/x", "BVGZ_RESOURCES=../elsewhere", "BVGZ_CAMERA=yes"],
+)
+def test_a_world_env_that_is_not_a_generated_worlds_is_refused(
+    layout: dict[str, str], tmp_path: Path, line: str
+) -> None:
+    good = {"BVGZ_MODEL": "x500_0", "BVGZ_RESOURCES": "models", "BVGZ_CAMERA": "0"}
+    key = line.split("=", 1)[0]
+    text = "".join(f"{k}={v}\n" for k, v in good.items() if k != key) + line + "\n"
+    world = _generated_world(tmp_path, text)
+    started = _run(layout, "start", "-i", "4", "-w", str(world / "world.sdf"))
+    assert started.returncode != 0 and key in started.stderr
+    assert not (Path(layout["STUB_STATE"]) / "px4.env").exists()  # nothing was started
