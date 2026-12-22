@@ -205,6 +205,10 @@ stopped by the tool; `--simulator fake` for a dry run without PX4 or Gazebo), wi
 swapped in for each mission, the outcome from Gazebo's true pose and a timing-validity record
 per flight; `brain-vpa-sitl --gazebo-world DIR --engage --record OUT` writes the shard of a
 running world's mission, and `scripts/pilot_sitl.sh` is run 5 (`docs/PX4_SITL.md`).
+Real-time behaviour (phase D): `--gc`, `--switch-interval-us`, `--affinity-reserve` and
+`--shadow-every` set the flying process's interpreter, every flight's record holds the reflex
+period, the garbage collector's pauses and the command gaps they cover, and
+`scripts/timing_sweep.sh` sweeps the settings and the number of simulators on the box.
 
 ## Evaluation and data collection
 

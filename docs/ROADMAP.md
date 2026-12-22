@@ -51,7 +51,12 @@ capture time, a decision per new frame, depth points in shadow, renderer 3, the 
 aligned; G1-G11, 30 tests; on the L4 2026-12-22) and phase C (missions in real time: a session
 per simulator, a hold writer between missions, worlds swapped in, the outcome from Gazebo's
 true pose, timing validity per flight, `--plant px4_gazebo` for the mission tools,
-`brain-vpa-sitl --record`, `scripts/pilot_sitl.sh`; U1-U10).
+`brain-vpa-sitl --record`, `scripts/pilot_sitl.sh`; U1-U10; block C on the L4 2026-12-22: the
+expert 50 of 50, the exit not met on timing alone) and phase D (the flying process's interpreter
+as a setting: the garbage collector, the switch interval, CPU affinity, the depth shadow's rate;
+records that tell a late tick from a stopped process; validity by outcome, H1 as targets; the
+pose test at 10 degrees on Gazebo; the depth shadow in arrays; a chunk's arrival at its
+publication in real time; the timing sweep; J1-J8).
 
 ## Next: from pre-training to Stage S1
 
@@ -75,9 +80,9 @@ true pose, timing validity per flight, `--plant px4_gazebo` for the mission tool
      (`eval-*-geometric-sustain5`).
    - The clocked cortex arm (A1.clocked) can fall behind when a replan takes longer than its
      period; its M8 test flies a world without a blocker.
-1. **Run 5 on Gazebo frames** (Milestone 14): phase C's block on the NCP box (eight recorded
-   episodes, the expert on 50 development worlds: at least 45 with no collision and valid
-   timing), phase D's timing sweep, then `scripts/pilot_sitl.sh`.
+1. **Run 5 on Gazebo frames** (Milestone 14): phase D's timing sweep on the NCP box (block D:
+   the interpreter's settings, `ell_max` from the measured chunk age, the number of simulators
+   that keep the timing), then `scripts/pilot_sitl.sh` with those settings.
 2. **Data.** Collect expert and on-policy episodes with `brain-vpa-collect` (M8): iteration 0
    with the expert driving, then DAgger iterations with trained checkpoints; on PX4 SITL in
    Gazebo with `--plant px4_gazebo` (or `brain-vpa-sitl --record` on a running world).

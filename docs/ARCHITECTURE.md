@@ -38,7 +38,9 @@ brain_vpa/
   config.py             L3  StackConfig and YAML loading
   analysis.py           L3  Corollary 1
   runtime/              L3  reflex_loop.py, fast_loop.py, governor_loop.py, cortex_link.py,
-                            lockstep.py
+                            lockstep.py, interpreter.py (a flying process's garbage
+                            collector, switch interval and CPU affinity; the collector's
+                            pauses)
   drivers/              L3  mavlink_udp.py (I/O thread of the PX4 link), fake_px4_udp.py,
                             gz_camera.py (I/O thread of Gazebo's camera, depth in shadow),
                             fake_gz_bridge.py (a fake camera bridge and PX4 in one process)
@@ -59,8 +61,8 @@ brain_vpa/
                             flights), imagery.py (F3's aliasing and sensitivity checks),
                             realtime.py (missions in real time on PX4 SITL in Gazebo: a
                             session per simulator, the hold writer, the outcome from the true
-                            pose, timing validity); probe.py and expert.py run inside the
-                            brainstem tick
+                            pose, timing validity), timing_sweep.py (phase D's sweep summary);
+                            probe.py and expert.py run inside the brainstem tick
   verification/         L4  source_scan.py, suites.py, report.py
 configs/                    quadrotor_px4_sitl.yaml, sitl_px4.yaml, train_stage1.yaml,
                             train_pdown.yaml, train_stage2.yaml, consolidation.yaml,
@@ -153,7 +155,11 @@ is a separate process because Gazebo's Python bindings belong to the system's Py
 the camera thread share `embodiments/gazebo/wire.py`, which therefore imports the standard
 library only. Real-time missions (`eval/realtime.py`) keep one adapter, link and camera thread
 per simulator across missions and build a new stack per mission on them; between two stacks a
-hold writer is the command mailbox's writer, so the link always has a fresh command.
+hold writer is the command mailbox's writer, so the link always has a fresh command. The
+process's interpreter settings (`runtime/interpreter.py`) apply from a session's first opening
+to its close: the threads that write commands (reflex, hold writer, MAVLink I/O) start on a
+reserved CPU when one is set, every other thread and child process on the rest, and the garbage
+collector can be frozen after the warm-up and kept off while a stack flies.
 
 ## Buses
 

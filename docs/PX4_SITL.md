@@ -202,6 +202,36 @@ of the plumbing; its frames are renderer 2's look). On a world started by hand,
 writes its DAgger shard. `scripts/pilot_sitl.sh` is run 5: run 4's protocol (`pilot.sh`) with
 every flight on `SIMS` simulators.
 
+### Real-time behaviour (Milestone 14, phase D)
+
+A flying process runs its threads under one interpreter lock, and its record says how they
+fared (`docs/DECISIONS.md` J1-J8): the reflex thread's period and skipped ticks (its lateness is
+measured from the newest tick due, so a stall never shows there), the I/O loop's period, the
+depth shadow's time per frame, the garbage collector's pauses, every command gap of two ticks
+or more with the part of it a collection covers, the box's CPU load, the process's CPU and
+memory, where each thread ran, and the bins of the main histograms. The interpreter is a setting
+of the plant, on every tool that flies it:
+
+```bash
+--gc flight                 # default | freeze (freeze the start-up state) | flight (also no automatic collection in flight)
+--switch-interval-us 1000   # the interpreter's switch interval (default 5000)
+--affinity-reserve 1        # the last CPU for the command writers; the simulators (SIM_CPUS) and the rest on the others
+--shadow-every 5            # the depth shadow on every fifth frame; 0: off
+```
+
+A chunk arrives on the X-bus when the fast thread publishes it, so its age includes the
+decision's compute (J7). A flight is timing-invalid when its timing could have changed its
+outcome (the real-time factor, chunk age against `ell_max`, missed decisions against Eq. (36),
+a link fallback, a stale
+hand-over, recorder drops); Hypothesis 1's setpoint gap, decision compute and decision age are
+reported against their targets. `scripts/timing_sweep.sh OUT_DIR` is block D: the expert on 20
+development worlds per cell, one factor at a time, then 1 to 4 simulators (about 1.5 h on the
+L4, resumable; `SIMULATOR=fake TINY=1 EPISODES=2` dry-runs it), and
+`python -m brain_vpa.eval.timing_sweep OUT_DIR` its summary: per cell the outcomes, the
+verdicts, the pooled percentiles, the collector, the CPU load, and `ell_max` re-set from the
+pooled chunk age with Eq. (36)'s tolerance and Proposition 4's speed at that age.
+`scripts/pilot_sitl.sh` passes `REALTIME_ARGS` to every flying tool.
+
 ## Frames
 
 | | Stack | PX4 |
@@ -289,7 +319,8 @@ line reached 76 ms at its 99th percentile, and the map check went down to -61 ms
 * Gazebo's camera runs in generated worlds, and the mission tools fly them in real time. Here
   the cameras rendered in software (real-time factor 0.35-0.42 with one camera, 0.13 during
   missions), so the timing of the camera path and the missions' outcomes are the NCP L4's to
-  measure; the timing gates are provisional until phase D.
+  measure (block C: the expert flew 50 of 50). Run 5's interpreter settings, `ell_max` and the
+  number of simulators wait for block D's sweep.
 * The SITL launcher runs the mock planner in a worker process; the token budget of an LLM
   planner is not yet forwarded to the worker.
 * The fake PX4 is a protocol and frame model, not a flight model: no thrust, drag, wind or
