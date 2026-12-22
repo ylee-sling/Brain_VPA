@@ -37,7 +37,7 @@ and read data sets larger than host RAM. `brain-vpa-eval` runs the paired ablati
 | Tests | 404 passing (`pytest`), strict `mypy`, `ruff` |
 | Trained weights | **none**: nothing has been trained beyond one-step smoke runs on synthetic data |
 | Closed-loop results, latency, power, memory on a Jetson | **not measured**: budget figures below are analytic or planning values |
-| Plant | kinematic mock quadrotor (Stage S0); PX4 SITL adapter (MAVLink offboard), tested against a built-in fake PX4 and flown against PX4 v1.17.0, with its SIH simulator and in Gazebo Harmonic; the C++ reflex tier is Stage S1 work |
+| Plant | kinematic mock quadrotor (Stage S0); PX4 SITL adapter (MAVLink offboard), tested against a built-in fake PX4 and flown against PX4 v1.17.0, with its SIH simulator and in Gazebo Harmonic, on Gazebo's camera in generated worlds; the C++ reflex tier is Stage S1 work |
 | `llama.cpp`, TensorRT-LLM and CLIP adapters, Jetson sysfs sensor | written; exercised against test doubles only, not against real weights or a board |
 
 ## Architecture
@@ -190,8 +190,14 @@ hovers, then lands on its own), `--drop-telemetry S,D` (PX4's messages lost for 
 `--kill-cortex-after S`, `--step-response steps.npz` (the plant's `T_dead` and `T_lag`) and
 `--timing-report timing.json` (latency, period, chunk age and setpoint-gap distributions,
 PX4's clock and messages). The link has flown PX4 v1.17.0, with SIH and in Gazebo (here and on
-the NCP L4 server), through the fallbacks of `docs/PX4_SITL.md`, except the descent for a PX4 that refuses its land mode (fake
-PX4 only).
+the NCP L4 server), through the fallbacks of `docs/PX4_SITL.md`, except the descent for a PX4
+that refuses its land mode (fake PX4 only).
+
+On Gazebo's own camera (Milestone 14, phase B): `brain-vpa-gz-world --seed 7 --out DIR` writes
+a scenario's world (its cylinders on a textured ground under a skyline, the x500 with an RGB-D
+sensor), `scripts/sitl_sim.sh start -w DIR/world.sdf` runs it with the camera bridge, and
+`brain-vpa-sitl --gazebo-world DIR --engage` flies the stack on its frames (renderer 3), each
+paired with the pose of its capture time, with the points from depth in shadow.
 
 ## Evaluation and data collection
 

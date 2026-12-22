@@ -43,10 +43,12 @@ Gate labels (P1-P10, L1, C1, V1-V5) follow the paper and its verification script
 Total: 448 tests (four of them check that the YAML files state the defaults), strict `mypy` on 121 source files, `ruff` clean, readiness report 12/12.
 
 In progress, M14 Gazebo and PX4 SITL in the loop: phase 0 (milestones as poses, the
-per-flight UNCERTAINTY sustain by default; `docs/DECISIONS.md` Y1-Y6, 14 tests) and phase A
+per-flight UNCERTAINTY sustain by default; `docs/DECISIONS.md` Y1-Y6, 14 tests), phase A
 (PX4 bring-up, PX4's clock and run-time timing, flown against PX4 v1.17.0 with SIH and in
-Gazebo, here and on the NCP L4 server; Z1-Z10, 19 tests). With them: 481 tests, strict `mypy`
-on 123 source files.
+Gazebo, here and on the NCP L4 server; Z1-Z10, 19 tests) and phase B (worlds generated from
+scenarios, Gazebo's camera through a bridge process, frames paired with the pose of their
+capture time, a decision per new frame, depth points in shadow, renderer 3, the compass
+aligned; G1-G10, 30 tests). With them: 511 tests, strict `mypy` on 131 source files.
 
 ## Next: from pre-training to Stage S1
 

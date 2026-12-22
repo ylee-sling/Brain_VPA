@@ -117,7 +117,8 @@ that are settings, not noise (measured on a scripted flight of 54 s at up to 1 m
   falls from 0.15 m to 0.05-0.09 m (here and on the NCP L4 server).
 * Its yaw is 5-6 degrees off in hover, and 0-4 while the vehicle moves, when GPS corrects it
   in part. At the default world's coordinates Gazebo's magnetometer simulates a declination of
-  -2.5 degrees and PX4 corrects for +3.4. A yaw tolerance has to leave room for it.
+  -2.5 degrees and PX4 corrects for +3.4. The x500 of a generated world (below) mounts its
+  magnetometer turned by the difference, and its yaw at rest is within 0.2 degrees.
 
 Bring-up tests of the launcher:
 
@@ -142,8 +143,36 @@ Waypoints and obstacle centres are in the stack's world frame: ENU metres relati
 EKF origin (x east, y north, z up). With `perception.source: known_map` the views and the
 shield's obstacle points are rendered from the cylinders in `perception.obstacles_xy` (or
 `--obstacles "x,y;x,y"`); they must match the simulator world, and PX4's default world has
-none. Camera frames from Gazebo need a bridge that publishes into `ExternalPerception`; that
-bridge is not part of this release.
+none. Gazebo's own camera frames come with a generated world (next section).
+
+### Gazebo's camera in a generated world (Milestone 14, phase B)
+
+`brain-vpa-gz-world` writes the Gazebo world of a scenario: PX4's default world with the
+scenario's cylinders, a textured ground and a skyline (the look of renderer 2 for the same
+seed), the x500 at the scenario's start with Brain-VPA's RGB-D sensor (160 x 128, 1.5 rad, 50 Hz,
+depth to 8 m, fixed to `base_link`) and its compass mount, and a probe camera for oracle views
+(`docs/DECISIONS.md`, G1-G4). `sitl_sim.sh` sees the world's `world.env` and binds PX4 to that
+x500 by name, and starts the camera bridge (`scripts/gz_bridge.py`, run by `GZ_PYTHON`, a Python
+with Gazebo's bindings), which serves the camera, Gazebo's clock and the vehicle's true pose on
+the Unix socket `SIM_DIR/I/camera.sock`. `brain-vpa-sitl --gazebo-world` flies the world on
+those frames (renderer 3): the camera receiver maps each frame's simulation time onto the
+stack's clock, the adapter pairs it with the pose and state of that time, the fast loop decides
+only on a new frame, the shield reads the world's cylinders, and the points from depth run in
+shadow (G5-G10).
+
+```bash
+brain-vpa-gz-world --seed 7 --out ~/brain-vpa-pilot/worlds/7            # --no-cylinders: open
+GZ_PYTHON=/usr/bin/python3 scripts/sitl_sim.sh start -i 0 -w ~/brain-vpa-pilot/worlds/7/world.sdf
+eval "$(scripts/sitl_sim.sh env -i 0)"                                    # GZ_PARTITION, BVGZ_SOCKET
+brain-vpa-sitl --gazebo-world ~/brain-vpa-pilot/worlds/7 --engage --duration 30 --checkpoint ...
+scripts/sitl_sim.sh stop -i 0
+```
+
+The summary's `camera` block counts the frames (published, dropped before the clock, corrupt),
+gives Gazebo's real-time factor, how frames were paired with poses and the decisions missed for
+want of a new frame, and the shadow's comparison of the depth points' clearance with the known
+map's. The timing report adds the frames' latency from capture, the bridge-to-stack transport,
+their period and the conversion. A checkpoint or calibration of another renderer is refused.
 
 ## Frames
 
@@ -229,7 +258,10 @@ line reached 76 ms at its 99th percentile, and the map check went down to -61 ms
   L4 server), and tested against the fake PX4 (virtual time and loopback UDP). The offboard
   descent after a refused land mode and a hard refusal (`DENIED`, `FAILED`) have run on the
   fake only: PX4 gave neither.
-* No camera bridge: `known_map` perception only.
+* Gazebo's camera runs in generated worlds; missions, `--record` and the tools on Gazebo
+  (`brain-vpa-collect`, `-eval`, `-calibrate-wake`) follow in phase C. Here the cameras rendered
+  in software (real-time factor 0.35-0.42), so the timing of the camera path is the NCP L4's to
+  measure.
 * The SITL launcher runs the mock planner in a worker process; the token budget of an LLM
   planner is not yet forwarded to the worker.
 * The fake PX4 is a protocol and frame model, not a flight model: no thrust, drag, wind or
