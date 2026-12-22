@@ -541,6 +541,7 @@ come from block B.
 | G8 | **A decision needs a new frame** (the plan's choice). The threaded runner decides only on an observation captured later than the last one it decided on, and after time 0; a period without one counts as a missed decision (Eq. (36)) and the executor plays on. A timed source returns a blank frame at time 0 before its first frame (also `ExternalPerception`, which returned the request time). | Algorithm 1, line 6. Deciding again on the same frame would publish chunks from an old observation as new. |
 | G9 | **Depth points in shadow** (D3). Each frame's depth is unprojected through the pinhole model at the pose of its capture time (every second row and column), returns below -0.08 m are dropped as ground, and the rest go into a voxel memory (0.1 m voxels, kept 2 s, at most 4,096) that `GazeboPerception.depth_points` publishes. When the known map has an obstacle within 4 m, the memory's horizontal clearance is compared with the map's. The shield reads the known map. | The ground lies at -0.23 m in the stack's frame (PX4's altitude is 0 at `base_link` resting on the ground). In the seed-7 world here, over 1,267 frames: clearance error 0.042 m at the median, 0.052 m at the 95th percentile, 0.054 m at most, and no near obstacle unseen. Synthetic pinhole depth of known cylinders reproduces the map's clearance within a voxel, and wrong intrinsics do not (test). |
 | G10 | **Renderer 3** (F3b): Gazebo's camera. Checkpoints, shards, calibrations and scenarios may record 1, 2 or 3; the procedural renderer, the mock plant and the known-map perception draw 1 and 2 and refuse 3; the perception source `gazebo` requires 3, and `brain-vpa-sitl --gazebo-world` refuses a checkpoint or calibration of another renderer. | The tensors have the same shape, so a model trained on renderer 2 would run on Gazebo's frames without error. |
+| G11 | **Depth stays point-sampled at silhouettes** (decided on block B's 200 poses, below). The range channel and the points from depth come from Gazebo's depth image as it is rendered; colour keeps its 4 samples. | On the L4, a 1 mm move or a 0.05 degree turn moved a cylinder's silhouette by about a tenth of a pixel, and the pixels whose centres it crossed changed by up to 0.87 (26 and 61 of 200 poses above 0.25; renderer 2, with exact coverage, none); colour, bounded by its samples, by up to 0.42 (10 and 30 poses). Only an average makes depth continuous there, and an averaged depth at an edge is a point on no surface: the shield's points from depth would gain phantom obstacles (they agree with the known map now: 0.063 m at the 95th percentile, nothing unseen), and no RGB-D sensor reports one (stereo leaves holes and fattens edges; time of flight mixes them, with noise). Depth rendered twice at one pose was identical at all 200 poses, and none of 764 frames aliased. The thresholds such flips could disturb (`tau`, `kappa_stale`, `theta_0`, the UNCERTAINTY sustain) are split-conformal over flights on these frames, so flips can cost arrival power, not their bounds. Revisited if run 5's Stage 1 validation (F4's `hover_dstale`, `stretch_local`) or the oracle's arrival power comes out well below run 4's on renderer 2: then a 2 x 2 supersampled depth image, averaged into the range channel and min-pooled for the shield's points, which needs frames whose colour and depth carry their own sizes on the wire. |
 
 The stack on Gazebo's frames here (seed-7 world, tiny stack, 25 s, real-time factor 0.35): frames
 at 50 Hz of simulation time arrived 18 times a second, 94 ms after their capture at the median;
@@ -552,6 +553,37 @@ random poses: no frame was identical to another, a 1 mm move changed a pixel by 
 (renderer 2: 0.098 and none). Gazebo anti-aliases colour with 4 samples and depth not at all, so
 a silhouette that crosses a pixel's centre flips its range. Rendering the same pose twice changed
 colour by 0.043 (shadows), depth not at all.
+
+Block B on the NCP L4 (2026-12-22, 13 minutes; Gazebo rendered on the GPU through EGL,
+`GL_RENDERER = NVIDIA L4`):
+
+* **Worlds** seed 7 and seed 7 without cylinders: both valid (`gz sdf -k`).
+* **Compass and estimate** (G3): the declination PX4 receives is +3.34 degrees (-0.07 off). In
+  the truth flight, yaw -0.1 degrees at rest and 0.3 / 2.7 / 4.2 degrees in flight (median,
+  95th percentile, largest); horizontal error 0.023 / 0.049 / 0.075 m, with the estimate 7 ms
+  behind the vehicle and PX4's clock 3.8 ms behind Gazebo's. The plant from the true velocity:
+  `T_dead` 140 ms, `T_lag` 534 ms (from the stack's estimate 180 and 621).
+* **Pairing** (G7), 1,292 frames (613 moving): the paired sample's PX4 time 6.0 ms behind the
+  frame at the median, the newest sample's 4.0 ms; 0.039 m at the 95th percentile while moving
+  for both, and 0.94 degrees of yaw. Frames arrive 5.6 ms after their capture here, so the newest
+  sample is about as old as the frame; pairing keeps them together when the latency grows (94 ms
+  in software rendering).
+* **Camera** at a real-time factor of 1.0: latency 5.6 / 6.3 ms (median, 99th percentile; 645
+  ms once, at the start), period 20.5 ms, transport 0.7 ms; 2,136 frames, none corrupt.
+* **The stack on Gazebo's frames** (seed-7 world, 30 s, landed): 1,815 decisions and none
+  missed (G8), every pose paired by interpolation; observation and chunk age 12.8 / 13.3 /
+  13.7 ms (median, 99th percentile, largest), decision compute 2.9 / 3.9 / 11.7 ms, reflex
+  lateness 0.1 / 0.8 / 2.3 ms, no late chunk of 1,815 against `ell_max` 45 ms. The depth shadow
+  over 2,370 frames (G9): clearance error 0.034 / 0.063 / 0.066 m, nothing unseen, nothing 1 m
+  farther.
+* **F3** on 764 frames of 20 expert episodes: the most common frame 0.26 % (at rest), none
+  aliased. At 200 random poses, a 1 mm move changed a pixel by 0.87 at most (depth; colour
+  0.42; median 0.031) and 26 poses by more than 0.25 (10 in colour); a 0.05 degree turn by 0.87
+  (colour 0.41; median 0.13), 61 poses (30 in colour); the same pose rendered twice changed
+  colour by 0.051 at most (152 poses not at all) and depth never (G11). A probe frame took 0.27 s.
+
+Phase B's exit holds on the L4: 50 Hz frames at the encoder's shape with capture times on the
+stack's clock, and no frame identical to a frame more than 5 cm or 1 degree away.
 
 ## Not in this release
 
