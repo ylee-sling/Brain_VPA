@@ -93,7 +93,7 @@ from .realtime import (
     realtime_mission_stack,
 )
 from .recorder import RunLog, RunRecorder
-from .registry import ARRIVAL_M, RuntimeOptions, apply_overrides
+from .registry import ARRIVAL_M, RuntimeOptions, apply_overrides, pose_yaw_rad
 from .scenarios import Scenario, ScenarioConfig, episode_seed, make_scenario, scenario_seeds
 
 __all__ = [
@@ -179,7 +179,10 @@ class DaggerConfig:
             raise ValueError("tag must be letters, digits, '-' or '_'")
 
     def runtime_options(self) -> RuntimeOptions:
-        return dataclasses.replace(RuntimeOptions(), **self.runtime)
+        """``runtime``, with the pose test's yaw tolerance of the plant unless it sets one
+        (:func:`~brain_vpa.eval.registry.pose_yaw_rad`)."""
+        runtime = {"precondition_yaw_rad": pose_yaw_rad(self.plant), **self.runtime}
+        return dataclasses.replace(RuntimeOptions(), **runtime)
 
 
 _TAG_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")

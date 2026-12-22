@@ -75,7 +75,16 @@ from .realtime import (
     realtime_mission_stack,
 )
 from .recorder import RunLog, RunRecorder
-from .registry import ARMS, ARRIVAL_M, FAMILIES, Arm, RuntimeOptions, apply_overrides, flatten
+from .registry import (
+    ARMS,
+    ARRIVAL_M,
+    FAMILIES,
+    Arm,
+    RuntimeOptions,
+    apply_overrides,
+    flatten,
+    pose_yaw_rad,
+)
 from .scenarios import Scenario, ScenarioConfig, episode_seed, make_scenario, scenario_seeds
 
 __all__ = [
@@ -180,7 +189,10 @@ class EvalConfig:
             raise ValueError("arms must be distinct")
 
     def base_runtime(self) -> RuntimeOptions:
-        return dataclasses.replace(RuntimeOptions(), **self.runtime)
+        """The base runtime options: ``runtime``, with the pose test's yaw tolerance of the
+        plant unless ``runtime`` sets one (:func:`~brain_vpa.eval.registry.pose_yaw_rad`)."""
+        runtime = {"precondition_yaw_rad": pose_yaw_rad(self.plant), **self.runtime}
+        return dataclasses.replace(RuntimeOptions(), **runtime)
 
     def reference(self, family: str) -> str:
         return self.references.get(family, FAMILIES[family].reference)

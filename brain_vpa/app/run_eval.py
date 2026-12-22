@@ -50,7 +50,7 @@ from typing import Any
 from ..config import StackConfig, from_mapping, load_yaml
 from ..embodiments.rendering import LEGACY_RENDERER, RENDERER_VERSION, RENDERERS
 from ..eval.dagger import BOOTSTRAP_RUNTIME, BOOTSTRAP_STACK
-from ..eval.registry import ARMS, FAMILIES, POSE_YAW_RAD
+from ..eval.registry import ARMS, FAMILIES, GAZEBO_POSE_YAW_RAD, POSE_YAW_RAD
 from ..eval.report import write_report
 from ..eval.runner import EvalConfig, run_paired
 from ..models import TINY_MODEL, ModelConfig
@@ -164,7 +164,8 @@ def add_goal_arguments(parser: argparse.ArgumentParser) -> None:
         help="yaw tolerance of the pose test (Milestone 14): the waypoint's yaw within DEG of "
         "the vehicle's in the geometric and combined gates' precondition, in tau's arrival set "
         "and in the reports' arrivals (default "
-        f"{math.degrees(POSE_YAW_RAD):g}); 'off' tests position only, as before",
+        f"{math.degrees(POSE_YAW_RAD):g} on the mock, {math.degrees(GAZEBO_POSE_YAW_RAD):g} "
+        "on px4_gazebo); 'off' tests position only, as before",
     )
     parser.add_argument(
         "--goal",

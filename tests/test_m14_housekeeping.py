@@ -13,6 +13,8 @@
   arrivals of the reports. The false-pass ball stays a distance.
 * Y4 A milestone segment holds the decision at which its gate fired; flights report pose
   arrivals and the firing delay.
+* J1 (phase D) The pose test's yaw tolerance is 10 degrees on the Gazebo plant, 13 on the
+  mock, and a tolerance set explicitly stands on either.
 """
 
 from __future__ import annotations
@@ -44,7 +46,8 @@ from brain_vpa.contracts.world import Pose, leg_bearing
 from brain_vpa.cortex.planner import SIDESTEP, MockCortex
 from brain_vpa.cortex.text import HashTextEncoder
 from brain_vpa.embodiments.quadrotor import QuadrotorEmbodiment
-from brain_vpa.eval.dagger import BOOTSTRAP_RUNTIME, BOOTSTRAP_STACK
+from brain_vpa.embodiments.rendering import GAZEBO_RENDERER
+from brain_vpa.eval.dagger import BOOTSTRAP_RUNTIME, BOOTSTRAP_STACK, DaggerConfig
 from brain_vpa.eval.expert import ExpertConfig, PrivilegedExpert
 from brain_vpa.eval.missions import (
     MissionConfig,
@@ -60,6 +63,7 @@ from brain_vpa.eval.recorder import RunLog, RunRecorder
 from brain_vpa.eval.registry import (
     ARMS,
     ARRIVAL_M,
+    GAZEBO_POSE_YAW_RAD,
     POSE_YAW_RAD,
     RuntimeOptions,
     apply_overrides,
@@ -584,3 +588,19 @@ def test_expert_faces_the_waypoints_yaw_when_it_arrives_around_a_blocker(
     old_log, old, _ = _flight(tiny_cfg, AROUND_ALONE, expert=M13_HEADING)
     assert old.success and not old.collision
     assert _goal_entry_yaw_error(old_log, AROUND_ALONE) > math.radians(30)
+
+
+def test_the_yaw_tolerance_is_ten_degrees_on_gazebo_and_thirteen_on_the_mock() -> None:
+    gazebo = EvalConfig(plant="px4_gazebo", scenario=ScenarioConfig(renderer=GAZEBO_RENDERER))
+    assert math.isclose(GAZEBO_POSE_YAW_RAD, math.radians(10.0))
+    assert gazebo.base_runtime().precondition_yaw_rad == GAZEBO_POSE_YAW_RAD
+    assert EvalConfig().base_runtime().precondition_yaw_rad == POSE_YAW_RAD  # run 4's
+    collect = DaggerConfig(plant="px4_gazebo", scenario=ScenarioConfig(renderer=GAZEBO_RENDERER))
+    assert collect.runtime_options().precondition_yaw_rad == GAZEBO_POSE_YAW_RAD
+    assert DaggerConfig().runtime_options().precondition_yaw_rad == POSE_YAW_RAD
+    # A tolerance set explicitly stands on either plant (control), position only included.
+    for runtime in ({"precondition_yaw_rad": 0.5}, {"precondition_yaw_rad": None}):
+        options = EvalConfig(
+            plant="px4_gazebo", scenario=ScenarioConfig(renderer=GAZEBO_RENDERER), runtime=runtime
+        ).base_runtime()
+        assert options.precondition_yaw_rad == runtime["precondition_yaw_rad"]

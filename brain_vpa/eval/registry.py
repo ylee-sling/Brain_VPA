@@ -40,6 +40,7 @@ __all__ = [
     "ARMS",
     "ARRIVAL_M",
     "FAMILIES",
+    "GAZEBO_POSE_YAW_RAD",
     "KINDS",
     "POSE_YAW_RAD",
     "Arm",
@@ -49,6 +50,7 @@ __all__ = [
     "arm",
     "arms_of",
     "flatten",
+    "pose_yaw_rad",
 ]
 
 T = TypeVar("T")
@@ -64,6 +66,18 @@ T = TypeVar("T")
 #: (``docs/DECISIONS.md``, Y3 and Y6).
 ARRIVAL_M = 0.5
 POSE_YAW_RAD = math.radians(13.0)
+#: The same rule on PX4 SITL in Gazebo (Milestone 14, phase C, block C on the NCP L4): the x500
+#: entered the arrival box within 5.3 degrees at the 95th percentile over 50 development worlds
+#: (seeds 700,000 to 700,049), so the rule gives its floor, 10 degrees. The mock plant keeps 13,
+#: so that run 4's comparisons stay as they were (``docs/DECISIONS.md``, J1).
+GAZEBO_POSE_YAW_RAD = math.radians(10.0)
+
+
+def pose_yaw_rad(plant: str) -> float:
+    """The pose test's yaw tolerance on ``plant`` [rad]: ``GAZEBO_POSE_YAW_RAD`` on
+    ``px4_gazebo``, ``POSE_YAW_RAD`` on the others."""
+    return GAZEBO_POSE_YAW_RAD if plant == "px4_gazebo" else POSE_YAW_RAD
+
 
 KINDS = ("runtime", "training", "calibration", "consolidation", "hardware", "missing")
 _RUNNABLE = ("runtime", "training", "calibration")
@@ -86,7 +100,9 @@ class RuntimeOptions:
             the waypoint lies within ``precondition_radius_m`` in the body frame (A5) and, with
             ``precondition_yaw_rad``, its yaw within that of the vehicle's.
         precondition_yaw_rad: yaw tolerance of the precondition and of the reports' arrivals
-            [rad] (Milestone 14, the pose test); ``None`` tests position only, as before.
+            [rad] (Milestone 14, the pose test); ``None`` tests position only, as before. The
+            evaluation and collection configurations default it per plant
+            (:func:`pose_yaw_rad`).
         goal_support: ``"none"`` or ``"retrieval"``: goals outside the latent support are
             replaced by the nearest admissible stored latent (A10).
         admissibility: the D-bus refuses goals outside the latent support (G1, A10).
