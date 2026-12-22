@@ -45,10 +45,13 @@ Total: 448 tests (four of them check that the YAML files state the defaults), st
 In progress, M14 Gazebo and PX4 SITL in the loop: phase 0 (milestones as poses, the
 per-flight UNCERTAINTY sustain by default; `docs/DECISIONS.md` Y1-Y6, 14 tests), phase A
 (PX4 bring-up, PX4's clock and run-time timing, flown against PX4 v1.17.0 with SIH and in
-Gazebo, here and on the NCP L4 server; Z1-Z10, 19 tests) and phase B (worlds generated from
+Gazebo, here and on the NCP L4 server; Z1-Z10, 19 tests), phase B (worlds generated from
 scenarios, Gazebo's camera through a bridge process, frames paired with the pose of their
 capture time, a decision per new frame, depth points in shadow, renderer 3, the compass
-aligned; G1-G10, 30 tests). With them: 511 tests, strict `mypy` on 131 source files.
+aligned; G1-G11, 30 tests; on the L4 2026-12-22) and phase C (missions in real time: a session
+per simulator, a hold writer between missions, worlds swapped in, the outcome from Gazebo's
+true pose, timing validity per flight, `--plant px4_gazebo` for the mission tools,
+`brain-vpa-sitl --record`, `scripts/pilot_sitl.sh`; U1-U10).
 
 ## Next: from pre-training to Stage S1
 
@@ -72,12 +75,12 @@ aligned; G1-G10, 30 tests). With them: 511 tests, strict `mypy` on 131 source fi
      (`eval-*-geometric-sustain5`).
    - The clocked cortex arm (A1.clocked) can fall behind when a replan takes longer than its
      period; its M8 test flies a world without a blocker.
-1. **Gazebo camera bridge** (Milestone 14): the same pipeline on rendered sensor frames.
+1. **Run 5 on Gazebo frames** (Milestone 14): phase C's block on the NCP box (eight recorded
+   episodes, the expert on 50 development worlds: at least 45 with no collision and valid
+   timing), phase D's timing sweep, then `scripts/pilot_sitl.sh`.
 2. **Data.** Collect expert and on-policy episodes with `brain-vpa-collect` (M8): iteration 0
-   with the expert driving, then DAgger iterations with trained checkpoints. In PX4 SITL this
-   needs the collector attached to the threaded `brain-vpa-sitl` run (the recorder already
-   drains on the slow thread; the launcher has no `--record` option yet) and a world whose
-   obstacles the expert knows.
+   with the expert driving, then DAgger iterations with trained checkpoints; on PX4 SITL in
+   Gazebo with `--plant px4_gazebo` (or `brain-vpa-sitl --record` on a running world).
 3. **Stage 1 and Stage 2 training** with the commands in the README. Validation reports
    representation health on `40 x 64 = 2560 >= 10 d` held-out latents (effective rank,
    per-dimension scale) in `train.jsonl`. Before full-scale runs, smoke-test both stages on
@@ -88,8 +91,9 @@ aligned; G1-G10, 30 tests). With them: 511 tests, strict `mypy` on 131 source fi
 5. **Calibration** on held-out data of the target domain: conformal `tau`, dispersion
    thresholds, k-NN banks, plant delays, latency profile per power mode.
 6. **PX4 SITL in the loop** (Milestone 14): the adapter has flown PX4 v1.17.0 with SIH and in
-   Gazebo, here and on the NCP L4 server (`docs/PX4_SITL.md`, Z1-Z10); next a Gazebo camera
-   bridge for `perception.source: external`, and a `MissionSuite` on it for the promotion gate.
+   Gazebo, here and on the NCP L4 server (`docs/PX4_SITL.md`, Z1-Z10), on Gazebo's camera
+   (G1-G11) and through missions in real time (U1-U10); next a `MissionSuite` on it for the
+   promotion gate.
 7. **Measurements on the boards**: sustained DRAM bandwidth per power mode, resident memory
    with the quantised planner loaded, decision latency and age, power and junction temperature.
    These replace the planning values in `platform/jetson.py` and `hypothalamus/profiles.py`.

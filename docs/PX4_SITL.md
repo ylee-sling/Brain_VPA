@@ -174,6 +174,34 @@ want of a new frame, and the shadow's comparison of the depth points' clearance 
 map's. The timing report adds the frames' latency from capture, the bridge-to-stack transport,
 their period and the conversion. A checkpoint or calibration of another renderer is refused.
 
+### Missions in real time (Milestone 14, phase C)
+
+The mission tools fly PX4 SITL in Gazebo in real time with `--plant px4_gazebo`: each worker
+starts its own simulator (`sitl_sim.sh` instance `--sim-instance + k`, so UDP `14540 + I`),
+keeps it for all its missions, and stops it at the end (`brain_vpa/eval/realtime.py`,
+`docs/DECISIONS.md` U1-U10). Per mission the vehicle is ferried back to the start in an empty
+world by a hold writer that keeps the link fed (no HOVER or LAND between missions), the
+mission's world is swapped in, a new stack is built on the session's link with its own cortex
+worker, and the outcome comes from Gazebo's true pose (a contact is the x500's reach, 0.39 m,
+from a cylinder; a contact restarts the simulator). Every flight carries a timing record and a
+validity verdict (real-time factor, setpoint gap, decision compute, chunk age, missed decisions,
+link fallbacks, the hand-overs), which shard sidecars and reports keep.
+
+```bash
+COMMON=(--plant px4_gazebo --px4 ~/PX4-Autopilot --gz-python /usr/bin/python3 --worlds ~/brain-vpa-pilot/worlds)
+brain-vpa-collect --out data/dagger --episodes 100 --tiny "${COMMON[@]}" --sim-instance 0
+brain-vpa-eval --policy expert --gate geometric --tiny --split dev --seed-base 700000 \
+  --episodes 50 --workers 2 --threads 1 "${COMMON[@]}" --out runs/expert-gazebo
+brain-vpa-calibrate-wake --checkpoint runs/it0/stage2/best.pt --calibration runs/it0/calibration \
+  --flights 50 --workers 2 --threads 1 "${COMMON[@]}"
+```
+
+`--simulator fake` replaces PX4 and Gazebo by the fake PX4 and a fake camera bridge (a dry run
+of the plumbing; its frames are renderer 2's look). On a world started by hand,
+`brain-vpa-sitl --gazebo-world DIR --engage --record OUT` flies that world's mission once and
+writes its DAgger shard. `scripts/pilot_sitl.sh` is run 5: run 4's protocol (`pilot.sh`) with
+every flight on `SIMS` simulators.
+
 ## Frames
 
 | | Stack | PX4 |
@@ -258,10 +286,10 @@ line reached 76 ms at its 99th percentile, and the map check went down to -61 ms
   L4 server), and tested against the fake PX4 (virtual time and loopback UDP). The offboard
   descent after a refused land mode and a hard refusal (`DENIED`, `FAILED`) have run on the
   fake only: PX4 gave neither.
-* Gazebo's camera runs in generated worlds; missions, `--record` and the tools on Gazebo
-  (`brain-vpa-collect`, `-eval`, `-calibrate-wake`) follow in phase C. Here the cameras rendered
-  in software (real-time factor 0.35-0.42), so the timing of the camera path is the NCP L4's to
-  measure.
+* Gazebo's camera runs in generated worlds, and the mission tools fly them in real time. Here
+  the cameras rendered in software (real-time factor 0.35-0.42 with one camera, 0.13 during
+  missions), so the timing of the camera path and the missions' outcomes are the NCP L4's to
+  measure; the timing gates are provisional until phase D.
 * The SITL launcher runs the mock planner in a worker process; the token budget of an LLM
   planner is not yet forwarded to the worker.
 * The fake PX4 is a protocol and frame model, not a flight model: no thrust, drag, wind or

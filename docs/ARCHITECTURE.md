@@ -40,7 +40,8 @@ brain_vpa/
   runtime/              L3  reflex_loop.py, fast_loop.py, governor_loop.py, cortex_link.py,
                             lockstep.py
   drivers/              L3  mavlink_udp.py (I/O thread of the PX4 link), fake_px4_udp.py,
-                            gz_camera.py (I/O thread of Gazebo's camera, depth in shadow)
+                            gz_camera.py (I/O thread of Gazebo's camera, depth in shadow),
+                            fake_gz_bridge.py (a fake camera bridge and PX4 in one process)
   training/             L3  vicreg.py, losses.py, data.py, shards.py (memory-mapped episode
                             cache), loader.py (split, step-indexed batches, prefetching
                             loader), common.py (configs, resume, fit loop),
@@ -49,20 +50,25 @@ brain_vpa/
   app/                  L4  assembly.py (composition root), calibration.py (one meaning of
                             --calibration), run_brain_vpa.py, run_px4_sitl.py,
                             consolidate.py, collect_dagger.py, run_eval.py, calibrate_wake.py,
-                            gz_world.py (brain-vpa-gz-world)
+                            gz_world.py (brain-vpa-gz-world), gazebo_plant.py (--plant
+                            px4_gazebo of the mission tools)
   eval/                 L4  stats.py, scenarios.py, registry.py (Table 6), missions.py,
                             runner.py (paired runner, worker processes), report.py,
                             recorder.py, dagger.py, baselines.py, wake.py (theta_0 of
                             Eq. 27, tau of Lemma 1 and kappa_stale of Eq. 37 from held-out
-                            flights), imagery.py (F3's aliasing and sensitivity checks);
-                            probe.py and expert.py run inside the brainstem tick
+                            flights), imagery.py (F3's aliasing and sensitivity checks),
+                            realtime.py (missions in real time on PX4 SITL in Gazebo: a
+                            session per simulator, the hold writer, the outcome from the true
+                            pose, timing validity); probe.py and expert.py run inside the
+                            brainstem tick
   verification/         L4  source_scan.py, suites.py, report.py
 configs/                    quadrotor_px4_sitl.yaml, sitl_px4.yaml, train_stage1.yaml,
                             train_pdown.yaml, train_stage2.yaml, consolidation.yaml,
                             dagger.yaml, eval_ablations.yaml
 scripts/                    run_px4_sitl.py, sitl_sim.sh (one PX4 simulator: Gazebo or SIH),
                             gz_bridge.py (Gazebo's camera to a Unix socket; its own process,
-                            under Gazebo's Python), pilot.sh (the one-day GPU pilot)
+                            under Gazebo's Python), pilot.sh (the one-day GPU pilot),
+                            pilot_sitl.sh (run 5: the pilot on PX4 SITL in Gazebo)
 tests/                      one file per milestone, test_px4_adapter.py
 ```
 
@@ -102,6 +108,8 @@ party.
 | PX4 link (I/O thread) | 1 ms poll and every datagram | `drivers/mavlink_udp.py`, `embodiments/px4/link.py` | the MAVLink socket; PX4 telemetry, telemetry history and link status mailboxes; the clock map of PX4's time and the link's timing histograms |
 | Gazebo camera (I/O thread) | every packet of the bridge | `drivers/gz_camera.py` | the camera socket; the frames and depth-points mailboxes of `GazeboPerception`; the simulation clock track; the voxel memory; the `camera.*` histograms |
 | Camera bridge | own process | `scripts/gz_bridge.py` | Gazebo's subscriptions; the socket's send queue |
+| Hold writer (between real-time missions) | `delta_b` | `eval/realtime.py` (`HoldWriter`) | the adapter's command mailbox while no stack runs (it is handed over with `release_writer`) |
+| Mission monitor (real-time missions) | 20 ms | `eval/realtime.py` (`RealtimeSession.fly`) | the mission's outcome from Gazebo's true pose; the hand-over measurements |
 | Operator | main thread | `app/run_px4_sitl.py` | `engage` and the operator's fallback request |
 
 Every cross-tier value travels through a `LatestValue` mailbox or a bounded `SpscRing`; neither
@@ -143,7 +151,9 @@ newest frame and its capture time, which the camera thread derives from Gazebo's
 while the shield keeps the newest pose. The fast loop decides only on a new frame. The bridge
 is a separate process because Gazebo's Python bindings belong to the system's Python; it and
 the camera thread share `embodiments/gazebo/wire.py`, which therefore imports the standard
-library only.
+library only. Real-time missions (`eval/realtime.py`) keep one adapter, link and camera thread
+per simulator across missions and build a new stack per mission on them; between two stacks a
+hold writer is the command mailbox's writer, so the link always has a fresh command.
 
 ## Buses
 

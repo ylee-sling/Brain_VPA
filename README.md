@@ -199,6 +199,13 @@ sensor), `scripts/sitl_sim.sh start -w DIR/world.sdf` runs it with the camera br
 `brain-vpa-sitl --gazebo-world DIR --engage` flies the stack on its frames (renderer 3), each
 paired with the pose of its capture time, with the points from depth in shadow.
 
+Missions in real time (Milestone 14, phase C): `brain-vpa-collect`, `brain-vpa-eval` and
+`brain-vpa-calibrate-wake` take `--plant px4_gazebo`, one simulator per worker (started and
+stopped by the tool; `--simulator fake` for a dry run without PX4 or Gazebo), with a world
+swapped in for each mission, the outcome from Gazebo's true pose and a timing-validity record
+per flight; `brain-vpa-sitl --gazebo-world DIR --engage --record OUT` writes the shard of a
+running world's mission, and `scripts/pilot_sitl.sh` is run 5 (`docs/PX4_SITL.md`).
+
 ## Evaluation and data collection
 
 ### DAgger collection
