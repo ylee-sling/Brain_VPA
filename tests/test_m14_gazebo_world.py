@@ -34,11 +34,15 @@ from brain_vpa.embodiments.gazebo.textures import (
 )
 from brain_vpa.embodiments.gazebo.world import (
     MAGNETOMETER_YAW_RAD,
+    SUN_ELEVATION_RAD,
     TOPICS,
+    WORLD_FORMAT,
     GazeboCamera,
     GazeboScene,
     ground_mesh,
     patch_x500,
+    sky_mesh,
+    texture_names,
     write_world,
 )
 from brain_vpa.embodiments.px4.config import PerceptionConfig
@@ -165,6 +169,17 @@ def test_textures_follow_the_seed_and_renderer_2() -> None:
     assert GROUND_PERIOD_M == 32.0
 
 
+def test_the_sky_closes_the_skyline_ring_overhead() -> None:
+    lines = sky_mesh(60.0, 60.0, 8).splitlines()
+    vertices = [tuple(map(float, line.split()[1:])) for line in lines if line.startswith("v ")]
+    assert vertices[0] == (0.0, 0.0, 60.0) and len(vertices) == 9
+    assert all(z == 60.0 and math.hypot(x, y) == pytest.approx(60.0) for x, y, z in vertices[1:])
+    faces = [line for line in lines if line.startswith("f ")]
+    assert len(faces) == 8 and "vn 0 0 -1" in lines  # facing down, towards the vehicle
+    names = texture_names(12, 2)  # control: another seed, other names
+    assert names["ground"] == "textures/ground_12.png" and names != texture_names(7, 2)
+
+
 def test_ground_mesh_repeats_the_texture_every_period() -> None:
     lines = ground_mesh(64.0).splitlines()
     uv = [tuple(map(float, line.split()[1:])) for line in lines if line.startswith("vt ")]
@@ -203,10 +218,33 @@ def test_world_files_and_cylinders_at_the_scenario(
         geometry = links[f"cylinder_{k:02d}"].find("collision/geometry/cylinder")
         assert geometry is not None and float(geometry.findtext("radius", "")) == 0.3
     assert len([n for n in links if n and n.startswith("cylinder_")]) == len(scenario.obstacles_xy)
+    # Everything that differs between worlds is in the scenery (phase C: a swapped scenery must
+    # look as a fresh world does): the seed in every texture's name, the sun, the sky overhead.
+    names = texture_names(7, len(scenario.obstacles_xy))
+    used = {e.text for e in sdf.iter("albedo_map")}
+    assert used == set(names.values()) and all("_7" in n for n in used)
+    for relative in names.values():
+        assert (files.models / "brain_vpa_scenery" / relative).is_file(), relative
+    assert world.find("light[@type='directional']") is None  # the world's sun is gone
+    sun = links["sun"].find("light")
+    assert sun is not None and sun.get("type") == "directional" and sun.get("name") == "sun"
+    assert sun.findtext("cast_shadows") == "true"
+    textures = scenery_textures(7, len(scenario.obstacles_xy))
+    direction = [float(v) for v in sun.findtext("direction", "").split()]
+    elevation = SUN_ELEVATION_RAD
+    expected = [
+        -math.cos(elevation) * math.cos(textures.sun_azimuth_rad),
+        -math.cos(elevation) * math.sin(textures.sun_azimuth_rad),
+        -math.sin(elevation),
+    ]
+    assert direction == pytest.approx(expected, abs=1e-6)
+    assert links["sky"].findtext("visual/geometry/mesh/uri") == "meshes/sky.obj"
+    assert links["sky"].findtext("visual/cast_shadows") == "false"
     env = files.env.read_text().splitlines()
     assert "BVGZ_MODEL=x500_0" in env and "BVGZ_RESOURCES=models" in env and "BVGZ_CAMERA=1" in env
     manifest = json.loads(files.manifest.read_text())
     assert manifest["renderer"] == GAZEBO_RENDERER and manifest["topics"] == dict(TOPICS)
+    assert manifest["format"] == WORLD_FORMAT == 2
     assert manifest["mission"]["waypoints"] == [list(w) for w in scenario.waypoints]
     for relative in manifest["files"]:
         assert (files.directory / relative).is_file(), relative
@@ -238,7 +276,7 @@ def test_generated_worlds_are_bitwise_equal_across_processes(
         trees.append(_tree(out))
     assert trees[0] == trees[1]  # two processes, two places: the same bytes
     differ = {k for k in trees[0] if trees[0][k] != trees[2].get(k)}
-    assert "models/brain_vpa_scenery/textures/ground.png" in differ  # control: another seed
+    assert "models/brain_vpa_scenery/textures/ground_11.png" in differ  # control: another seed
 
 
 def test_x500_patch_mounts_the_camera_and_the_compass(px4_files: tuple[Path, Path]) -> None:

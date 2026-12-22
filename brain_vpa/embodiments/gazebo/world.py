@@ -11,8 +11,9 @@ texture seed) into a directory that ``scripts/sitl_sim.sh`` starts::
     world.env      what sitl_sim.sh needs: the world's and the vehicle's names
     world.json     the scene, the camera, the topics and the files' digests
     models/
-      brain_vpa_scenery/   the ground's look, the cylinders and the skyline (static); a mission
-                           swaps it while the vehicle stands on PX4's ground plane
+      brain_vpa_scenery/   the ground's look, the cylinders, the skyline, the sky overhead and
+                           the sun (static); a mission swaps it while the vehicle stands on
+                           PX4's ground plane
       brain_vpa_x500_base/ PX4's x500_base with the RGB-D sensor and the compass mounting yaw
       brain_vpa_x500/      PX4's x500 (motor plugins) on brain_vpa_x500_base
       brain_vpa_probe/     a static RGB-D camera that renders on request (oracle views)
@@ -21,6 +22,15 @@ texture seed) into a directory that ``scripts/sitl_sim.sh`` starts::
 by relative paths, so a directory is a pure function of the scene and of PX4's files: the same
 inputs give the same bytes in any process and in any place. sitl_sim.sh puts ``models/`` first
 on Gazebo's resource path; the x500's meshes stay PX4's (``model://x500_base``).
+
+**Everything that differs between worlds is in the scenery model** (Milestone 14, phase C), so
+that a scenery swapped into a running simulator looks as the world does when started fresh:
+Gazebo keeps a texture it has loaded under its file name and shows it again for another file of
+that name (seen in phase C: a swapped world kept the first world's ground, cylinders and
+skyline), so every texture carries the seed in its name; the sun is a light of the scenery
+(PX4's sun, with the world's azimuth), and a disc of the zenith's colour closes the skyline ring
+overhead, where the world's background colour would stay the first world's. The meshes are the
+same for every world.
 
 Frames are ENU (x east, y north, z up), as in the stack and in Gazebo. The vehicle starts with its
 model origin on the ground at the scenario's start; PX4 binds to it by name
@@ -42,6 +52,7 @@ body's z axis cancels it; nothing else in the vehicle changes.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import math
@@ -51,6 +62,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 from ..rendering import GAZEBO_RENDERER
 from .textures import (
     GROUND_PERIOD_M,
@@ -59,6 +72,7 @@ from .textures import (
     SceneryTextures,
     encode_png,
     scenery_textures,
+    to_uint8,
 )
 
 __all__ = [
@@ -66,13 +80,16 @@ __all__ = [
     "PROBE_MODEL",
     "SCENERY_MODEL",
     "TOPICS",
+    "WORLD_FORMAT",
     "WORLD_NAME",
     "GazeboCamera",
     "GazeboScene",
     "WorldFiles",
     "ground_mesh",
     "patch_x500",
+    "sky_mesh",
     "skyline_mesh",
+    "texture_names",
     "write_world",
 ]
 
@@ -93,6 +110,9 @@ FILL_LIGHT = 0.4
 AMBIENT_LIGHT = 0.6
 #: Elevation of the sun [rad]; its azimuth is the world's (renderer 2's sun).
 SUN_ELEVATION_RAD = 0.9
+#: Version of the world directory's layout (``world.json``'s ``format``): 2 since phase C (the
+#: seed in every texture's name, the sun and the sky in the scenery).
+WORLD_FORMAT = 2
 #: Where the probe camera waits between requests (below the ground) [m].
 PROBE_PARK = (0.0, 0.0, -20.0)
 #: Gazebo topics of the cameras (Gazebo puts a leading slash in front).
@@ -270,6 +290,38 @@ def skyline_mesh(
     return "\n".join(lines) + "\n"
 
 
+def sky_mesh(
+    radius_m: float = SKYLINE_RADIUS_M,
+    height_m: float = SKYLINE_HEIGHT_M,
+    segments: int = _SKYLINE_SEGMENTS,
+) -> str:
+    """OBJ text of the sky overhead: a disc of ``radius_m`` at ``height_m`` facing down, which
+    closes the skyline ring (one colour: every texture coordinate is the image's centre)."""
+    lines = ["# Brain-VPA sky (Milestone 14)", f"v 0 0 {_num(height_m)}"]
+    for k in range(segments):
+        angle = 2.0 * math.pi * k / segments
+        x, y = radius_m * math.cos(angle), radius_m * math.sin(angle)
+        lines.append(f"v {_num(x)} {_num(y)} {_num(height_m)}")
+    lines += ["vt 0.5 0.5", "vn 0 0 -1"]
+    for k in range(segments):
+        a, b = 2 + k, 2 + (k + 1) % segments
+        lines.append(f"f 1/1/1 {b}/1/1 {a}/1/1")  # counter-clockwise seen from below
+    return "\n".join(lines) + "\n"
+
+
+def texture_names(seed: int, n_cylinders: int) -> dict[str, str]:
+    """The scenery's texture files of world ``seed`` (relative to its model): the seed is in
+    every name, since Gazebo reuses a loaded texture for any later file of the same name."""
+    names = {
+        "ground": f"textures/ground_{seed}.png",
+        "skyline": f"textures/skyline_{seed}.png",
+        "sky": f"textures/sky_{seed}.png",
+    }
+    for k in range(n_cylinders):
+        names[f"cylinder_{k:02d}"] = f"textures/cylinder_{seed}_{k:02d}.png"
+    return names
+
+
 # -- SDF elements --------------------------------------------------------------------------------
 
 
@@ -381,14 +433,17 @@ def _model_config(name: str, description: str) -> bytes:
     return _document(root)
 
 
-def _scenery_sdf(scene: GazeboScene, n_cylinders: int) -> bytes:
+def _scenery_sdf(
+    scene: GazeboScene, n_cylinders: int, sun: ET.Element, sun_azimuth_rad: float
+) -> bytes:
+    names = texture_names(scene.seed, n_cylinders)
     sdf = ET.Element("sdf", version="1.9")
     model = _el(sdf, "model", name="brain_vpa_scenery")
     _el(model, "static", "true")
     ground = _el(model, "link", name="ground")
     visual = _el(ground, "visual", name="visual")
     _el(_el(_el(visual, "geometry"), "mesh"), "uri", "meshes/ground.obj")
-    _textured_material(visual, "textures/ground.png")
+    _textured_material(visual, names["ground"])
     _el(visual, "cast_shadows", "false")
     for k in range(n_cylinders):
         x, y = scene.obstacles_xy[k]
@@ -400,13 +455,45 @@ def _scenery_sdf(scene: GazeboScene, n_cylinders: int) -> bytes:
             _el(cylinder, "radius", _num(scene.obstacle_radius_m))
             _el(cylinder, "length", _num(scene.obstacle_height_m))
             if tag == "visual":
-                _textured_material(element, f"textures/cylinder_{k:02d}.png")
+                _textured_material(element, names[f"cylinder_{k:02d}"])
     skyline = _el(model, "link", name="skyline")
     visual = _el(skyline, "visual", name="visual")
     _el(_el(_el(visual, "geometry"), "mesh"), "uri", "meshes/skyline.obj")
-    _textured_material(visual, "textures/skyline.png", lit=False)
+    _textured_material(visual, names["skyline"], lit=False)
     _el(visual, "cast_shadows", "false")
+    sky = _el(model, "link", name="sky")
+    visual = _el(sky, "visual", name="visual")
+    _el(_el(_el(visual, "geometry"), "mesh"), "uri", "meshes/sky.obj")
+    _textured_material(visual, names["sky"], lit=False)
+    _el(visual, "cast_shadows", "false")
+    # PX4's sun with the world's azimuth; a light of the scenery, so it is swapped with it.
+    light = copy.deepcopy(sun)
+    light.set("name", "sun")
+    elevation = SUN_ELEVATION_RAD
+    direction = (
+        -math.cos(elevation) * math.cos(sun_azimuth_rad),
+        -math.cos(elevation) * math.sin(sun_azimuth_rad),
+        -math.sin(elevation),
+    )
+    for tag, text in (("direction", _vec(direction)), ("cast_shadows", str(scene.shadows).lower())):
+        found = light.find(tag)
+        setting = _el(light, tag) if found is None else found
+        setting.text = text
+    _el(model, "link", name="sun").append(light)
     return _document(sdf)
+
+
+def _template_sun(template: bytes) -> ET.Element:
+    """The first directional light of PX4's world file (its colours, intensity and range), or a
+    plain white sun when there is none."""
+    world = ET.fromstring(template).find("world")
+    for light in [] if world is None else world.findall("light"):
+        if light.get("type") == "directional":
+            return copy.deepcopy(light)
+    light = ET.Element("light", name="sun", type="directional")
+    _el(light, "diffuse", "0.9 0.9 0.9 1")
+    _el(light, "specular", "0.2 0.2 0.2 1")
+    return light
 
 
 def _probe_sdf(camera: GazeboCamera) -> bytes:
@@ -485,26 +572,12 @@ def _world_sdf(template: bytes, scene: GazeboScene, textures: SceneryTextures) -
     for child in list(scene_el):
         scene_el.remove(child)
     _el(scene_el, "ambient", _vec((AMBIENT_LIGHT, AMBIENT_LIGHT, AMBIENT_LIGHT, 1.0)))
-    _el(scene_el, "background", _vec((*textures.zenith, 1.0)))
+    _el(scene_el, "background", _vec((*textures.zenith, 1.0)))  # behind the sky disc
     _el(scene_el, "shadows", "true" if scene.shadows else "false")
     _el(scene_el, "grid", "false")
-    elevation = SUN_ELEVATION_RAD
-    sun = (
-        -math.cos(elevation) * math.cos(textures.sun_azimuth_rad),
-        -math.cos(elevation) * math.sin(textures.sun_azimuth_rad),
-        -math.sin(elevation),
-    )
-    lights = world.findall("light")
-    if not lights:
-        lights = [_el(world, "light", name="sun", type="directional")]
-    for light in lights:
-        if light.get("type") != "directional":
-            continue
-        for tag, text in (("direction", _vec(sun)), ("cast_shadows", str(scene.shadows).lower())):
-            element = light.find(tag)
-            if element is None:
-                element = _el(light, tag)
-            element.text = text
+    for light in list(world.findall("light")):  # the sun is the scenery's
+        if light.get("type") == "directional":
+            world.remove(light)
     for uri, name, pose in (
         ("model://brain_vpa_scenery", SCENERY_MODEL, (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)),
         (
@@ -530,17 +603,24 @@ def _files(
 ) -> dict[str, bytes]:
     """Relative path to content of every file of the world directory."""
     textures = scenery_textures(scene.seed, len(scene.obstacles_xy))
+    names = texture_names(scene.seed, len(scene.obstacles_xy))
     base_sdf, top_sdf = patch_x500(x500_base, x500, scene.camera, scene.magnetometer_yaw_rad)
+    zenith = to_uint8(np.broadcast_to(np.asarray(textures.zenith), (4, 4, 3)))
+    scenery = "models/brain_vpa_scenery"
     files: dict[str, bytes] = {
         "world.sdf": _world_sdf(template, scene, textures),
-        "models/brain_vpa_scenery/model.config": _model_config(
+        f"{scenery}/model.config": _model_config(
             "brain_vpa_scenery", f"Brain-VPA scenery of world {scene.seed}"
         ),
-        "models/brain_vpa_scenery/model.sdf": _scenery_sdf(scene, len(scene.obstacles_xy)),
-        "models/brain_vpa_scenery/meshes/ground.obj": ground_mesh().encode(),
-        "models/brain_vpa_scenery/meshes/skyline.obj": skyline_mesh().encode(),
-        "models/brain_vpa_scenery/textures/ground.png": encode_png(textures.ground),
-        "models/brain_vpa_scenery/textures/skyline.png": encode_png(textures.panorama),
+        f"{scenery}/model.sdf": _scenery_sdf(
+            scene, len(scene.obstacles_xy), _template_sun(template), textures.sun_azimuth_rad
+        ),
+        f"{scenery}/meshes/ground.obj": ground_mesh().encode(),
+        f"{scenery}/meshes/skyline.obj": skyline_mesh().encode(),
+        f"{scenery}/meshes/sky.obj": sky_mesh().encode(),
+        f"{scenery}/{names['ground']}": encode_png(textures.ground),
+        f"{scenery}/{names['skyline']}": encode_png(textures.panorama),
+        f"{scenery}/{names['sky']}": encode_png(zenith),
         "models/brain_vpa_x500_base/model.config": _model_config(
             "brain_vpa_x500_base", "PX4's x500_base with Brain-VPA's RGB-D sensor and compass mount"
         ),
@@ -555,7 +635,7 @@ def _files(
         "models/brain_vpa_probe/model.sdf": _probe_sdf(scene.camera),
     }
     for k, image in enumerate(textures.cylinders):
-        files[f"models/brain_vpa_scenery/textures/cylinder_{k:02d}.png"] = encode_png(image)
+        files[f"{scenery}/{names[f'cylinder_{k:02d}']}"] = encode_png(image)
     files["world.env"] = (
         "# Generated by Brain-VPA (Milestone 14); read by scripts/sitl_sim.sh.\n"
         f"BVGZ_WORLD={WORLD_NAME}\n"
@@ -565,7 +645,7 @@ def _files(
     ).encode()
     digests = {path: hashlib.sha256(content).hexdigest() for path, content in sorted(files.items())}
     manifest = {
-        "format": 1,
+        "format": WORLD_FORMAT,
         "renderer": GAZEBO_RENDERER,
         "world": WORLD_NAME,
         "scenery_model": SCENERY_MODEL,
