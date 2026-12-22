@@ -4,8 +4,9 @@
 
 Units of the mission harness (the outcome from the true pose, timing validity, the hold
 writer's controller, windows of timing histograms, the frames of Gazebo's true pose, the world
-cache, the process cortex's deliberation time, missed decisions of a stalled fast thread, the
-executor's hand-over, the bridge's scenery requests, the plant options), then missions in real
+cache, the process cortex's deliberation time, missed decisions of a stalled fast thread, a
+chunk's arrival at its publication on a wall clock (phase D), the executor's hand-over, the
+bridge's scenery requests, the plant options), then missions in real
 time against the fake PX4 over loopback UDP and the fake camera bridge (renderer 2 at the fake
 vehicle's pose), each in a process of their own: the expert completes open worlds, the recorded
 shards train both stages, their labels are the expert's at the recorded states, the hand-overs
@@ -52,7 +53,7 @@ from brain_vpa.embodiments.quadrotor import MockQuadrotor
 from brain_vpa.embodiments.rendering import GAZEBO_RENDERER, RENDERER_VERSION
 from brain_vpa.eval.dagger import DaggerConfig, collect
 from brain_vpa.eval.expert import PrivilegedExpert
-from brain_vpa.eval.missions import MissionConfig, Outcome, seeded_models
+from brain_vpa.eval.missions import MissionConfig, Outcome, mission_stack, mock_plant, seeded_models
 from brain_vpa.eval.probe import MixingConfig, PerturbationConfig
 from brain_vpa.eval.realtime import (
     FerryConfig,
@@ -286,6 +287,40 @@ def test_skipped_decision_periods_count_as_missed_decisions(tiny_cfg: ModelConfi
     calm = control.threaded()
     calm.run(1.0)
     assert calm.max_missed_run < 13  # control: no stall, no long run
+
+
+def test_a_chunk_arrives_when_it_is_published_on_a_wall_clock(tiny_cfg: ModelConfig) -> None:
+    cfg = StackConfig(model=tiny_cfg)
+    spec = cfg.spec()
+    scenario = make_scenario(0)
+    stack = mission_stack(
+        cfg, mock_plant(spec, scenario), scenario, models=seeded_models(spec, cfg)
+    )
+    ages = DurationHistogram("chunk.age_us")
+    stack.fast.record_chunk_ages(ages)
+    runner = stack.lockstep()
+    latency_us = cfg.chunk.latency_ticks * stack.schedule.delta_b_us
+    runner.run(5 * stack.schedule.n_d)
+    newest = stack.buses.x.window().newest
+    assert newest is not None
+    # Control: in lockstep the decision runs when its emulated latency has passed, so its time
+    # is the chunk's arrival.
+    assert newest.t_arrival_us - newest.chunk.t_cap_us == latency_us
+    assert ages.max_us == latency_us
+    # A wall-clock runner publishes the chunk after the decision's compute: the arrival (Eq.
+    # 35's switching time) and the age (Eq. 36's) are read as it is published.
+    compute_us = 7_000
+    clock = stack.clock
+    stack.fast.stamp_arrivals(lambda: clock.now_us() + compute_us)
+    runner.run(5 * stack.schedule.n_d)
+    newest = stack.buses.x.window().newest
+    assert newest is not None
+    assert newest.t_arrival_us - newest.chunk.t_cap_us == latency_us + compute_us
+    assert ages.max_us == latency_us + compute_us
+    stack.fast.stamp_arrivals(lambda: 0)  # a clock behind the decision never moves it back
+    runner.run(stack.schedule.n_d)
+    newest = stack.buses.x.window().newest
+    assert newest is not None and newest.t_arrival_us - newest.chunk.t_cap_us == latency_us
 
 
 def test_an_executor_gives_its_actuator_up_for_the_next_stack(tiny_cfg: ModelConfig) -> None:

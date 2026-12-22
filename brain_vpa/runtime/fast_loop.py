@@ -35,6 +35,7 @@ import enum
 import math
 import time
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -290,6 +291,7 @@ class FastLoop:
         self._rules = rules
         self._log = log
         self._trace: SpscRing[DecisionTrace] | None = None
+        self._arrival_clock: Callable[[], int] | None = None
         self._dtype = next(models.parameters()).dtype
         self._scale = float(models.latent_scale.item())
         unit = float(np.sqrt(2.0 * spec.d_latent)) * self._scale
@@ -367,6 +369,15 @@ class FastLoop:
         """Record the age ``now - t_cap`` of every chunk this loop publishes on the X-bus in
         ``histogram`` (a histogram of the thread that runs :meth:`decide`)."""
         self._buses.x.record_ages(histogram)
+
+    def stamp_arrivals(self, clock_us: Callable[[], int] | None) -> None:
+        """Stamp each chunk's arrival on the X-bus with ``clock_us()`` read as it is published,
+        instead of the decision's time (Milestone 14, phase D). A wall-clock runner needs it: its
+        chunk becomes available to the brainstem when the decision has computed it, which is the
+        switching time ``tau_s`` of Eq. (35)'s cross-fade and the end of the age that ``ell_max``
+        bounds (Eq. 36). A lockstep runner calls :meth:`decide` at the tick its emulated latency
+        ends, so the decision's time is the arrival there (None, the default)."""
+        self._arrival_clock = clock_us
 
     # -- helpers --------------------------------------------------------------------
     def _new_fsm(self, goal: GoalPacket, now_us: int) -> MilestoneFSM:
@@ -604,16 +615,15 @@ class FastLoop:
             self._sigma_bar = filter_step(self._sigma_bar, out.sigma, cfg.alpha_sigma)
             chunk = np.clip(np.nan_to_num(out.chunk.double().numpy()), -1.0e4, 1.0e4)
         self._sigma_hist.append(self._sigma_bar)
-        self._buses.x.publish(
-            ExecutionChunk(
-                t_cap_us=obs.t_cap_us,
-                u=u,
-                actions=chunk.astype(spec.action_dtype),
-                sigma_bar=self._sigma_bar,
-                horizon_knots=spec.horizon_knots,
-            ),
-            now_us,
+        executable = ExecutionChunk(
+            t_cap_us=obs.t_cap_us,
+            u=u,
+            actions=chunk.astype(spec.action_dtype),
+            sigma_bar=self._sigma_bar,
+            horizon_knots=spec.horizon_knots,
         )
+        arrival = now_us if self._arrival_clock is None else max(now_us, self._arrival_clock())
+        self._buses.x.publish(executable, arrival)
 
         # Lines 15-18: surprise, causes, escalation, interrupts.
         self._sigma_run = self._sigma_run + 1 if self._sigma_bar >= cfg.sigma_crit else 0

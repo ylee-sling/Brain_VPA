@@ -144,6 +144,10 @@ class ThreadedRunner:
     14, phase C); the executor plays on the chunk it has. ``max_missed_run`` is the longest run
     of consecutive missed decisions, which Eq. (36) bounds by ``n_miss``.
 
+    A chunk arrives on the X-bus when the fast thread publishes it
+    (:meth:`~brain_vpa.runtime.fast_loop.FastLoop.stamp_arrivals`), so its age includes the
+    decision's compute.
+
     Args:
         schedule, clock, plant, reflex, fast: as for :class:`LockstepRunner`.
         governor: called on governor ticks with ``(tick, now_us)`` on the slow thread.
@@ -239,6 +243,7 @@ class ThreadedRunner:
             compute = timing.histogram("decision.compute_us")
             age = timing.histogram("decision.observation_age_us")
             self._fast.record_chunk_ages(timing.histogram("chunk.age_us"))
+        self._fast.stamp_arrivals(self._clock.now_us)  # a chunk arrives when it is published
         last: int | None = None
         captured = 0  # capture time of the last observation decided on
         run = 0  # consecutive missed decisions
