@@ -31,6 +31,7 @@ from typing import Any
 import numpy as np
 import torch
 
+from ..contracts.timing import HistogramSnapshot
 from ..training.vicreg import effective_rank
 from .registry import FAMILIES
 from .runner import EpisodeMetrics, EvalResult
@@ -42,6 +43,8 @@ __all__ = [
     "CONTINUOUS_METRICS",
     "build_report",
     "primary_metric",
+    "reason_kind",
+    "timing_pool",
     "to_markdown",
     "write_report",
 ]
@@ -242,6 +245,7 @@ _REASONS = (
     ("real-time factor", "real-time factor"),
     ("longest command gap", "command gap"),
     ("decision compute", "decision compute"),
+    ("decision age", "decision age"),
     ("chunk age", "chunk age"),
     ("consecutive missed", "missed decisions"),
     ("link ", "link fallback"),
@@ -250,7 +254,8 @@ _REASONS = (
 )
 
 
-def _reason_kind(reason: str) -> str:
+def reason_kind(reason: str) -> str:
+    """What a timing-invalid flight's reason failed ("command gap", "chunk age", ...)."""
     for prefix, kind in _REASONS:
         if prefix in reason:
             return kind
@@ -282,9 +287,9 @@ def _real_time(episodes: Sequence[EpisodeMetrics]) -> dict[str, Any] | None:
             "min": float(array.min()),
         }
 
-    reasons = Counter(kind for e in flights for kind in {_reason_kind(r) for r in e.timing_reasons})
+    reasons = Counter(kind for e in flights for kind in {reason_kind(r) for r in e.timing_reasons})
     late, chunks = values("late_chunks"), values("chunks")
-    return {
+    out: dict[str, Any] = {
         "flights": len(flights),
         "timing_invalid": sum(not e.timing_valid for e in flights),
         "invalid_by_reason": dict(sorted(reasons.items())),
@@ -298,6 +303,102 @@ def _real_time(episodes: Sequence[EpisodeMetrics]) -> dict[str, Any] | None:
         "max_missed_run": stats(values("max_missed_run")),
         "late_chunk_share": float(late.sum() / chunks.sum()) if chunks.sum() else math.nan,
     }
+    out.update(timing_pool([e.real_time.get("timing", {}) for e in flights]))
+    return out
+
+
+def timing_pool(timings: Sequence[dict[str, Any]], *, tick_us: int = 10_000) -> dict[str, Any]:
+    """What phase D reads from a set of flights' timing records (Milestone 14; records without
+    the fields contribute nothing): Hypothesis 1's targets met (flights per target), the main
+    histograms pooled over the flights (median, 99th percentile and largest [us]), the garbage
+    collector (collections per generation, flights with a pause of at least two ticks, the
+    longest pause [us]), the command gaps of at least two ticks and how many of them the
+    collector's pauses cover, the box's CPU load and the process's CPU use, and the memory a
+    flight added [MB]. ``tick_us`` is the reflex tick ``delta_b``."""
+    out: dict[str, Any] = {}
+    targets: dict[str, list[int]] = {}
+    for timing in timings:
+        for name, met in (timing.get("targets") or {}).items():
+            if met is not None:
+                counts = targets.setdefault(name, [0, 0])
+                counts[0] += int(bool(met))
+                counts[1] += 1
+    if targets:
+        out["targets"] = {name: {"k": k, "n": n} for name, (k, n) in sorted(targets.items())}
+    pooled: dict[str, dict[str, int | None]] = {}
+    names = sorted({name for t in timings for name in (t.get("histograms") or {})})
+    for name in names:
+        parts = [
+            HistogramSnapshot.from_sparse(name, t["histograms"][name])
+            for t in timings
+            if name in (t.get("histograms") or {})
+        ]
+        snapshot = HistogramSnapshot.pooled(name, parts)
+        pooled[name] = {
+            "n": snapshot.count,
+            "p50_us": snapshot.percentile_us(0.5),
+            "p99_us": snapshot.percentile_us(0.99),
+            "max_us": snapshot.max_us,
+        }
+    if pooled:
+        out["pooled"] = pooled
+    records = [t["gc"] for t in timings if t.get("gc")]
+    if records:
+        out["gc"] = {
+            "mode": sorted({str(r.get("mode")) for r in records}),
+            "collections": [sum(int(r["collections"][g]) for r in records) for g in range(3)],
+            "flights_with_long_pause": sum(int(r["pause_max_us"]) >= 2 * tick_us for r in records),
+            "pause_max_us": max(int(r["pause_max_us"]) for r in records),
+            "after_flight_max_us": max(
+                (
+                    int(r["after_flight_us"])
+                    for r in records
+                    if r.get("after_flight_us") is not None
+                ),
+                default=None,
+            ),
+        }
+    gaps = [t["long_gaps"] for t in timings if t.get("long_gaps")]
+    if gaps:
+        out["long_gaps"] = {
+            "n": sum(int(g["n"]) for g in gaps),
+            "gc": sum(int(g["gc"]) for g in gaps),
+            "flights_with": sum(int(g["n"]) > 0 for g in gaps),
+        }
+    loads = [t["load"] for t in timings if t.get("load")]
+    if loads:
+        busy = [float(x["box_busy"]) for x in loads if x.get("box_busy") is not None]
+        busiest = [max(x["busy_by_cpu"].values()) for x in loads if x.get("busy_by_cpu")]
+        cores = [float(x["process_cores"]) for x in loads if x.get("process_cores") is not None]
+        grown = [
+            float(x["rss_mb"]["end"]) - float(x["rss_mb"]["start"])
+            for x in loads
+            if (x.get("rss_mb") or {}).get("start") is not None
+            and (x.get("rss_mb") or {}).get("end") is not None
+        ]
+        out["load"] = {
+            "box_busy_median": float(np.median(busy)) if busy else math.nan,
+            "box_busy_max": max(busy) if busy else math.nan,
+            "busiest_cpu_median": float(np.median(busiest)) if busiest else math.nan,
+            "process_cores_median": float(np.median(cores)) if cores else math.nan,
+            "rss_growth_mb_median": float(np.median(grown)) if grown else math.nan,
+            "rss_growth_mb_max": max(grown) if grown else math.nan,
+        }
+    processes = [t["process"] for t in timings if t.get("process")]
+    if processes:
+        first = processes[0]
+        out["process"] = {
+            key: first.get(key)
+            for key in (
+                "gc",
+                "switch_interval_in_effect_us",
+                "affinity_reserve",
+                "shadow_every",
+                "torch_threads",
+                "cpus",
+            )
+        }
+    return out
 
 
 def _compare(
@@ -547,6 +648,44 @@ def to_markdown(report: dict[str, Any]) -> str:
                     for k in ("command_gap_max_ms", "decision_compute_p99_ms", "chunk_age_p99_ms")
                 )
                 + f" | {_pct_value(r['late_chunk_share'])} | {r['contacts']} | {r['restarts']} |"
+            )
+        lines += [
+            "",
+            "Hypothesis 1's targets (flights that met them: the longest setpoint gap below two "
+            "ticks, decision compute within T_d and decision age within 50 ms at the 99th "
+            "percentile); pooled over the flights, the 99th percentile and the largest command "
+            "gap and decision compute [ms]; the garbage collector (collections per generation, "
+            "the longest pause [ms]) and the command gaps of two ticks or more (of them, covered "
+            "by its pauses).",
+            "",
+            "| arm | setpoint gap | compute | decision age | gap p99 / max ms | compute p99 / "
+            "max ms | collections | longest pause ms | long gaps (GC) |",
+            "|---|---|---|---|---|---|---|---|---|",
+        ]
+        for arm_id, r in real_time.items():
+            targets = r.get("targets") or {}
+            pooled = r.get("pooled") or {}
+            gc_stats = r.get("gc") or {}
+            gaps = r.get("long_gaps") or {}
+
+            def met(name: str, targets: dict[str, Any] = targets) -> str:
+                t = targets.get(name)
+                return "-" if not t else f"{t['k']}/{t['n']}"
+
+            def ms(name: str, key: str, pooled: dict[str, Any] = pooled) -> str:
+                value = (pooled.get(name) or {}).get(key)
+                return "-" if value is None else f"{value / 1e3:.1f}"
+
+            collections = gc_stats.get("collections")
+            longest = gc_stats.get("pause_max_us")
+            lines.append(
+                f"| {arm_id} | {met('setpoint_gap')} | {met('decision_compute')} "
+                f"| {met('decision_age')} "
+                f"| {ms('link.command_gap_us', 'p99_us')} / {ms('link.command_gap_us', 'max_us')} "
+                f"| {ms('decision.compute_us', 'p99_us')} / {ms('decision.compute_us', 'max_us')} "
+                f"| {'-' if not collections else ' / '.join(str(c) for c in collections)} "
+                f"| {'-' if longest is None else f'{longest / 1e3:.1f}'} "
+                f"| {gaps.get('n', '-')} ({gaps.get('gc', '-')}) |"
             )
     execution = report.get("execution") or {}
     if execution:

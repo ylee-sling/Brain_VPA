@@ -32,9 +32,19 @@ HOVER or LAND: it holds the vehicle, or ferries it to a mission's start.
 
 **Timing validity.** Every flight carries a timing record (:func:`timing_record`): the real-time
 factor of the simulation, the longest gap between runtime commands at the link, decision compute,
-chunk age, missed decisions, the camera's latency, and any fallback of the link. A flight is
-timing-valid when the record passes :class:`TimingGates` (provisional gates of phase C, which
-phase D sets for the box). Invalid flights are counted, never dropped.
+chunk age, missed decisions, the camera's latency, and any fallback of the link; since phase D
+also the reflex thread's period and skipped ticks, the I/O thread's longest period, the garbage
+collector's pauses and the command gaps they cover, the load of the box's CPUs, the process's
+memory, where its threads ran, and the occupied bins of the main histograms (so that a sweep's
+cell can pool its flights). A flight is timing-invalid when its timing could have changed its
+outcome (:class:`TimingGates`: the real-time factor, chunk age against ``ell_max``, missed
+decisions against Eq. (36), a fallback of the link, a stale hand-over, recorder drops); H1's
+quantities (the longest setpoint gap against two ticks, decision compute against ``T_d``,
+decision age against 50 ms) are reported against their targets (:func:`timing_targets`), and
+invalidate a flight only with ``strict`` gates (phase C's). Invalid flights are counted, never
+dropped. The process's interpreter settings (:mod:`brain_vpa.runtime.interpreter`: the garbage
+collector, the switch interval, CPU affinity, the depth shadow's rate) are the plant's
+``realtime`` settings.
 
 **Simulators.** ``scripts/sitl_sim.sh`` starts and stops one per instance
 (:class:`ScriptSimulator`); :class:`FakeSimulator` runs the fake PX4 and a fake camera bridge in a
@@ -93,7 +103,9 @@ from ..embodiments.rendering import GAZEBO_RENDERER
 from ..models import SubcorticalModels
 from ..numerics import wrap_angle
 from ..platform.jetson import ORIN_NANO_SUPER_8GB, DeviceProfile
+from ..runtime import interpreter
 from ..runtime.cortex_link import Deliberation, ProcessCortexLink
+from ..runtime.interpreter import ProcessTuning, RealtimeSettings, gc_overlap_us
 from ..runtime.lockstep import RunSummary, ThreadedRunner
 from .missions import (
     MissionConfig,
@@ -110,6 +122,7 @@ from .scenarios import Scenario, make_scenario
 
 __all__ = [
     "PLANTS",
+    "POOLED_HISTOGRAMS",
     "AttachedSimulator",
     "FakeSimulator",
     "FerryConfig",
@@ -125,10 +138,13 @@ __all__ = [
     "WorldCache",
     "gazebo_goal_oracle",
     "gazebo_scene",
+    "gc_record",
     "inject_decision_stall",
+    "long_gap_record",
     "make_simulator",
     "realtime_mission_stack",
     "timing_record",
+    "timing_targets",
     "timing_validity",
     "warm_up",
 ]
@@ -153,32 +169,44 @@ class SessionError(RuntimeError):
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class TimingGates:
-    """When a real-time flight's timing is valid (D1's timing-validity record).
+    """When a real-time flight's timing is valid (D1's timing-validity record), and the targets
+    its timing is reported against (Milestone 14, phase D).
 
-    The provisional gates of phase C; phase D measures the box and sets them. A flight fails
-    when any of these holds over the mission (from the hand-over to the end of the tail):
+    A flight is timing-invalid when its timing could have changed its outcome, over the mission
+    (from the hand-over to the end of the tail):
 
     Attributes:
         rtf_range: the simulation's real-time factor lies outside this range (the flight did
             not run in the configuration run 5 claims).
-        max_command_gap_ticks: the longest gap between new runtime commands at the link reaches
-            this many reflex ticks (Hypothesis 1: below two ticks).
-        decision_compute_p99_us: the 99th percentile of decision compute exceeds this (None:
-            the decision period ``T_d``).
-        chunk_age_p99_us: the 99th percentile of chunk age exceeds this (None: ``ell_max``).
+        chunk_age_p99_us: the 99th percentile of chunk age exceeds this (None: ``ell_max``:
+            the X-bus counts older chunks as late).
         max_missed_run: more consecutive decisions were missed than this (None: ``n_miss`` of
-            Eq. (36)).
+            Eq. (36), beyond which the chunk in play may run out).
 
     Besides: the link fell back (HOVER or LAND) or left ACTIVE, a hand-over between the hold
     writer and the stack left the link without a fresh command for ``command_timeout_us``, the
     recorder dropped records, or no decision was made.
+
+    The targets (Hypothesis 1) are reported for every flight (:func:`timing_targets`) and
+    invalidate one only when ``strict`` (phase C's provisional gates):
+
+    Attributes:
+        max_command_gap_ticks: the longest gap between new runtime commands at the link stays
+            below this many reflex ticks (H1: two).
+        decision_compute_p99_us: the 99th percentile of decision compute stays within this
+            (None: the decision period ``T_d``; H1's network latency of 20 ms).
+        decision_age_p99_us: the 99th percentile of chunk age (a decision's age when its chunk
+            is published) stays within this (H1: 50 ms).
+        strict: the targets invalidate a flight as well.
     """
 
     rtf_range: tuple[float, float] = (0.95, 1.05)
-    max_command_gap_ticks: float = 2.0
-    decision_compute_p99_us: int | None = None
     chunk_age_p99_us: int | None = None
     max_missed_run: int | None = None
+    max_command_gap_ticks: float = 2.0
+    decision_compute_p99_us: int | None = None
+    decision_age_p99_us: int = 50_000
+    strict: bool = False
 
     def __post_init__(self) -> None:
         lo, hi = self.rtf_range
@@ -186,6 +214,8 @@ class TimingGates:
             raise ValueError("rtf_range must contain 1 and start above 0")
         if not self.max_command_gap_ticks >= 1.0:
             raise ValueError("max_command_gap_ticks must be at least 1")
+        if self.decision_age_p99_us <= 0:
+            raise ValueError("decision_age_p99_us must be positive")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -245,7 +275,10 @@ class GazeboPlantConfig:
         sitl_config: the adapter's YAML (``configs/sitl_px4.yaml``); the link's connection and
             the perception come from the simulator.
         connection, camera_socket: an attached simulator's MAVLink connection and bridge socket.
-        gates: when a flight's timing is valid.
+        gates: when a flight's timing is valid, and its targets.
+        realtime: how the flying process runs its interpreter (the garbage collector, the
+            switch interval, CPU affinity, the depth shadow's rate;
+            :mod:`brain_vpa.runtime.interpreter`).
         ferry: the commands between missions.
         reach_m: a true pose this close to a cylinder's surface is a contact (the x500's
             reach).
@@ -264,6 +297,7 @@ class GazeboPlantConfig:
     connection: str | None = None
     camera_socket: str | None = None
     gates: TimingGates = field(default_factory=TimingGates)
+    realtime: RealtimeSettings = field(default_factory=RealtimeSettings)
     ferry: FerryConfig = field(default_factory=FerryConfig)
     reach_m: float = X500_REACH_M
     start_timeout_s: float = 240.0
@@ -390,6 +424,20 @@ def _summary(snapshot: HistogramSnapshot | None) -> dict[str, Any]:
     return {} if snapshot is None else snapshot.summary()
 
 
+#: The histograms whose occupied bins a flight's record keeps (``histograms``), so that the
+#: flights of a sweep's cell can be pooled (:meth:`HistogramSnapshot.pooled`).
+POOLED_HISTOGRAMS = (
+    "link.command_gap_us",
+    "reflex.period_us",
+    "decision.compute_us",
+    "decision.observation_age_us",
+    "chunk.age_us",
+    "camera.latency_us",
+    "camera.shadow_us",
+    "io.loop_period_us",
+)
+
+
 def timing_record(
     runner: ThreadedRunner,
     stack: Stack,
@@ -400,15 +448,19 @@ def timing_record(
     real_time_factor: float | None,
     link_events: list[dict[str, Any]],
     dropped: int,
+    io: dict[str, HistogramSnapshot] | None = None,
 ) -> dict[str, Any]:
     """The timing of one flight (JSON-ready; times in integer microseconds): the runtime's
-    histograms of the mission, the link's and the camera's over the mission's window."""
+    histograms of the mission, the link's, the camera's and the I/O thread's over the
+    mission's window."""
     x_stats = stack.buses.x.stats()
+    io = {} if io is None else io
 
     def pick(source: dict[str, HistogramSnapshot], name: str, *keys: str) -> dict[str, Any]:
         summary = _summary(source.get(name))
         return {key: summary.get(key) for key in ("n", *keys)}
 
+    every = {**runtime, **link, **camera, **io}
     return {
         "real_time_factor": None if real_time_factor is None else round(real_time_factor, 4),
         "decisions": runner.decisions,
@@ -416,9 +468,11 @@ def timing_record(
         "skipped_periods": runner.skipped_periods,
         "max_missed_run": runner.max_missed_run,
         "reflex_ticks": runner.reflex_ticks,
+        "skipped_ticks": runner.skipped_ticks,
         "max_reflex_lateness_us": runner.max_reflex_lateness_us,
         "command_gap_us": pick(link, "link.command_gap_us", "p50_us", "p99_us", "max_us"),
         "reflex_lateness_us": pick(runtime, "reflex.lateness_us", "p50_us", "p99_us", "max_us"),
+        "reflex_period_us": pick(runtime, "reflex.period_us", "p50_us", "p99_us", "max_us"),
         "decision_compute_us": pick(runtime, "decision.compute_us", "p50_us", "p99_us", "max_us"),
         "decision_period_us": pick(runtime, "decision.period_us", "p50_us", "max_us"),
         "observation_age_us": pick(
@@ -427,11 +481,36 @@ def timing_record(
         "chunk_age_us": pick(runtime, "chunk.age_us", "p50_us", "p99_us", "max_us"),
         "camera_latency_us": pick(camera, "camera.latency_us", "p50_us", "p99_us", "max_us"),
         "camera_period_us": pick(camera, "camera.period_us", "p50_us", "max_us"),
+        "camera_shadow_us": pick(camera, "camera.shadow_us", "p50_us", "p99_us", "max_us"),
+        "io_loop_period_us": pick(io, "io.loop_period_us", "p50_us", "p99_us", "max_us"),
         "late_chunks": x_stats.late,
         "chunks": x_stats.published,
         "ell_max_us": stack.buses.x.timing.ell_max_us,
         "link_events": list(link_events),
         "dropped": dropped,
+        "histograms": {name: every[name].sparse() for name in POOLED_HISTOGRAMS if name in every},
+    }
+
+
+def _value(record: dict[str, Any], name: str, key: str) -> int | None:
+    value = (record.get(name) or {}).get(key)
+    return None if value is None else int(value)
+
+
+def timing_targets(
+    record: dict[str, Any], gates: TimingGates, *, delta_b_us: int, t_d_us: int
+) -> dict[str, bool | None]:
+    """Hypothesis 1's quantities of one flight against their targets (None: not measured):
+    the longest setpoint gap below ``max_command_gap_ticks`` ticks, decision compute and
+    decision age at the 99th percentile within theirs."""
+    gap = _value(record, "command_gap_us", "max_us")
+    compute = _value(record, "decision_compute_us", "p99_us")
+    age = _value(record, "chunk_age_us", "p99_us")
+    compute_limit = gates.decision_compute_p99_us or t_d_us
+    return {
+        "setpoint_gap": None if gap is None else gap < gates.max_command_gap_ticks * delta_b_us,
+        "decision_compute": None if compute is None else compute <= compute_limit,
+        "decision_age": None if age is None else age <= gates.decision_age_p99_us,
     }
 
 
@@ -445,27 +524,32 @@ def timing_validity(
     n_miss: int,
     command_timeout_us: int = 100_000,
 ) -> tuple[bool, tuple[str, ...]]:
-    """Whether a flight's timing record (:func:`timing_record`) passes ``gates``, and why not;
-    a hand-over that left the link without a fresh command for ``command_timeout_us`` fails
-    it too."""
+    """Whether a flight's timing record (:func:`timing_record`) passes ``gates``, and why not
+    (see :class:`TimingGates`); a hand-over that left the link without a fresh command for
+    ``command_timeout_us`` fails it too. With ``strict`` gates the targets of
+    :func:`timing_targets` fail it as well."""
     reasons: list[str] = []
     rtf = record.get("real_time_factor")
     lo, hi = gates.rtf_range
     if rtf is None or not lo <= float(rtf) <= hi:
         reasons.append(f"real-time factor {rtf} outside [{lo}, {hi}]")
-    gap = (record.get("command_gap_us") or {}).get("max_us")
-    gap_limit = gates.max_command_gap_ticks * delta_b_us
-    if gap is None or gap >= gap_limit:
-        reasons.append(
-            "longest command gap "
-            + ("unknown" if gap is None else f"{gap / 1e3:.1f} ms")
-            + f" not below {gates.max_command_gap_ticks:g} ticks ({gap_limit / 1e3:.0f} ms)"
-        )
-    compute = (record.get("decision_compute_us") or {}).get("p99_us")
-    compute_limit = gates.decision_compute_p99_us or t_d_us
-    if compute is None or compute > compute_limit:
-        reasons.append(f"decision compute p99 {compute} us above {compute_limit} us")
-    age = (record.get("chunk_age_us") or {}).get("p99_us")
+    if gates.strict:
+        gap = _value(record, "command_gap_us", "max_us")
+        gap_limit = gates.max_command_gap_ticks * delta_b_us
+        if gap is None or gap >= gap_limit:
+            reasons.append(
+                "longest command gap "
+                + ("unknown" if gap is None else f"{gap / 1e3:.1f} ms")
+                + f" not below {gates.max_command_gap_ticks:g} ticks ({gap_limit / 1e3:.0f} ms)"
+            )
+        compute = _value(record, "decision_compute_us", "p99_us")
+        compute_limit = gates.decision_compute_p99_us or t_d_us
+        if compute is None or compute > compute_limit:
+            reasons.append(f"decision compute p99 {compute} us above {compute_limit} us")
+        age = _value(record, "chunk_age_us", "p99_us")
+        if age is not None and age > gates.decision_age_p99_us:
+            reasons.append(f"decision age p99 {age} us above {gates.decision_age_p99_us} us")
+    age = _value(record, "chunk_age_us", "p99_us")
     age_limit = gates.chunk_age_p99_us or ell_max_us
     if age is None or age > age_limit:
         reasons.append(f"chunk age p99 {age} us above {age_limit} us")
@@ -489,6 +573,130 @@ def timing_validity(
     return not reasons, tuple(reasons)
 
 
+def long_gap_record(
+    gaps: list[tuple[int, int]],
+    pauses: list[tuple[int, int, int]],
+    *,
+    t0_us: int,
+    t1_us: int,
+    tick_us: int,
+    keep: int = 20,
+) -> dict[str, Any]:
+    """The command gaps of at least two ticks within ``[t0_us, t1_us]`` set beside the garbage
+    collector's pauses (all on the stack's clock [us]). A gap is the collector's when its pauses
+    cover at least half of what the gap exceeds one tick by; ``list`` keeps the ``keep`` longest
+    as ``[start from t0 [s], gap [ms], covered by pauses [ms]]``, in time order."""
+    rows: list[tuple[int, int, int]] = []
+    for start, end in gaps:
+        if end < t0_us or start > t1_us or end - start < 2 * tick_us:
+            continue
+        rows.append((start, end - start, gc_overlap_us(start, end, pauses)))
+    attributed = sum(1 for _, gap, covered in rows if 2 * covered >= gap - tick_us)
+    longest = max(rows, key=lambda row: row[1], default=None)
+    kept = sorted(sorted(rows, key=lambda row: -row[1])[:keep])
+    return {
+        "n": len(rows),
+        "gc": attributed,
+        "longest_at_s": None if longest is None else round((longest[0] - t0_us) / 1e6, 3),
+        "list": [
+            [round((start - t0_us) / 1e6, 3), round(gap / 1e3, 1), round(covered / 1e3, 1)]
+            for start, gap, covered in kept
+        ],
+    }
+
+
+def gc_record(
+    pauses: list[tuple[int, int, int]], *, tuning: ProcessTuning, after_flight_us: int | None
+) -> dict[str, Any]:
+    """The collector over a flight: its mode, collections per generation, the pauses' total
+    and longest [us], objects frozen, and the collection after the flight (``flight``)."""
+    counts = [0, 0, 0]
+    total = 0
+    longest = (0, -1)
+    for start, end, generation in pauses:
+        if 0 <= generation < 3:
+            counts[generation] += 1
+        total += end - start
+        longest = max(longest, (end - start, generation))
+    return {
+        "mode": tuning.settings.gc,
+        "collections": counts,
+        "pause_total_us": total,
+        "pause_max_us": longest[0],
+        "pause_max_generation": None if longest[1] < 0 else longest[1],
+        "frozen": tuning.frozen,
+        "after_flight_us": after_flight_us,
+    }
+
+
+def _cpu_times() -> list[tuple[int, int]] | None:
+    """``(busy, total)`` jiffies of the box, then of each CPU (``/proc/stat``; None elsewhere)."""
+    try:
+        lines = Path("/proc/stat").read_text(encoding="ascii").splitlines()
+    except OSError:
+        return None
+    out: list[tuple[int, int]] = []
+    for line in lines:
+        if not line.startswith("cpu"):
+            break
+        values = [int(v) for v in line.split()[1:9]]
+        idle = values[3] + (values[4] if len(values) > 4 else 0)  # idle and iowait
+        out.append((sum(values) - idle, sum(values)))
+    return out
+
+
+def _cpu_ids() -> list[str]:
+    try:
+        lines = Path("/proc/stat").read_text(encoding="ascii").splitlines()
+    except OSError:
+        return []
+    return [line.split()[0][3:] for line in lines[1:] if line.startswith("cpu")]
+
+
+def _rss_mb() -> float | None:
+    try:
+        pages = int(Path("/proc/self/statm").read_text(encoding="ascii").split()[1])
+    except (OSError, ValueError, IndexError):
+        return None
+    return round(pages * os.sysconf("SC_PAGE_SIZE") / 2**20, 1)
+
+
+@dataclass(frozen=True, slots=True)
+class _Load:
+    """The box's CPU times, this process's CPU time and memory at one moment."""
+
+    wall_ns: int
+    cpus: list[tuple[int, int]] | None
+    process_s: float
+    rss_mb: float | None
+
+    @classmethod
+    def now(cls) -> _Load:
+        times = os.times()
+        return cls(time.monotonic_ns(), _cpu_times(), times.user + times.system, _rss_mb())
+
+    def since(self, before: _Load) -> dict[str, Any]:
+        """Busy shares of the box and of each CPU, the process's CPU use [cores] and its
+        memory at both ends [MB]."""
+        wall_s = max(1e-9, (self.wall_ns - before.wall_ns) / 1e9)
+        out: dict[str, Any] = {
+            "process_cores": round((self.process_s - before.process_s) / wall_s, 3),
+            "rss_mb": {"start": before.rss_mb, "end": self.rss_mb},
+        }
+        if self.cpus is not None and before.cpus is not None and len(self.cpus) == len(before.cpus):
+            shares = [
+                (b1 - b0) / (t1 - t0) if t1 > t0 else 0.0
+                for (b0, t0), (b1, t1) in zip(before.cpus, self.cpus, strict=True)
+            ]
+            ids = _cpu_ids()
+            out["box_busy"] = round(shares[0], 3)
+            if len(ids) == len(shares) - 1:
+                out["busy_by_cpu"] = {
+                    cpu: round(v, 3) for cpu, v in zip(ids, shares[1:], strict=True)
+                }
+        return out
+
+
 # -- the commands between missions ---------------------------------------------------------------
 
 
@@ -505,6 +713,7 @@ class HoldWriter:
         clock: the stack's clock.
         cfg: gains, limits and the arrival test.
         period_us: the writing period (the reflex tick ``delta_b``).
+        on_start: called by the writing thread before its loop (phase D: where it runs).
     """
 
     def __init__(
@@ -514,9 +723,11 @@ class HoldWriter:
         cfg: FerryConfig,
         *,
         period_us: int = 10_000,
+        on_start: Callable[[], None] | None = None,
     ) -> None:
         if period_us <= 0:
             raise ValueError("period_us must be positive")
+        self._on_start = on_start
         self._adapter = adapter
         self._clock = clock
         self._cfg = cfg
@@ -598,6 +809,8 @@ class HoldWriter:
         adapter, clock, cfg = self._adapter, self._clock, self._cfg
         due = clock.now_us()
         try:
+            if self._on_start is not None:
+                self._on_start()
             while not self._stop.is_set():
                 now = clock.now_us()
                 observation = adapter.shield_observation()  # also the yaw the command turns with
@@ -689,6 +902,11 @@ class ScriptSimulator:
         env["SIM_DIR"] = str(self._cfg.sim_root())
         if self._cfg.gz_python:
             env["GZ_PYTHON"] = self._cfg.gz_python
+        tuning = interpreter.current()
+        if tuning is not None and tuning.layout is not None:
+            env["SIM_CPUS"] = tuning.layout.shared_list  # off the reserved CPUs (phase D)
+        else:
+            env.pop("SIM_CPUS", None)
         return env
 
     def _run(self, *args: str, timeout_s: float) -> subprocess.CompletedProcess[str]:
@@ -1052,14 +1270,20 @@ def warm_up(cfg: StackConfig, models: SubcorticalModels, *, decisions: int = 10)
     """Run the fast loop's code paths once, in lockstep on the mock plant, so that the first
     real-time mission of a process does not pay for its first inference (torch's first calls
     took 1.8 s on the first decision here, 90 missed decisions). Once per models object;
-    returns whether it ran."""
-    if models in _WARMED:
-        return False
-    scenario = make_scenario(0)
-    stack = mission_stack(cfg, mock_plant(models.spec, scenario), scenario, models=models)
-    stack.lockstep().run(decisions * stack.schedule.n_d)
-    _WARMED.add(models)
-    return True
+    returns whether it ran. Then, with the ``freeze`` and ``flight`` modes of the process's
+    garbage collector, what is alive is frozen, once (:meth:`ProcessTuning.after_warm_up`)."""
+    ran = False
+    if models not in _WARMED:
+        scenario = make_scenario(0)
+        stack = mission_stack(cfg, mock_plant(models.spec, scenario), scenario, models=models)
+        stack.lockstep().run(decisions * stack.schedule.n_d)
+        del stack
+        _WARMED.add(models)
+        ran = True
+    tuning = interpreter.current()
+    if tuning is not None:
+        tuning.after_warm_up()
+    return ran
 
 
 def inject_decision_stall(stack: Stack, *, at_decision: int, stall_us: int) -> None:
@@ -1130,12 +1354,18 @@ class RealtimeFlight:
 class RealtimeSession:
     """One simulator flown mission after mission (see the module docstring).
 
+    The process flies with the plant's ``realtime`` settings from the first :meth:`open` to
+    :meth:`close` (:func:`brain_vpa.runtime.interpreter.acquire`): its threads start where the
+    settings place them, the reflex thread, the hold writer and the MAVLink I/O thread on the
+    reserved CPU of the simulator's instance.
+
     Args:
         spec: the stack's interface.
         plant: the plant's settings.
         simulator: the simulator.
         worlds: where scenarios' worlds come from.
         camera: the vehicle's camera (the generated worlds').
+        worker: the worker's index (its simulator instance is ``plant.instance + worker``).
     """
 
     def __init__(
@@ -1146,9 +1376,12 @@ class RealtimeSession:
         worlds: WorldCache,
         *,
         camera: GazeboCamera | None = None,
+        worker: int = 0,
     ) -> None:
         self.spec = spec
         self.plant = plant
+        self.slot = plant.instance + int(worker)
+        self._tuning: ProcessTuning | None = None
         self.simulator = simulator
         self.worlds = worlds
         self.camera = camera if camera is not None else GazeboCamera()
@@ -1193,6 +1426,13 @@ class RealtimeSession:
         return self._hold
 
     @property
+    def tuning(self) -> ProcessTuning:
+        """The process's interpreter settings while the session is in use."""
+        if self._tuning is None:
+            raise RuntimeError("the session has not been opened")
+        return self._tuning
+
+    @property
     def is_open(self) -> bool:
         return self._open
 
@@ -1222,8 +1462,17 @@ class RealtimeSession:
         perception = GazeboPerception(self.spec, perception_cfg)
         adapter = PX4SITLPlantAdapter(self.spec, perception)
         link = Px4Link(sitl, adapter.ports)
+        tuning, slot = self.tuning, self.slot
+
+        def started(role: str) -> Callable[[], None]:
+            return lambda: tuning.thread_started(role, slot)
+
         driver = MavlinkUdpDriver(
-            link, sitl.link.connection, self.clock.now_us, poll_period_us=sitl.link.poll_period_us
+            link,
+            sitl.link.connection,
+            self.clock.now_us,
+            poll_period_us=sitl.link.poll_period_us,
+            on_start=started("io"),
         )
         _, height, width = self.spec.obs_shape
         pinhole = PinholeCamera(width, height, cam.hfov_rad, cam.near_m, cam.depth_far_m)
@@ -1235,6 +1484,7 @@ class RealtimeSession:
             return np.asarray(sample.position_enu), np.asarray(sample.attitude)
 
         self.io_timing = TimingRecorder()
+        every = self.plant.realtime.shadow_every
         receiver = GazeboCameraReceiver(
             self.simulator.camera_socket,
             perception,
@@ -1243,17 +1493,23 @@ class RealtimeSession:
             n_views=self.spec.n_views,
             timing=self.io_timing,
             pose_at=pose_at,
-            shadow=DepthShadow(pinhole, perception.clearance_m),
+            shadow=None if every == 0 else DepthShadow(pinhole, perception.clearance_m),
+            shadow_every=max(1, every),
+            on_start=started("camera"),
         )
         self._perception, self._adapter, self._link = perception, adapter, link
         self._driver, self._receiver = driver, receiver
-        self._hold = HoldWriter(adapter, self.clock, self.plant.ferry, period_us=10_000)
+        self._hold = HoldWriter(
+            adapter, self.clock, self.plant.ferry, period_us=10_000, on_start=started("hold")
+        )
 
     def open(self, scenario: Scenario) -> None:
         """Start the simulator in ``scenario``'s open world, connect, arm, climb and hold at
         the start."""
         if self._open:
             return
+        if self._tuning is None:
+            self._tuning = interpreter.acquire(self.plant.realtime)
         self._base = self.worlds.base(scenario)
         self.simulator.start(self._base)
         try:
@@ -1300,18 +1556,21 @@ class RealtimeSession:
         self._scenery = None
 
     def close(self, *, land: bool = True) -> None:
-        """Land (if flying) and stop the simulator."""
+        """Land (if flying), stop the simulator, and give the process's settings back."""
         if self._link is not None and land and self._link.state in _FLYING:
             self.adapter.request_fallback(Fallback.LAND)
             _until(lambda: self.link.state in _DONE, self.plant.land_timeout_s)
         self._teardown()
+        if self._tuning is not None:
+            interpreter.release(self._tuning)
+            self._tuning = None
 
     def restart(self, reason: str, scenario: Scenario) -> None:
         """Stop the simulator without landing and bring it up again (a contact)."""
         if not self.simulator.restartable:
             raise SessionError(f"{reason}; this simulator cannot be restarted")
         self.restarts.append(reason)
-        self.close(land=False)
+        self._teardown()
         self.open(scenario)
 
     # -- missions ------------------------------------------------------------------------------
@@ -1410,9 +1669,13 @@ class RealtimeSession:
         if stack.plant is not self._adapter:
             raise ValueError("the stack is not built on this session's adapter")
         adapter, clock, receiver, link = self.adapter, self.clock, self.receiver, self.link
-        hold = self.hold
+        hold, tuning, slot = self.hold, self.tuning, self.slot
+        assert self._driver is not None
+        driver = self._driver
         timing = TimingRecorder()
-        runner = stack.threaded(timing=timing)
+        runner = stack.threaded(
+            timing=timing, on_thread_start=lambda name: tuning.thread_started(name, slot)
+        )
         notes: list[str] = []
         if not cortex.started:
             cortex.start()
@@ -1420,7 +1683,9 @@ class RealtimeSession:
             notes.append("the cortex worker did not answer in 60 s")
         link_before = link.timing()
         camera_before = self.io_timing.snapshots()
+        io_before = driver.timing()
         sim_before = receiver.sim_clock.latest()
+        window_ns = [0, 0]  # the flight on time.monotonic_ns, for the collector's pauses
         errors: list[BaseException] = []
         budget = mission.duration_s + mission.tail_s + 15.0
 
@@ -1431,78 +1696,86 @@ class RealtimeSession:
                 errors.append(exc)
 
         thread = threading.Thread(target=run, name="mission-runner", daemon=True)
-        hold.stop()  # the reflex thread writes from here on
-        commands = adapter.ports.commands
-        held = commands.read()  # the hold writer's last command
-        t_start = clock.now_us()
-        thread.start()
-        handover: dict[str, int | None] = {"in_us": None, "out_us": None}
-        monitor = OutcomeMonitor(scenario, mission, reach_m=self.plant.reach_m, t0_us=t_start)
-        events: list[dict[str, Any]] = []
-        last_key: tuple[str, str] | None = None
-        tail_end: int | None = None
-        try:
-            while True:
-                time.sleep(0.02)
-                now = clock.now_us()
-                if handover["in_us"] is None:
-                    first = commands.read()
-                    if first is not None and held is not None and first.seq != held.seq:
-                        handover["in_us"] = first.t_us - held.t_us
-                status = adapter.status
-                key = (status.state.value, status.override.name)
-                if (
-                    status.state is not LinkState.ACTIVE or status.override is not Fallback.NONE
-                ) and (key != last_key):
-                    events.append(
-                        {
-                            "t_s": round((now - t_start) / 1e6, 3),
-                            "state": key[0],
-                            "override": key[1],
-                            "reason": status.override_reason or status.reason,
-                        }
-                    )
-                last_key = key
-                truth, rx = receiver.latest_truth(), receiver.truth_rx_us
-                if truth is None or rx is None or now - rx > 1_000_000:
-                    notes.append("no true pose from the camera bridge for 1 s")
-                    break
-                position, _ = truth_in_stack(truth[1], truth[2])
-                monitor.update(now, position[:2], terminal=stack.fast.terminal)
-                if monitor.outcome is not None and tail_end is None:
-                    tail_end = now + round(mission.tail_s * 1e6)
-                if tail_end is not None and now >= tail_end:
-                    break
-                if not thread.is_alive():
-                    notes.append("the runtime stopped before the mission's end")
-                    break
-                if status.state in _DONE:
-                    notes.append(f"the link ended: {status.state.value}: {status.reason}")
-                    break
-        finally:
-            runner.stop()
-            # The commands go back to the hold writer as soon as the reflex thread is done,
-            # where the vehicle is; the other tiers wind down meanwhile.
-            runner.reflex_stopped.wait(timeout=5.0 if thread.is_alive() else 0.0)
-            if runner.reflex_stopped.is_set() or not thread.is_alive():
-                stack.executor.release_actuator()
-            telemetry = adapter.ports.telemetry.read()
-            here: Pose4 = hold.target
-            if telemetry is not None:
-                x, y, _ = telemetry.position_enu
-                here = (float(x), float(y), self._altitude(), float(telemetry.yaw_enu))
-            last = commands.read()  # the reflex thread's last command
-            commands.release_writer()
-            if link.state is LinkState.ACTIVE:
-                hold.start(here)
-                if last is not None and _until(
-                    lambda: (commands.read() or last).seq != last.seq, 1.0, 0.001
-                ):
-                    after = commands.read()
-                    assert after is not None
-                    handover["out_us"] = after.t_us - last.t_us
-            thread.join(timeout=10.0)
-            cortex.stop()
+        # 'flight': no automatic collection while the stack flies (hand-over to hand-over).
+        with tuning.flight():
+            window_ns[0] = time.monotonic_ns()
+            load_before = _Load.now()
+            hold.stop()  # the reflex thread writes from here on
+            commands = adapter.ports.commands
+            held = commands.read()  # the hold writer's last command
+            t_start = clock.now_us()
+            t_end = t_start
+            thread.start()
+            handover: dict[str, int | None] = {"in_us": None, "out_us": None}
+            monitor = OutcomeMonitor(scenario, mission, reach_m=self.plant.reach_m, t0_us=t_start)
+            events: list[dict[str, Any]] = []
+            last_key: tuple[str, str] | None = None
+            tail_end: int | None = None
+            try:
+                while True:
+                    time.sleep(0.02)
+                    now = clock.now_us()
+                    if handover["in_us"] is None:
+                        first = commands.read()
+                        if first is not None and held is not None and first.seq != held.seq:
+                            handover["in_us"] = first.t_us - held.t_us
+                    status = adapter.status
+                    key = (status.state.value, status.override.name)
+                    if (
+                        status.state is not LinkState.ACTIVE or status.override is not Fallback.NONE
+                    ) and (key != last_key):
+                        events.append(
+                            {
+                                "t_s": round((now - t_start) / 1e6, 3),
+                                "state": key[0],
+                                "override": key[1],
+                                "reason": status.override_reason or status.reason,
+                            }
+                        )
+                    last_key = key
+                    truth, rx = receiver.latest_truth(), receiver.truth_rx_us
+                    if truth is None or rx is None or now - rx > 1_000_000:
+                        notes.append("no true pose from the camera bridge for 1 s")
+                        break
+                    position, _ = truth_in_stack(truth[1], truth[2])
+                    monitor.update(now, position[:2], terminal=stack.fast.terminal)
+                    if monitor.outcome is not None and tail_end is None:
+                        tail_end = now + round(mission.tail_s * 1e6)
+                    if tail_end is not None and now >= tail_end:
+                        break
+                    if not thread.is_alive():
+                        notes.append("the runtime stopped before the mission's end")
+                        break
+                    if status.state in _DONE:
+                        notes.append(f"the link ended: {status.state.value}: {status.reason}")
+                        break
+            finally:
+                t_end, window_ns[1] = clock.now_us(), time.monotonic_ns()
+                load_after = _Load.now()
+                runner.stop()
+                # The commands go back to the hold writer as soon as the reflex thread is done,
+                # where the vehicle is; the other tiers wind down meanwhile.
+                runner.reflex_stopped.wait(timeout=5.0 if thread.is_alive() else 0.0)
+                if runner.reflex_stopped.is_set() or not thread.is_alive():
+                    stack.executor.release_actuator()
+                telemetry = adapter.ports.telemetry.read()
+                here: Pose4 = hold.target
+                if telemetry is not None:
+                    x, y, _ = telemetry.position_enu
+                    here = (float(x), float(y), self._altitude(), float(telemetry.yaw_enu))
+                last = commands.read()  # the reflex thread's last command
+                commands.release_writer()
+                if link.state is LinkState.ACTIVE:
+                    hold.start(here)
+                    if last is not None and _until(
+                        lambda: (commands.read() or last).seq != last.seq, 1.0, 0.001
+                    ):
+                        after = commands.read()
+                        assert after is not None
+                        handover["out_us"] = after.t_us - last.t_us
+                thread.join(timeout=10.0)
+                cortex.stop()
+        after_flight_us = tuning.collect()  # 'flight': the flight's garbage, the hold writer on
         log = recorder.finish() if recorder is not None else None
         if errors:
             notes.append(f"runtime error: {errors[0]!r}")
@@ -1528,9 +1801,35 @@ class RealtimeSession:
             real_time_factor=rtf,
             link_events=events,
             dropped=0 if log is None else log.dropped_decisions + log.dropped_ticks,
+            io={name: snap.since(io_before[name]) for name, snap in driver.timing().items()},
         )
         record["handover_in_us"] = handover["in_us"]
         record["handover_out_us"] = handover["out_us"]
+        origin = clock.origin_ns
+        pauses = [
+            ((start - origin) // 1_000, (end - origin) // 1_000, generation)
+            for start, end, generation in tuning.monitor.between(*window_ns)
+        ]
+        record["long_gaps"] = long_gap_record(
+            list(link.long_gaps),
+            pauses,
+            t0_us=t_start,
+            t1_us=t_end,
+            tick_us=stack.schedule.delta_b_us,
+        )
+        record["gc"] = gc_record(pauses, tuning=tuning, after_flight_us=after_flight_us)
+        record["load"] = load_after.since(load_before)
+        record["process"] = {
+            **tuning.describe(),
+            "torch_threads": torch.get_num_threads(),
+            "slot": slot,
+        }
+        record["targets"] = timing_targets(
+            record,
+            self.plant.gates,
+            delta_b_us=stack.schedule.delta_b_us,
+            t_d_us=stack.schedule.t_d_us,
+        )
         valid, reasons = timing_validity(
             record,
             self.plant.gates,

@@ -47,8 +47,9 @@ case "$1" in
 esac
 """
 _PX4 = r"""#!/usr/bin/env bash
-# PX4 stand-in: records its environment and reports as PX4 v1.17 does.
+# PX4 stand-in: records its environment and CPU set, and reports as PX4 v1.17 does.
 env | sort > "$STUB_STATE/px4.env"
+sed -n 's/^Cpus_allowed_list:[[:space:]]*//p' /proc/self/status > "$STUB_STATE/px4.cpus" 2> /dev/null
 trap 'exit 0' TERM
 if [ "$PX4_SYS_AUTOSTART" = 4001 ]; then
   echo "WARN  [health_and_arming_checks] Preflight Fail: No connection to the GCS"
@@ -245,3 +246,27 @@ def test_a_world_env_that_is_not_a_generated_worlds_is_refused(
     started = _run(layout, "start", "-i", "4", "-w", str(world / "world.sdf"))
     assert started.returncode != 0 and key in started.stderr
     assert not (Path(layout["STUB_STATE"]) / "px4.env").exists()  # nothing was started
+
+
+@pytest.mark.skipif(
+    shutil.which("taskset") is None or not Path("/proc/self/status").exists(),
+    reason="needs taskset and /proc",
+)
+def test_sim_cpus_puts_the_simulator_on_those_cpus(layout: dict[str, str]) -> None:
+    cpus = sorted(os.sched_getaffinity(0))
+    first = str(cpus[0])
+    started = _run(layout, "start", "-i", "2", SIM_CPUS=first)
+    assert started.returncode == 0, started.stdout + started.stderr
+    state, sim = Path(layout["STUB_STATE"]), Path(layout["SIM_DIR"]) / "2"
+    assert (state / "px4.cpus").read_text().strip() == first
+    assert f"cpus={first}" in (sim / "instance.txt").read_text()
+    assert _run(layout, "stop", "-i", "2").returncode == 0
+    # Control: without SIM_CPUS PX4 keeps this shell's CPUs.
+    started = _run(layout, "start", "-i", "2")
+    assert started.returncode == 0, started.stdout + started.stderr
+    everything = (state / "px4.cpus").read_text().strip()
+    assert "cpus=all" in (sim / "instance.txt").read_text()
+    assert everything == first if len(cpus) == 1 else everything != first
+    assert _run(layout, "stop", "-i", "2").returncode == 0
+    refused = _run(layout, "start", "-i", "2", SIM_CPUS="0;rm")
+    assert refused.returncode != 0 and "SIM_CPUS must be a CPU list" in refused.stderr

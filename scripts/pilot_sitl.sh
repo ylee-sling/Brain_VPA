@@ -43,6 +43,7 @@
 : "${SIM_DIR:=$WORK_DIR/sim}"            # sitl_sim.sh's state, logs and camera sockets
 : "${GZ_PYTHON:=/usr/bin/python3}"       # the Python with Gazebo's bindings (gz.transport13), for the bridge
 : "${FLIGHT_THREADS:=1}"                 # torch threads per flying process (phase D's choice)
+: "${REALTIME_ARGS:=}"                   # the flying processes' interpreter (phase D), e.g. "--gc flight --switch-interval-us 1000"
 : "${CACHE_DIR:=}"                       # local NVMe for the memory-mapped cache ("" = inside the data dirs)
 : "${NUM_WORKERS:=8}"                    # data-loader workers per training run
 : "${DEVICE:=cuda}"
@@ -91,9 +92,12 @@ SETTLE_ARGS=()
 if [ -n "$SETTLE_US" ]; then SETTLE_ARGS=(--settle-us "$SETTLE_US"); fi
 TINY_ARGS=()
 if [ "$TINY" = "1" ]; then TINY_ARGS=(--tiny); fi
-# The px4_gazebo plant of brain-vpa-collect, -eval and -calibrate-wake (renderer 3 follows).
+# The px4_gazebo plant of brain-vpa-collect, -eval and -calibrate-wake (renderer 3 follows), and
+# the flying processes' interpreter settings (phase D: --gc, --switch-interval-us,
+# --affinity-reserve, --shadow-every).
+read -r -a REALTIME <<< "$REALTIME_ARGS"
 PLANT_ARGS=(--plant px4_gazebo --simulator "$SIMULATOR" --px4 "$PX4" --sim-dir "$SIM_DIR"
-  --gz-python "$GZ_PYTHON" --worlds "$WORLDS")
+  --gz-python "$GZ_PYTHON" --worlds "$WORLDS" "${REALTIME[@]}")
 
 # Each step logs its start; the next log line (or the end) logs how long it took.
 PILOT_T0=$(date +%s); STEP_NAME=""; STEP_T0=$PILOT_T0; STEP_TIMES=()
@@ -137,7 +141,7 @@ if [ "$DEVICE" = "cuda" ]; then
   command -v nvidia-smi >/dev/null 2>&1 || { echo "nvidia-smi not found: no NVIDIA driver"; exit 1; }
   nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader
 fi
-echo "CPUs: $(nproc); simulators: $SIMS ($SIMULATOR, instances $SIM_INSTANCE0..$((SIM_INSTANCE0 + SIMS - 1))); torch threads per flight: $FLIGHT_THREADS; stop-then-snapshot: ${SETTLE_US:-2000000 us (default)}"
+echo "CPUs: $(nproc); simulators: $SIMS ($SIMULATOR, instances $SIM_INSTANCE0..$((SIM_INSTANCE0 + SIMS - 1))); torch threads per flight: $FLIGHT_THREADS; interpreter: ${REALTIME_ARGS:-defaults}; stop-then-snapshot: ${SETTLE_US:-2000000 us (default)}"
 if [ $((SIMS * 2 + 1)) -gt "$(nproc)" ]; then
   echo "warning: $SIMS simulators need about $((SIMS * 2 + 1)) CPUs (each flight takes about two); timing may fail"
 fi

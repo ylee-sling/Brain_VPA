@@ -66,6 +66,7 @@ from brain_vpa.eval.realtime import (
     inject_decision_stall,
     make_simulator,
     realtime_mission_stack,
+    timing_targets,
     timing_validity,
 )
 from brain_vpa.eval.recorder import RunRecorder
@@ -140,11 +141,11 @@ def test_timing_validity_passes_a_nominal_flight_and_names_each_failure() -> Non
         "handover_out_us": 25_000,
     }
     kwargs = {"delta_b_us": 10_000, "t_d_us": 20_000, "ell_max_us": 45_000, "n_miss": 3}
+    strict = TimingGates(strict=True)  # phase C's provisional gates
     assert timing_validity(nominal, TimingGates(), **kwargs) == (True, ())
+    assert timing_validity(nominal, strict, **kwargs) == (True, ())
     failures = {
         "real-time factor": {"real_time_factor": 0.5},
-        "command gap": {"command_gap_us": {"max_us": 20_000}},
-        "decision compute": {"decision_compute_us": {"p99_us": 25_000}},
         "chunk age": {"chunk_age_us": {"p99_us": 50_000}},
         "consecutive missed": {"max_missed_run": 4},
         "link HOVER": {
@@ -155,12 +156,30 @@ def test_timing_validity_passes_a_nominal_flight_and_names_each_failure() -> Non
         "no decision": {"decisions": 0},
     }
     for words, change in failures.items():
-        valid, reasons = timing_validity({**nominal, **change}, TimingGates(), **kwargs)
-        assert not valid and len(reasons) == 1, (words, reasons)
-        assert all(word in reasons[0] for word in words.split()), reasons
-    # The gates are settings: phase D can widen them.
+        for gates in (TimingGates(), strict):
+            valid, reasons = timing_validity({**nominal, **change}, gates, **kwargs)
+            assert not valid and len(reasons) == 1, (words, reasons)
+            assert all(word in reasons[0] for word in words.split()), reasons
+    # Phase D: H1's quantities are targets, reported; they invalidate only with strict gates.
+    targets = {
+        "command gap": ("setpoint_gap", {"command_gap_us": {"max_us": 20_000}}),
+        "decision compute": ("decision_compute", {"decision_compute_us": {"p99_us": 25_000}}),
+    }
+    met = timing_targets(nominal, TimingGates(), delta_b_us=10_000, t_d_us=20_000)
+    assert met == {"setpoint_gap": True, "decision_compute": True, "decision_age": True}
+    for words, (name, change) in targets.items():
+        record = {**nominal, **change}
+        assert timing_validity(record, TimingGates(), **kwargs) == (True, ()), words
+        missed = timing_targets(record, TimingGates(), delta_b_us=10_000, t_d_us=20_000)
+        assert missed[name] is False and sum(v is False for v in missed.values()) == 1, missed
+        valid, reasons = timing_validity(record, strict, **kwargs)
+        assert not valid and len(reasons) == 1 and words in reasons[0], (words, reasons)
+    # A decision age over H1's 50 ms is a target too, beyond an ell_max re-set above it.
+    old = {**nominal, "chunk_age_us": {"p99_us": 55_000}}
     wide = TimingGates(chunk_age_p99_us=60_000)
-    assert timing_validity({**nominal, "chunk_age_us": {"p99_us": 50_000}}, wide, **kwargs)[0]
+    assert timing_validity(old, wide, **kwargs)[0]
+    assert timing_targets(old, wide, delta_b_us=10_000, t_d_us=20_000)["decision_age"] is False
+    assert timing_targets({}, wide, delta_b_us=10_000, t_d_us=20_000)["setpoint_gap"] is None
 
 
 def test_a_histogram_window_counts_only_its_own_samples() -> None:

@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import math
 import threading
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
@@ -144,6 +145,66 @@ class HistogramSnapshot:
         """A snapshot of a histogram before its first sample."""
         return cls(name, (0,) * _BINS, 0, 0, 0, 0, None, None)
 
+    def sparse(self) -> dict[str, Any]:
+        """The counters with only the occupied bins, ``[[bin, count], ...]`` (JSON-ready): what
+        a flight's record keeps so that several flights can be pooled (:meth:`pooled`)."""
+        return {
+            "bins": [[i, n] for i, n in enumerate(self.counts) if n],
+            "count": self.count,
+            "negative": self.negative,
+            "overflow": self.overflow,
+            "total_us": self.total_us,
+            "min_us": self.min_us,
+            "max_us": self.max_us,
+        }
+
+    @classmethod
+    def from_sparse(cls, name: str, data: dict[str, Any]) -> HistogramSnapshot:
+        """The snapshot that :meth:`sparse` wrote."""
+        counts = [0] * _BINS
+        for index, n in data["bins"]:
+            if not 0 <= int(index) < _BINS or int(n) < 0:
+                raise ValueError(f"{name}: bin {index} with count {n} is not a bin of this layout")
+            counts[int(index)] = int(n)
+        snapshot = cls(
+            name=name,
+            counts=tuple(counts),
+            count=int(data["count"]),
+            negative=int(data["negative"]),
+            overflow=int(data["overflow"]),
+            total_us=int(data["total_us"]),
+            min_us=None if data["min_us"] is None else int(data["min_us"]),
+            max_us=None if data["max_us"] is None else int(data["max_us"]),
+        )
+        if sum(counts) + snapshot.negative + snapshot.overflow != snapshot.count:
+            raise ValueError(f"{name}: the bins do not add up to the count")
+        return snapshot
+
+    @classmethod
+    def pooled(cls, name: str, snapshots: Iterable[HistogramSnapshot]) -> HistogramSnapshot:
+        """One snapshot of the samples of several (flights of a sweep's cell): counts and sums
+        add, the extremes are the extremes of the parts, so its percentiles keep their bin's
+        accuracy over the pooled samples."""
+        counts = [0] * _BINS
+        count = negative = overflow = total = 0
+        low: int | None = None
+        high: int | None = None
+        for snap in snapshots:
+            if len(snap.counts) != _BINS:
+                raise ValueError("pooled() needs snapshots of this bin layout")
+            for i, n in enumerate(snap.counts):
+                if n:
+                    counts[i] += n
+            count += snap.count
+            negative += snap.negative
+            overflow += snap.overflow
+            total += snap.total_us
+            if snap.min_us is not None:
+                low = snap.min_us if low is None else min(low, snap.min_us)
+            if snap.max_us is not None:
+                high = snap.max_us if high is None else max(high, snap.max_us)
+        return cls(name, tuple(counts), count, negative, overflow, total, low, high)
+
     def summary(self) -> dict[str, Any]:
         """Count, mean, median, 95th and 99th percentile and maximum [us]."""
         mean = None if self.count == 0 else self.total_us / self.count
@@ -198,13 +259,18 @@ class DurationHistogram:
         self._counts[index] += 1
 
     def snapshot(self) -> HistogramSnapshot:
-        """A copy for readers in any thread (see the module docstring)."""
+        """A copy for readers in any thread (see the module docstring). Its count is that of
+        the counters it copied (bins, negative and overflowing samples), so a snapshot taken
+        while the writer records is consistent in itself: the sample in flight is in all of
+        them or in none (its sum and extremes may already hold it)."""
+        negative, overflow = self.negative, self.overflow
+        counts = tuple(self._counts)
         return HistogramSnapshot(
             name=self.name,
-            counts=tuple(self._counts),
-            count=self.count,
-            negative=self.negative,
-            overflow=self.overflow,
+            counts=counts,
+            count=sum(counts) + negative + overflow,
+            negative=negative,
+            overflow=overflow,
             total_us=self.total_us,
             min_us=self.min_us,
             max_us=self.max_us,

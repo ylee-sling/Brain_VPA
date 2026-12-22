@@ -26,8 +26,11 @@
 # Settings (environment): PX4 (PX4-Autopilot checkout with a build that has its Gazebo bridge),
 # GZ_PYTHON (default python3), SIM_DIR (logs and state; default ~/brain-vpa-pilot/sim), READY_TIMEOUT (seconds to wait until
 # PX4 is up, default 120: "Ready for takeoff", or its request for a ground station, which the
-# x500's NAV_DLL_ACT 2 puts first), and PX4_PARAM_<NAME>=<VALUE> (a PX4 parameter for this start;
-# the next start is back at the airframe's own). The world's name is read from the SDF.
+# x500's NAV_DLL_ACT 2 puts first), PX4_PARAM_<NAME>=<VALUE> (a PX4 parameter for this start;
+# the next start is back at the airframe's own) and SIM_CPUS (a CPU list as taskset -c takes it,
+# e.g. 0-6: Gazebo, the camera bridge and PX4 run on these CPUs only, so that the CPUs a flying
+# process reserves for its command writers stay free; Milestone 14, phase D). The world's name is
+# read from the SDF.
 #
 # Under Gazebo, PX4 starts with EKF2_GPS_DELAY 0 unless PX4_PARAM_EKF2_GPS_DELAY says otherwise:
 # PX4 takes GPS measurements to be 110 ms old by default, Gazebo's have no delay, and with 110 the
@@ -69,6 +72,11 @@ esac
 session="brainvpa-sim-$instance"
 partition="brainvpa_$instance"
 dir="$SIM_DIR/$instance"
+pin=""  # the CPU set of Gazebo, the bridge and PX4 (SIM_CPUS), as a command prefix
+if [ -n "${SIM_CPUS:-}" ]; then
+  [[ "$SIM_CPUS" =~ ^[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*$ ]] || die "SIM_CPUS must be a CPU list such as 0-5,7"
+  pin="taskset -c $SIM_CPUS "
+fi
 
 gz_env() {  # PX4's Gazebo environment (resource and plugin paths), without set -u
   local env_file
@@ -101,15 +109,16 @@ topic_up() {  # topic_up TOPIC: Gazebo of this instance lists TOPIC
 }
 
 start_sih() {  # PX4 alone with its SIH quadrotor
-  printf 'instance=%s\nsimulator=sih\npartition=none\nmavlink_api=udp:%s\nairframe=%s\n' \
-    "$instance" "$((14540 + instance))" "$airframe" > "$dir/instance.txt"
+  printf 'instance=%s\nsimulator=sih\npartition=none\nmavlink_api=udp:%s\nairframe=%s\ncpus=%s\n' \
+    "$instance" "$((14540 + instance))" "$airframe" "${SIM_CPUS:-all}" > "$dir/instance.txt"
   tm new-session -d -s "$session" -n px4 \
-    "bash -c 'export PX4_SYS_AUTOSTART=$airframe PX4_SIMULATOR=sihsim; echo \$\$ > \"$dir/px4.pid\"; exec \"$BUILD/bin/px4\" -i $instance -d' > \"$dir/px4.log\" 2>&1"
+    "bash -c 'export PX4_SYS_AUTOSTART=$airframe PX4_SIMULATOR=sihsim; echo \$\$ > \"$dir/px4.pid\"; exec ${pin}\"$BUILD/bin/px4\" -i $instance -d' > \"$dir/px4.log\" 2>&1"
 }
 
 start() {
   command -v tmux > /dev/null || die "tmux is not installed"
   [ -x "$BUILD/bin/px4" ] || die "no PX4 build at $BUILD"
+  [ -z "$pin" ] || command -v taskset > /dev/null || die "SIM_CPUS needs taskset (util-linux)"
   running gz || running px4 && die "instance $instance is already running (stop it first)"
   mkdir -p "$dir"
   rm -f "$dir"/*.pid "$dir"/gz.log "$dir"/px4.log "$dir"/bridge.log
@@ -144,28 +153,29 @@ start() {
   fi
   local gps_delay=${PX4_PARAM_EKF2_GPS_DELAY:-0}
   [[ "$gps_delay" =~ ^[0-9]+([.][0-9]+)?$ ]] || die "PX4_PARAM_EKF2_GPS_DELAY must be a number of ms"
-  printf 'instance=%s\nsimulator=gz\nworld=%s\nworld_name=%s\npartition=%s\nmavlink_api=udp:%s\npose=%s\nairframe=%s\nekf2_gps_delay_ms=%s\nmodel=%s\ncamera_socket=%s\n' \
+  printf 'instance=%s\nsimulator=gz\nworld=%s\nworld_name=%s\npartition=%s\nmavlink_api=udp:%s\npose=%s\nairframe=%s\nekf2_gps_delay_ms=%s\nmodel=%s\ncamera_socket=%s\ncpus=%s\n' \
     "$instance" "$world" "$name" "$partition" "$((14540 + instance))" "$pose" "$airframe" "$gps_delay" \
-    "${model:-x500_$instance (spawned by PX4)}" "$([ "$camera" = 1 ] && echo "$dir/camera.sock" || echo none)" > "$dir/instance.txt"
+    "${model:-x500_$instance (spawned by PX4)}" "$([ "$camera" = 1 ] && echo "$dir/camera.sock" || echo none)" \
+    "${SIM_CPUS:-all}" > "$dir/instance.txt"
   local gz_env_line="set +u; . \"$env_file\"; export GZ_PARTITION=$partition"
   [ -n "$resources" ] && gz_env_line+="; export GZ_SIM_RESOURCE_PATH=\"$world_dir/$resources:\$GZ_SIM_RESOURCE_PATH\""
   # Gazebo: server only, running, headless rendering through EGL (no X server).
   tm new-session -d -s "$session" -n gz \
-    "bash -c '$gz_env_line; echo \$\$ > \"$dir/gz.pid\"; exec gz sim -s -r -v 2 --headless-rendering \"$world\"' > \"$dir/gz.log\" 2>&1"
+    "bash -c '$gz_env_line; echo \$\$ > \"$dir/gz.pid\"; exec ${pin}gz sim -s -r -v 2 --headless-rendering \"$world\"' > \"$dir/gz.log\" 2>&1"
   local i
   for ((i = 0; i < 60; i++)); do topic_up "/world/$name/clock" && break; sleep 1; done
   topic_up "/world/$name/clock" || { tail -n 20 "$dir/gz.log"; die "Gazebo published no clock in 60 s"; }
   if [ "$camera" = 1 ]; then  # the camera bridge, before PX4, so that it sees the first frames
     rm -f "$dir/camera.sock"
     tm new-window -t "$session" -n bridge \
-      "bash -c 'export GZ_PARTITION=$partition; echo \$\$ > \"$dir/bridge.pid\"; exec \"$GZ_PYTHON\" \"$REPO/scripts/gz_bridge.py\" --world \"$name\" --model \"$model\" --socket \"$dir/camera.sock\"' > \"$dir/bridge.log\" 2>&1"
+      "bash -c 'export GZ_PARTITION=$partition; echo \$\$ > \"$dir/bridge.pid\"; exec ${pin}\"$GZ_PYTHON\" \"$REPO/scripts/gz_bridge.py\" --world \"$name\" --model \"$model\" --socket \"$dir/camera.sock\"' > \"$dir/bridge.log\" 2>&1"
   fi
   # PX4: standalone (it does not start Gazebo), no shell. In a generated world it binds to the
   # world's x500; otherwise it spawns x500 as x500_<instance>.
   local px4_model="PX4_SIM_MODEL=gz_x500 PX4_GZ_MODEL_POSE=$pose"
   [ -n "$model" ] && px4_model="PX4_GZ_MODEL_NAME=$model"
   tm new-window -t "$session" -n px4 \
-    "bash -c 'set +u; . \"$env_file\"; export GZ_PARTITION=$partition PX4_GZ_STANDALONE=1 PX4_SYS_AUTOSTART=$airframe $px4_model PX4_GZ_WORLD=$name PX4_PARAM_EKF2_GPS_DELAY=$gps_delay; echo \$\$ > \"$dir/px4.pid\"; exec \"$BUILD/bin/px4\" -i $instance -d' > \"$dir/px4.log\" 2>&1"
+    "bash -c 'set +u; . \"$env_file\"; export GZ_PARTITION=$partition PX4_GZ_STANDALONE=1 PX4_SYS_AUTOSTART=$airframe $px4_model PX4_GZ_WORLD=$name PX4_PARAM_EKF2_GPS_DELAY=$gps_delay; echo \$\$ > \"$dir/px4.pid\"; exec ${pin}\"$BUILD/bin/px4\" -i $instance -d' > \"$dir/px4.log\" 2>&1"
   wait_ready
   if [ "$camera" = 1 ]; then
     for ((i = 0; i < 20; i++)); do [ -S "$dir/camera.sock" ] && break; sleep 0.5; done

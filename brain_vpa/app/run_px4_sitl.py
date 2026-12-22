@@ -95,6 +95,7 @@ from ..runtime.cortex_link import ProcessCortexLink
 from ..runtime.lockstep import ThreadedRunner
 from ..training.calibrate import identify_delay
 from .assembly import Stack, attach_governor, build_stack, cortex_service
+from .realtime_options import add_realtime_arguments, realtime_settings
 from .run_brain_vpa import load_stack_inputs, parse_waypoints
 
 __all__ = ["SitlRuntime", "build_sitl_runtime", "load_sitl_config", "main"]
@@ -216,6 +217,12 @@ def _parser() -> argparse.ArgumentParser:
     record.add_argument("--beta", type=float, help="the expert's share (default: the config's, 1)")
     record.add_argument("--tag", default="sitl", help="the shard's tag (dagger-TAG-SEED.npz)")
     record.add_argument("--dagger-config", type=Path, help="collection YAML (configs/dagger.yaml)")
+    record.add_argument(
+        "--threads",
+        type=int,
+        help="torch threads of this process, with one BLAS thread (default: torch's own)",
+    )
+    add_realtime_arguments(record)
     return parser
 
 
@@ -577,6 +584,7 @@ def record_mission(args: argparse.Namespace) -> int:
     from ..eval.recorder import RunRecorder
     from ..eval.registry import apply_overrides
     from ..eval.scenarios import Scenario
+    from ..threads import configure_process
     from .collect_dagger import load_dagger_config
 
     if args.gazebo_world is None or not args.engage:
@@ -586,6 +594,10 @@ def record_mission(args: argparse.Namespace) -> int:
     for name in ("step_response", "stall_runtime_after", "drop_telemetry", "kill_cortex_after"):
         if getattr(args, name) is not None:
             raise SystemExit(f"--{name.replace('_', '-')} does not go with --record")
+    if args.threads is not None:
+        if args.threads < 1:
+            raise SystemExit("--threads must be at least 1")
+        configure_process(args.threads)
     manifest = json.loads((args.gazebo_world / "world.json").read_text(encoding="utf-8"))
     if manifest.get("renderer") != GAZEBO_RENDERER or not manifest.get("mission"):
         raise SystemExit(f"{args.gazebo_world}: not a world of brain-vpa-gz-world")
@@ -619,6 +631,9 @@ def record_mission(args: argparse.Namespace) -> int:
         simulator = AttachedSimulator(connection, args.camera_socket)
     if args.sitl_config is not None:
         plant = dataclasses.replace(plant, sitl_config=str(args.sitl_config))
+    realtime = realtime_settings(args, plant.realtime)
+    if realtime is not None:
+        plant = dataclasses.replace(plant, realtime=realtime)
     session = RealtimeSession(
         spec,
         plant,

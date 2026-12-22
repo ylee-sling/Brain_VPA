@@ -332,11 +332,41 @@ def horizontal_clearance(points: F64, position_m: npt.ArrayLike) -> float:
     return float(np.sqrt(np.min(np.einsum("ij,ij->i", offsets, offsets))))
 
 
+#: Voxel indices are packed into one int64 key, 21 bits per axis (indices in [-2**20, 2**20):
+#: about +-105 km at 0.1 m voxels). The packed keys sort as the index triples do.
+_PACK_BITS = 21
+_PACK_OFFSET = 1 << (_PACK_BITS - 1)
+_PACK_MASK = (1 << _PACK_BITS) - 1
+
+
+def _pack(keys: npt.NDArray[np.int64]) -> npt.NDArray[np.int64]:
+    shifted = keys + _PACK_OFFSET
+    packed: npt.NDArray[np.int64] = (
+        (shifted[:, 0] << (2 * _PACK_BITS)) | (shifted[:, 1] << _PACK_BITS) | shifted[:, 2]
+    )
+    return packed
+
+
+def _unpack(packed: npt.NDArray[np.int64]) -> npt.NDArray[np.int64]:
+    keys: npt.NDArray[np.int64] = np.stack(
+        [packed >> (2 * _PACK_BITS), (packed >> _PACK_BITS) & _PACK_MASK, packed & _PACK_MASK],
+        axis=1,
+    )
+    return keys - _PACK_OFFSET
+
+
 class VoxelMemory:
     """Points seen recently, one per voxel (one writer).
 
     A voxel keeps the time it was last seen; it is forgotten ``ttl_us`` later, and the oldest
-    voxels go first when more than ``capacity`` are held.
+    voxels go first when more than ``capacity`` are held. "Oldest" is the order in which voxels
+    were (re)inserted: the voxels of one update go in after every older one, in the order of
+    their indices (Milestone 14, phase B's dictionary kept the same order).
+
+    The memory lives in arrays (Milestone 14, phase D): packed voxel keys and their times, in
+    insertion order, updated with a few vectorised steps per frame instead of a dictionary
+    entry per voxel. Points whose voxel index falls outside the packed range, or that are not
+    finite, are dropped and counted in ``out_of_range``.
 
     Args:
         voxel_m: voxel edge [m].
@@ -352,37 +382,44 @@ class VoxelMemory:
         self.voxel_m = float(voxel_m)
         self.ttl_us = int(ttl_us)
         self.capacity = int(capacity)
-        self._seen: dict[tuple[int, int, int], int] = {}
+        self._keys: npt.NDArray[np.int64] = np.zeros(0, dtype=np.int64)
+        self._seen: npt.NDArray[np.int64] = np.zeros(0, dtype=np.int64)
         self._points: F64 = np.zeros((0, 3))
         self.evicted = 0
+        self.out_of_range = 0
 
     def __len__(self) -> int:
-        return len(self._seen)
+        return int(self._keys.shape[0])
 
     def update(self, points: F64, t_us: int) -> None:
         """Add the voxels of ``points`` seen at ``t_us``, forget expired and excess ones."""
         if points.shape[0]:
-            keys = np.unique(np.floor(points / self.voxel_m).astype(np.int64), axis=0)
-            for key in map(tuple, keys.tolist()):
-                self._seen.pop(key, None)  # re-insert: the dict keeps insertion order by age
-                self._seen[key] = t_us
-        horizon = t_us - self.ttl_us
-        stale = [key for key, seen in self._seen.items() if seen < horizon]
-        for key in stale:
-            del self._seen[key]
-        excess = len(self._seen) - self.capacity
+            with np.errstate(invalid="ignore"):
+                scaled = np.floor(np.asarray(points, dtype=np.float64) / self.voxel_m)
+            inside = np.all(
+                np.isfinite(scaled) & (scaled >= -_PACK_OFFSET) & (scaled < _PACK_OFFSET), axis=1
+            )
+            if not inside.all():
+                self.out_of_range += int(np.count_nonzero(~inside))
+                scaled = scaled[inside]
+            if scaled.shape[0]:
+                new = np.unique(_pack(scaled.astype(np.int64)))  # sorted: index order
+                kept = ~np.isin(self._keys, new, assume_unique=True)
+                self._keys = np.concatenate([self._keys[kept], new])
+                self._seen = np.concatenate(
+                    [self._seen[kept], np.full(new.shape[0], int(t_us), dtype=np.int64)]
+                )
+        fresh = self._seen >= int(t_us) - self.ttl_us
+        if not fresh.all():
+            self._keys, self._seen = self._keys[fresh], self._seen[fresh]
+        excess = int(self._keys.shape[0]) - self.capacity
         if excess > 0:
-            for key in list(self._seen)[:excess]:
-                del self._seen[key]
+            self._keys, self._seen = self._keys[excess:], self._seen[excess:]
             self.evicted += excess
-        if self._seen:
-            centres = (np.array(list(self._seen), dtype=np.float64) + 0.5) * self.voxel_m
-            self._points = centres
-        else:
-            self._points = np.zeros((0, 3))
+        self._points = (_unpack(self._keys).astype(np.float64) + 0.5) * self.voxel_m
 
     def points(self) -> F64:
-        """Voxel centres held ``(M, 3)`` [m] (a copy)."""
+        """Voxel centres held ``(M, 3)`` [m], oldest first (a copy)."""
         return self._points.copy()
 
 

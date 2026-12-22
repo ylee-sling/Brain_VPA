@@ -29,7 +29,9 @@ is dropped; a stream that lost its framing is closed and reconnected.
 
 Timing (this thread's histograms): ``camera.latency_us`` (capture to receipt here),
 ``camera.transport_us`` (receipt at the bridge to receipt here), ``camera.period_us`` (between
-capture times), ``camera.convert_us`` (conversion and publication).
+capture times), ``camera.convert_us`` (conversion and publication), ``camera.shadow_us`` (the
+depth shadow's update of a frame). The shadow runs on every ``shadow_every``-th published frame
+(Milestone 14, phase D: its cost competes with the reflex thread for the interpreter lock).
 """
 
 from __future__ import annotations
@@ -205,7 +207,9 @@ class GazeboCameraReceiver:
         timing: where this thread records its histograms (``camera.*``).
         pose_at: the vehicle's position and attitude at a time on the stack's clock (shadow).
         shadow: the depth points in shadow; None turns them off.
+        shadow_every: the shadow takes every ``shadow_every``-th published frame (1: all).
         reconnect_s: wait between connection attempts [s].
+        on_start: called by the thread before it connects (phase D: where it runs).
     """
 
     def __init__(
@@ -219,9 +223,13 @@ class GazeboCameraReceiver:
         timing: TimingRecorder | None = None,
         pose_at: PoseAt | None = None,
         shadow: DepthShadow | None = None,
+        shadow_every: int = 1,
         reconnect_s: float = 0.5,
         name: str = "gz-camera",
+        on_start: Callable[[], None] | None = None,
     ) -> None:
+        if shadow_every < 1:
+            raise ValueError("shadow_every must be at least 1 (pass shadow=None to turn it off)")
         self._path = socket_path
         self._perception = perception
         self._clock = clock
@@ -230,6 +238,9 @@ class GazeboCameraReceiver:
         self._timing = timing
         self._pose_at = pose_at
         self.shadow = shadow
+        self.shadow_every = int(shadow_every)
+        self._shadow_count = 0
+        self._on_start = on_start
         self._reconnect_s = reconnect_s
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name=name, daemon=True)
@@ -338,10 +349,15 @@ class GazeboCameraReceiver:
             return None
         return {
             name: timing.histogram(f"camera.{name}_us")
-            for name in ("latency", "transport", "period", "convert")
+            for name in ("latency", "transport", "period", "convert", "shadow")
         }
 
     def _run(self) -> None:
+        if self._on_start is not None:
+            try:
+                self._on_start()
+            except Exception as exc:  # where the thread runs is not worth its frames
+                self.errors.append(f"on_start: {type(exc).__name__}: {exc}")
         histograms = self._histograms()
         while not self._stop.is_set():
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -451,10 +467,16 @@ class GazeboCameraReceiver:
             self.shadow.reset()
             self._perception.depth_points.publish(np.zeros((0, 3)))
         if self.shadow is not None and self._pose_at is not None:
-            pose = self._pose_at(t_cap)
-            if pose is not None:
-                points = self.shadow.update(depth, pose[0], pose[1], t_cap)
-                self._perception.depth_points.publish(points)
+            self._shadow_count += 1
+            if self._shadow_count >= self.shadow_every:
+                pose = self._pose_at(t_cap)
+                if pose is not None:
+                    self._shadow_count = 0
+                    started = self._clock.now_us()
+                    points = self.shadow.update(depth, pose[0], pose[1], t_cap)
+                    self._perception.depth_points.publish(points)
+                    if histograms is not None:
+                        histograms["shadow"].record(self._clock.now_us() - started)
 
     def _probe(self, packet: wire.Packet) -> None:
         self.counts["probe_frames"] += 1

@@ -694,6 +694,7 @@ class _PairedFlights:
                 plant,
                 make_simulator(plant, self.worker),
                 WorldCache(plant.worlds_dir(), px4),
+                worker=self.worker,
             )
         return self.session
 

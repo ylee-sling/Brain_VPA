@@ -37,6 +37,7 @@ from ..config import StackConfig, from_mapping, load_yaml
 from ..eval.dagger import BOOTSTRAP_RUNTIME, BOOTSTRAP_STACK, DaggerConfig, collect
 from ..eval.realtime import PLANTS
 from ..models import TINY_MODEL, ModelConfig
+from ..threads import configure_process
 from .gazebo_plant import add_plant_arguments, apply_plant_options
 from .run_eval import add_renderer_argument
 
@@ -68,6 +69,12 @@ def _parser() -> argparse.ArgumentParser:
         "brain-vpa-run",
     )
     parser.add_argument("--tiny", action="store_true", help="tiny random models (smoke runs)")
+    parser.add_argument(
+        "--threads",
+        type=int,
+        help="torch threads of this process, with one BLAS thread (default: torch's own, which "
+        "follows OMP_NUM_THREADS)",
+    )
     add_renderer_argument(parser)
     add_plant_arguments(parser, plants=PLANTS)
     parser.add_argument(
@@ -81,6 +88,10 @@ def _parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
+    if args.threads is not None:
+        if args.threads < 1:
+            raise SystemExit("--threads must be at least 1")
+        configure_process(args.threads)
     cfg = load_dagger_config(args.config)
     changes: dict[str, Any] = {}
     for name in ("episodes", "tag", "split"):

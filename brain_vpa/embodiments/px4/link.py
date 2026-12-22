@@ -272,6 +272,11 @@ class Px4Link:
         #: gaps a stalled writer, or a hand-over between writers, leaves in what PX4 is sent.
         self.command_gap = DurationHistogram("link.command_gap_us")
         self._last_command_us: int | None = None
+        #: The gaps of at least ``long_gap_us`` as ``(previous command, this command)`` poll
+        #: times [us] (Milestone 14, phase D: when they happened, to set beside the pauses of
+        #: the interpreter); the newest 4096. Written by the I/O thread only.
+        self.long_gap_us = 15_000
+        self.long_gaps: deque[tuple[int, int]] = deque(maxlen=4096)
         # Counters.
         self.setpoints_sent = 0
         self.commands_forwarded = 0
@@ -707,7 +712,10 @@ class Px4Link:
             self.commands_forwarded += 1
             self.envelope_interventions += int(changed)
             if self._last_command_us is not None:
-                self.command_gap.record(now_us - self._last_command_us)
+                gap = now_us - self._last_command_us
+                self.command_gap.record(gap)
+                if gap >= self.long_gap_us:
+                    self.long_gaps.append((self._last_command_us, now_us))
             self._last_command_us = now_us
         self._stream(now_us, out, "runtime", target, fresh=fresh)
 

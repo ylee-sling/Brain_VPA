@@ -13,7 +13,8 @@ writer) on a third, slow thread. It is a functional test bed: under the GIL it g
 timing guarantee. The pacing sleeps live here, outside the fast path, and each loop only
 sleeps until its own next tick. With a :class:`~brain_vpa.contracts.timing.TimingRecorder`
 each thread records its lateness, period and compute time, and the fast thread the age of
-every chunk it publishes (Milestone 14, Phase A), each in histograms of its own.
+every chunk it publishes (Milestone 14, Phase A), each in histograms of its own. A thread-start
+hook lets the caller place each thread (Milestone 14, phase D: CPU affinity) before its loop.
 """
 
 from __future__ import annotations
@@ -146,7 +147,10 @@ class ThreadedRunner:
 
     A chunk arrives on the X-bus when the fast thread publishes it
     (:meth:`~brain_vpa.runtime.fast_loop.FastLoop.stamp_arrivals`), so its age includes the
-    decision's compute.
+    decision's compute (Milestone 14, phase D). ``skipped_ticks`` counts the reflex ticks the
+    reflex thread passed over because it woke too late for them (its ticker emits the newest
+    tick due): a stall of the reflex thread shows there and in ``reflex.period_us``, never in
+    ``reflex.lateness_us``, which is measured from the newest tick and stays below one period.
 
     Args:
         schedule, clock, plant, reflex, fast: as for :class:`LockstepRunner`.
@@ -155,6 +159,8 @@ class ThreadedRunner:
         background_period_us: period of the slow thread (default: the decision period).
         timing: where the threads record their timing (``reflex.*``, ``decision.*``,
             ``chunk.age_us``, ``slow.*``); None records nothing beyond the counters.
+        on_thread_start: called by each thread before its loop with its name (``"reflex"``,
+            ``"fast"``, ``"slow"``); an exception there stops the run like one in the loop.
     """
 
     def __init__(
@@ -169,6 +175,7 @@ class ThreadedRunner:
         background: Callable[[int], None] | None = None,
         background_period_us: int | None = None,
         timing: TimingRecorder | None = None,
+        on_thread_start: Callable[[str], None] | None = None,
     ) -> None:
         period = schedule.t_d_us if background_period_us is None else background_period_us
         if period <= 0:
@@ -182,12 +189,14 @@ class ThreadedRunner:
         self._background = background
         self._slow_period_us = period
         self.timing = timing
+        self._on_thread_start = on_thread_start
         self._stop = threading.Event()
         #: Set once the reflex thread has stopped writing (whoever takes the actuator next may
         #: start then, before the other tiers have wound down).
         self.reflex_stopped = threading.Event()
         self._errors: list[BaseException] = []
         self.reflex_ticks = 0
+        self.skipped_ticks = 0
         self.decisions = 0
         self.missed_decisions = 0
         self.skipped_periods = 0
@@ -195,6 +204,10 @@ class ThreadedRunner:
         self.governor_steps = 0
         self.slow_ticks = 0
         self.max_reflex_lateness_us = 0
+
+    def _started(self, name: str) -> None:
+        if self._on_thread_start is not None:
+            self._on_thread_start(name)
 
     def _sleep_until(self, deadline_us: int) -> None:
         remaining = deadline_us - self._clock.now_us()
@@ -210,6 +223,7 @@ class ThreadedRunner:
             compute = timing.histogram("reflex.compute_us")
         last: int | None = None
         try:
+            self._started("reflex")
             while not self._stop.is_set():
                 self._sleep_until(ticker.next_deadline_us())
                 event = ticker.advance_to(self._clock.now_us())
@@ -219,6 +233,7 @@ class ThreadedRunner:
                 self._reflex.tick(now)
                 self._plant.step((1 + event.skipped) * self._schedule.delta_b_us)
                 self.reflex_ticks += 1
+                self.skipped_ticks += event.skipped
                 lateness = ticker.lateness_us(now)
                 self.max_reflex_lateness_us = max(self.max_reflex_lateness_us, lateness)
                 if timing is not None:
@@ -248,6 +263,7 @@ class ThreadedRunner:
         captured = 0  # capture time of the last observation decided on
         run = 0  # consecutive missed decisions
         try:
+            self._started("fast")
             while not self._stop.is_set():
                 self._sleep_until(t0_us + index * period)
                 now = self._clock.now_us()
@@ -286,6 +302,7 @@ class ThreadedRunner:
         timing = self.timing
         compute = None if timing is None else timing.histogram("slow.compute_us")
         try:
+            self._started("slow")
             while not self._stop.is_set():
                 self._sleep_until(t0_us + index * period)
                 now = self._clock.now_us()

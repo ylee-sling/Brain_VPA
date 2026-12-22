@@ -8,6 +8,10 @@ camera's frames (renderer 3, set for the worlds), one simulator per worker: work
 ``scripts/sitl_sim.sh`` instance ``--sim-instance + k``, started and stopped by the tool
 (:mod:`brain_vpa.eval.realtime`). ``--simulator fake`` flies the fake PX4 and a fake camera
 bridge instead, for a dry run without PX4 or Gazebo.
+
+The flying process's interpreter (Milestone 14, phase D; :mod:`brain_vpa.runtime.interpreter`):
+``--gc default|freeze|flight``, ``--switch-interval-us``, ``--affinity-reserve`` and
+``--shadow-every``.
 """
 
 from __future__ import annotations
@@ -19,6 +23,7 @@ from typing import Any
 
 from ..embodiments.rendering import GAZEBO_RENDERER
 from ..eval.realtime import GazeboPlantConfig
+from .realtime_options import add_realtime_arguments, realtime_settings
 
 __all__ = ["add_plant_arguments", "apply_plant_options"]
 
@@ -51,6 +56,7 @@ def add_plant_arguments(parser: argparse.ArgumentParser, *, plants: tuple[str, .
         "--worlds", type=Path, help="where generated worlds are kept (~/brain-vpa-pilot/worlds)"
     )
     group.add_argument("--sitl-config", type=Path, help="adapter YAML (configs/sitl_px4.yaml)")
+    add_realtime_arguments(group)
 
 
 def apply_plant_options(
@@ -75,6 +81,9 @@ def apply_plant_options(
         value = getattr(args, name, None)
         if value is not None:
             settings[key] = str(value) if isinstance(value, Path) else value
+    realtime = realtime_settings(args, gazebo.realtime)
+    if realtime is not None:
+        settings["realtime"] = realtime
     if settings:
         if chosen != "px4_gazebo":
             raise SystemExit("the px4_gazebo plant's options need --plant px4_gazebo")
