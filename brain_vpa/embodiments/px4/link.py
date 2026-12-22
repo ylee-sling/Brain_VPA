@@ -268,6 +268,10 @@ class Px4Link:
         self._odometry_missing_before = 0
         #: Time between two setpoints sent to PX4: what PX4 sees of the command stream.
         self.setpoint_gap = DurationHistogram("link.setpoint_gap_us")
+        #: Time between two new runtime commands forwarded in ACTIVE (Milestone 14, phase C): the
+        #: gaps a stalled writer, or a hand-over between writers, leaves in what PX4 is sent.
+        self.command_gap = DurationHistogram("link.command_gap_us")
+        self._last_command_us: int | None = None
         # Counters.
         self.setpoints_sent = 0
         self.commands_forwarded = 0
@@ -319,6 +323,7 @@ class Px4Link:
             self.clock.excess,
             self.timesync.rtt,
             self.setpoint_gap,
+            self.command_gap,
         )
         return {h.name: h.snapshot() for h in histograms}
 
@@ -701,6 +706,9 @@ class Px4Link:
             self._forwarded_seq = command.seq
             self.commands_forwarded += 1
             self.envelope_interventions += int(changed)
+            if self._last_command_us is not None:
+                self.command_gap.record(now_us - self._last_command_us)
+            self._last_command_us = now_us
         self._stream(now_us, out, "runtime", target, fresh=fresh)
 
     def _landing(self, now_us: int, out: list[bytes]) -> None:

@@ -23,6 +23,7 @@ All are read on the hot path: they never wait.
 
 from __future__ import annotations
 
+import dataclasses
 from typing import Any, Protocol
 
 import numpy as np
@@ -153,6 +154,20 @@ class GazeboPerception(KnownMap):
         if frame is None:
             return 0, self._blank
         return frame.t_cap_us, frame.views
+
+    def set_map(self, obstacles_xy: npt.ArrayLike, radius_m: float) -> None:
+        """Replace the known cylinders: the next mission's world (Milestone 14, phase C). Called
+        between missions, while no runtime thread reads the map; the map is swapped in one
+        assignment, so a reader sees the old map or the new one."""
+        if not radius_m > 0.0:
+            raise ValueError("radius_m must be positive")
+        centres = np.asarray(obstacles_xy, dtype=np.float64).reshape(-1, 2)
+        self._cfg = dataclasses.replace(
+            self._cfg,
+            obstacles_xy=tuple((float(x), float(y)) for x, y in centres),
+            obstacle_radius_m=float(radius_m),
+        )
+        self._obstacles = centres.copy()
 
 
 class ExternalPerception:

@@ -159,13 +159,17 @@ def _goals(episodes: Sequence[EpisodeMetrics]) -> dict[str, Any]:
     """Goal latents pooled over the arm's flights (Milestone 13): milestones composed, those
     replaced by retrieval (the fallback rate, G1), gate firings and false passes (firings more
     than ``false_pass_radius_m`` from the waypoint). Milestones as poses (Milestone 14): the
-    segments with a pose arrival (the pose test held for ``n_dw`` decisions) and the firing
-    delay from entering the arrival radius to a firing that is not a false pass."""
+    segments with a pose arrival (the pose test held for ``n_dw`` decisions), the firing
+    delay from entering the arrival radius to a firing that is not a false pass, and the yaw
+    error on entering the final waypoint's arrival box (Y3's statistic: its 95th percentile,
+    rounded up and at least 10 degrees, sets ``POSE_YAW_RAD``)."""
     composed = sum(e.goals_composed for e in episodes)
     retrieved = sum(e.goals_retrieved for e in episodes)
     firings = sum(e.gate_firings for e in episodes)
     false = sum(e.false_passes for e in episodes)
     delays = np.array([x for e in episodes for x in e.firing_delays_ms], dtype=np.float64)
+    entry = np.array([e.goal_entry_yaw_deg for e in episodes], dtype=np.float64)
+    entry = entry[np.isfinite(entry)]
     return {
         "composed": composed,
         "retrieved": retrieved,
@@ -179,6 +183,12 @@ def _goals(episodes: Sequence[EpisodeMetrics]) -> dict[str, Any]:
             "median": float(np.median(delays)) if delays.size else math.nan,
             "p95": float(np.percentile(delays, 95)) if delays.size else math.nan,
             "max": float(delays.max()) if delays.size else math.nan,
+        },
+        "goal_entry_yaw_deg": {
+            "n": int(entry.size),
+            "median": float(np.median(entry)) if entry.size else math.nan,
+            "p95": float(np.percentile(entry, 95)) if entry.size else math.nan,
+            "max": float(entry.max()) if entry.size else math.nan,
         },
     }
 
@@ -220,7 +230,74 @@ def _summarize(episodes: Sequence[EpisodeMetrics], confidence: float) -> dict[st
         out["effective_rank"] = math.nan
         out["latents"] = 0
     out["dropped"] = sum(e.dropped for e in episodes)
+    out["timing_invalid"] = sum(not e.timing_valid for e in episodes)
+    real_time = _real_time(episodes)
+    if real_time is not None:
+        out["real_time"] = real_time
     return out
+
+
+#: What a timing-invalid flight failed (the first words of its reasons; Milestone 14, phase C).
+_REASONS = (
+    ("real-time factor", "real-time factor"),
+    ("longest command gap", "command gap"),
+    ("decision compute", "decision compute"),
+    ("chunk age", "chunk age"),
+    ("consecutive missed", "missed decisions"),
+    ("link ", "link fallback"),
+    ("the recorder dropped", "recorder drops"),
+    ("no decision", "no decision"),
+)
+
+
+def _reason_kind(reason: str) -> str:
+    for prefix, kind in _REASONS:
+        if prefix in reason:
+            return kind
+    return "other"
+
+
+def _real_time(episodes: Sequence[EpisodeMetrics]) -> dict[str, Any] | None:
+    """Timing validity and the timing of real-time flights (PX4 SITL in Gazebo), per arm."""
+    flights = [e for e in episodes if e.plant == "px4_gazebo"]
+    if not flights:
+        return None
+
+    def values(*path: str, scale: float = 1.0) -> np.ndarray:
+        out = []
+        for e in flights:
+            value: Any = e.real_time.get("timing", {})
+            for key in path:
+                value = value.get(key) if isinstance(value, dict) else None
+            if value is not None:
+                out.append(float(value) * scale)
+        return np.asarray(out, dtype=np.float64)
+
+    def stats(array: np.ndarray) -> dict[str, float]:
+        if not array.size:
+            return {"median": math.nan, "max": math.nan, "min": math.nan}
+        return {
+            "median": float(np.median(array)),
+            "max": float(array.max()),
+            "min": float(array.min()),
+        }
+
+    reasons = Counter(kind for e in flights for kind in {_reason_kind(r) for r in e.timing_reasons})
+    late, chunks = values("late_chunks"), values("chunks")
+    return {
+        "flights": len(flights),
+        "timing_invalid": sum(not e.timing_valid for e in flights),
+        "invalid_by_reason": dict(sorted(reasons.items())),
+        "contacts": sum(bool(e.real_time.get("contact")) for e in flights),
+        "restarts": sum(bool(e.real_time.get("restarted")) for e in flights),
+        "real_time_factor": stats(values("real_time_factor")),
+        "command_gap_max_ms": stats(values("command_gap_us", "max_us", scale=1e-3)),
+        "decision_compute_p99_ms": stats(values("decision_compute_us", "p99_us", scale=1e-3)),
+        "chunk_age_p99_ms": stats(values("chunk_age_us", "p99_us", scale=1e-3)),
+        "camera_latency_p99_ms": stats(values("camera_latency_us", "p99_us", scale=1e-3)),
+        "max_missed_run": stats(values("max_missed_run")),
+        "late_chunk_share": float(late.sum() / chunks.sum()) if chunks.sum() else math.nan,
+    }
 
 
 def _compare(
@@ -421,21 +498,56 @@ def to_markdown(report: dict[str, Any]) -> str:
         "waypoint); pose arrivals (milestone segments in which the pose test held for the "
         "gate's debounce: the waypoint within the arrival radius and its yaw within the "
         "tolerance) and the firing delay from entering the arrival radius to a firing, median "
-        "and 95th percentile.",
+        "and 95th percentile; the yaw error on entering the goal's arrival box, median and "
+        "95th percentile (the statistic of the pose test's yaw tolerance).",
         "",
         "| arm | goals composed | retrieved (fallback) | gate firings | false passes "
-        "| pose arrivals | firing delay [ms] |",
-        "|---|---|---|---|---|---|---|",
+        "| pose arrivals | firing delay [ms] | goal entry yaw [deg] |",
+        "|---|---|---|---|---|---|---|---|",
     ]
     for arm_id, s in report["arms"].items():
         g = s["goals"]
         delay = g.get("firing_delay_ms") or {}
+        entry = g.get("goal_entry_yaw_deg") or {}
         lines.append(
             f"| {arm_id} | {g['composed']} | {g['retrieved']} ({_pct_value(g['fallback_rate'])}) "
             f"| {g['gate_firings']} | {g['false_passes']} "
             f"({_pct_value(g['false_pass_share'])}) | {g.get('pose_arrivals', '-')} "
-            f"| {_num(delay.get('median'))} / {_num(delay.get('p95'))} |"
+            f"| {_num(delay.get('median'))} / {_num(delay.get('p95'))} "
+            f"| {_num(entry.get('median'))} / {_num(entry.get('p95'))} |"
         )
+    real_time = {
+        arm_id: s["real_time"] for arm_id, s in report["arms"].items() if s.get("real_time")
+    }
+    if real_time:
+        lines += [
+            "",
+            "## Real time (PX4 SITL in Gazebo)",
+            "",
+            "Flights whose timing failed the gates (D1: the real-time factor, the longest gap "
+            "between runtime commands at the link against two ticks, decision compute and chunk "
+            "age at the 99th percentile, consecutive missed decisions, a fallback of the link), "
+            "with what they failed; per flight, the median and the largest of: the real-time "
+            "factor (median, least), the longest command gap, decision compute and chunk age at "
+            "the 99th percentile [ms]; the share of late chunks; contacts and simulator "
+            "restarts.",
+            "",
+            "| arm | flights | timing-invalid | failed | real-time factor | command gap ms "
+            "| compute p99 ms | chunk age p99 ms | late chunks | contacts | restarts |",
+            "|---|---|---|---|---|---|---|---|---|---|---|",
+        ]
+        for arm_id, r in real_time.items():
+            failed = ", ".join(f"{k} {v}" for k, v in r["invalid_by_reason"].items()) or "-"
+            rtf = r["real_time_factor"]
+            lines.append(
+                f"| {arm_id} | {r['flights']} | {r['timing_invalid']} | {failed} | "
+                f"{_num(rtf['median'], 4)} ({_num(rtf['min'], 4)}) | "
+                + " | ".join(
+                    f"{_num(r[k]['median'])} / {_num(r[k]['max'])}"
+                    for k in ("command_gap_max_ms", "decision_compute_p99_ms", "chunk_age_p99_ms")
+                )
+                + f" | {_pct_value(r['late_chunk_share'])} | {r['contacts']} | {r['restarts']} |"
+            )
     execution = report.get("execution") or {}
     if execution:
         lines += [

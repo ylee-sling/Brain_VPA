@@ -22,8 +22,9 @@ What it sends to the one connected client (the stack's receiver, ``brain_vpa.dri
 It answers REQUEST packets (JSON with ``id`` and ``op``) in order: ``ping``, ``stats``,
 ``set_pose`` (a model's pose), ``render_probe`` (move the probe camera, render one frame: a FRAME
 packet with FLAG_PROBE and the request's id), ``swap_scenery`` (remove a model, create one from an
-SDF file). Gazebo's callbacks only queue packets; one sender thread writes them. When the client
-falls behind, frames are dropped (and counted) before anything else.
+SDF file; ``remove`` null creates only, ``sdf_filename`` null removes only). Gazebo's callbacks
+only queue packets; one sender thread writes them. When the client falls behind, frames are
+dropped (and counted) before anything else.
 
     gz_bridge.py --world default --model x500_0 --socket SIM_DIR/I/camera.sock
 """
@@ -287,11 +288,20 @@ class Bridge:
             )
             return {"ok": ok}
         if op == "swap_scenery":
+            # remove: the model to remove first (null: none); sdf_filename: the model to create
+            # (null: none, so the request only removes; between missions).
             msgs = self.gz.msgs
-            entity = msgs.Entity()
-            entity.name = message.get("remove", "scenery")
-            entity.type = msgs.Entity.MODEL
-            removed = self._service("remove/blocking", entity, msgs.Entity, msgs.Boolean, timeout_s)
+            removed = None
+            remove = message.get("remove", "scenery")
+            if remove:
+                entity = msgs.Entity()
+                entity.name = str(remove)
+                entity.type = msgs.Entity.MODEL
+                removed = self._service(
+                    "remove/blocking", entity, msgs.Entity, msgs.Boolean, timeout_s
+                )
+            if message.get("sdf_filename") is None:
+                return {"ok": bool(removed), "removed": removed}
             factory = msgs.EntityFactory()
             factory.sdf_filename = str(message["sdf_filename"])
             factory.name = str(message.get("name", "scenery"))
@@ -299,7 +309,8 @@ class Bridge:
             created = self._service(
                 "create/blocking", factory, msgs.EntityFactory, msgs.Boolean, timeout_s
             )
-            return {"ok": removed and created, "removed": removed, "created": created}
+            ok = removed is not False and created
+            return {"ok": ok, "removed": removed, "created": created}
         if op == "render_probe":
             return self._render_probe(message, timeout_s)
         return {"ok": False, "error": f"unknown op {op!r}"}

@@ -431,8 +431,8 @@ def test_the_threaded_runner_decides_only_on_a_new_observation(
     assert periods >= 15
     if fresh == 5:
         assert runner.decisions == 5 and runner.missed_decisions == periods - 5
-    else:  # control: a camera that keeps capturing gets a decision every period
-        assert runner.missed_decisions == 0
+    else:  # control: a camera that keeps capturing misses a period only by an overrun
+        assert runner.missed_decisions == runner.skipped_periods
 
 
 # -- the bridge's own logic (Gazebo's bindings stood in for) -------------------------------------

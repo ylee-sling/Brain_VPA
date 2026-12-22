@@ -51,6 +51,11 @@ def _upper(index: int) -> int:
     return ((sub + (1 << _SUB_BITS) + 1) << shift) - 1
 
 
+def _lower(index: int) -> int:
+    """Smallest value of bin ``index``."""
+    return index if index < _EXACT else _upper(index - 1) + 1
+
+
 @dataclass(frozen=True, slots=True)
 class HistogramSnapshot:
     """Immutable copy of a histogram's counters.
@@ -89,6 +94,55 @@ class HistogramSnapshot:
             if seen >= rank:
                 return min(_upper(index), self.max_us)
         return self.max_us
+
+    def since(self, earlier: HistogramSnapshot) -> HistogramSnapshot:
+        """The samples recorded after ``earlier``, an older snapshot of the same histogram (a
+        window of a run, such as one mission of a session).
+
+        Counts and sums are exact. The window's smallest and largest value are the edges of
+        its lowest and highest occupied bins (within one bin of the true values, so its
+        percentiles keep their bin's accuracy), capped by this snapshot's own extremes; with
+        negative or overflowing samples in the window, the run's extremes are used.
+        """
+        if earlier.name != self.name or len(earlier.counts) != len(self.counts):
+            raise ValueError("since() needs an earlier snapshot of the same histogram")
+        counts = tuple(a - b for a, b in zip(self.counts, earlier.counts, strict=True))
+        if self.count < earlier.count or min(counts, default=0) < 0:
+            raise ValueError("since() needs a snapshot taken earlier")
+        count = self.count - earlier.count
+        negative = self.negative - earlier.negative
+        overflow = self.overflow - earlier.overflow
+        occupied = [i for i, n in enumerate(counts) if n]
+        low: int | None = None
+        high: int | None = None
+        if count:
+            if negative or not occupied:
+                low = self.min_us
+            else:
+                low = _lower(occupied[0])
+                if self.min_us is not None:
+                    low = max(low, self.min_us)
+            if overflow or not occupied:
+                high = self.max_us
+            else:
+                high = _upper(occupied[-1])
+                if self.max_us is not None:
+                    high = min(high, self.max_us)
+        return HistogramSnapshot(
+            name=self.name,
+            counts=counts,
+            count=count,
+            negative=negative,
+            overflow=overflow,
+            total_us=self.total_us - earlier.total_us,
+            min_us=low,
+            max_us=high,
+        )
+
+    @classmethod
+    def empty(cls, name: str) -> HistogramSnapshot:
+        """A snapshot of a histogram before its first sample."""
+        return cls(name, (0,) * _BINS, 0, 0, 0, 0, None, None)
 
     def summary(self) -> dict[str, Any]:
         """Count, mean, median, 95th and 99th percentile and maximum [us]."""

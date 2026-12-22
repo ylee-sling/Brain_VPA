@@ -517,7 +517,7 @@ def test_a_segment_holds_the_decision_at_which_its_gate_fired(around_blocker: Fl
 
 
 def test_reports_count_pose_arrivals_and_firing_delays(open_world: tuple[Flight, Flight]) -> None:
-    (_, clear, _), (_, position_only, _) = open_world
+    (log, clear, _), (_, position_only, _) = open_world
     assert clear.success and position_only.success
     assert clear.pose_arrivals >= 1 and position_only.pose_arrivals >= clear.pose_arrivals
     assert clear.goal_arrived.sum() <= position_only.goal_arrived.sum()
@@ -535,10 +535,20 @@ def test_reports_count_pose_arrivals_and_firing_delays(open_world: tuple[Flight,
     assert goals["firing_delay_ms"]["median"] == pytest.approx(
         float(np.median(clear.firing_delays_ms))
     )
-    assert "| pose arrivals | firing delay [ms] |" in to_markdown(report)
+    assert "| pose arrivals | firing delay [ms] | goal entry yaw [deg] |" in to_markdown(report)
     exported = clear.export()
     assert "goal_yaw_errors" not in exported and "goal_arrived" not in exported
     assert exported["pose_arrivals"] == clear.pose_arrivals
+    # Y3's statistic (phase C re-measures it on PX4): the yaw error on entering the goal's box.
+    entry = math.degrees(_goal_entry_yaw_error(log, CLEAR))
+    assert clear.goal_entry_yaw_deg == pytest.approx(entry) and exported["goal_entry_yaw_deg"] >= 0
+    assert goals["goal_entry_yaw_deg"]["n"] == 1
+    assert goals["goal_entry_yaw_deg"]["p95"] == pytest.approx(entry)
+    # Control: a flight that never entered the box adds nothing to the statistic.
+    never = dataclasses.replace(clear, seed=CLEAR + 1, goal_entry_yaw_deg=math.nan)
+    result = dataclasses.replace(result, seeds=(CLEAR, CLEAR + 1), episodes={ARM: [clear, never]})
+    assert build_report(result)["arms"][ARM]["goals"]["goal_entry_yaw_deg"]["n"] == 1
+    assert never.export()["goal_entry_yaw_deg"] is None
 
 
 #: Development world 2: a blocker on the line, which the expert goes around by itself (the

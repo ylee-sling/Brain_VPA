@@ -121,6 +121,16 @@ class DepthShadow:
         #: (known clearance, clearance of the depth points) [m] where an obstacle is near
         self.comparisons: deque[tuple[float, float]] = deque(maxlen=self.cfg.samples)
 
+    def reset(self) -> None:
+        """Forget the memory and the statistics (a new world: the next mission of a session).
+        The writer's thread calls it (:meth:`GazeboCameraReceiver.reset_shadow` asks it to)."""
+        self.memory = VoxelMemory(
+            voxel_m=self.cfg.voxel_m, ttl_us=self.cfg.ttl_us, capacity=self.cfg.capacity
+        )
+        self.frames = 0
+        self.points_per_frame.clear()
+        self.comparisons.clear()
+
     def update(self, depth_m: npt.NDArray[Any], position: F64, attitude: F64, t_us: int) -> F64:
         """Unproject one frame at the camera's pose, update the memory, compare, and return the
         memory's points ``(M, 3)`` [m]."""
@@ -141,11 +151,13 @@ class DepthShadow:
     def summary(self) -> dict[str, Any]:
         """Frames, points per frame and the clearance comparison of a run."""
         out: dict[str, Any] = {"frames": self.frames, "voxels": len(self.memory)}
-        if self.points_per_frame:
-            counts = np.asarray(self.points_per_frame)
+        # list() copies a deque in one step under the interpreter lock: the writer may go on.
+        points_per_frame, comparisons = list(self.points_per_frame), list(self.comparisons)
+        if points_per_frame:
+            counts = np.asarray(points_per_frame)
             out["points_per_frame_p50"] = int(np.percentile(counts, 50))
-        if self.comparisons:
-            pairs = np.asarray(self.comparisons, dtype=np.float64)
+        if comparisons:
+            pairs = np.asarray(comparisons, dtype=np.float64)
             known, seen = pairs[:, 0], pairs[:, 1]
             error = np.abs(np.where(np.isfinite(seen), seen, np.inf) - known)
             finite = error[np.isfinite(error)]
@@ -228,6 +240,9 @@ class GazeboCameraReceiver:
         self.sim_clock = SimClockTrack()
         self.hello: dict[str, Any] | None = None
         self.truth: deque[tuple[int, tuple[float, ...], tuple[float, ...]]] = deque(maxlen=4096)
+        #: Arrival of the newest true pose on the stack's clock [us].
+        self.truth_rx_us: int | None = None
+        self._reset_shadow = False
         self.counts: dict[str, int] = dict.fromkeys(
             (
                 "connections",
@@ -269,6 +284,16 @@ class GazeboCameraReceiver:
     def real_time_factor(self) -> float | None:
         """Gazebo's simulation time per stack time over the last simulated second."""
         return self.sim_clock.rate()
+
+    def latest_truth(self) -> tuple[int, tuple[float, ...], tuple[float, ...]] | None:
+        """The newest true pose ``(simulation time [us], position, orientation)`` of the
+        vehicle's model (world frame), or None; any thread."""
+        truth = self.truth
+        return truth[-1] if truth else None
+
+    def reset_shadow(self) -> None:
+        """Ask this thread to reset the depth shadow before its next frame (a new world)."""
+        self._reset_shadow = True
 
     def wait_for_frames(self, n: int, timeout_s: float) -> bool:
         """Block (not on the hot path) until ``n`` frames were published or the timeout."""
@@ -372,6 +397,7 @@ class GazeboCameraReceiver:
             self.counts["poses"] += 1
             position, orientation = wire.decode_pose(packet.payload)
             self.truth.append((packet.sim_us, position, orientation))
+            self.truth_rx_us = self._clock.now_us()
         elif kind == wire.Kind.REPLY:
             self.counts["replies"] += 1
             reply = wire.decode_json(packet.payload)
@@ -420,6 +446,10 @@ class GazeboCameraReceiver:
             if previous is not None:
                 histograms["period"].record(max(t_cap - previous.t_cap_us, 0))
             histograms["convert"].record(self._clock.now_us() - arrived)
+        if self.shadow is not None and self._reset_shadow:
+            self._reset_shadow = False
+            self.shadow.reset()
+            self._perception.depth_points.publish(np.zeros((0, 3)))
         if self.shadow is not None and self._pose_at is not None:
             pose = self._pose_at(t_cap)
             if pose is not None:

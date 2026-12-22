@@ -58,13 +58,17 @@ from typing import Any
 import numpy as np
 import numpy.typing as npt
 
+from ..app.assembly import Stack
 from ..app.calibration import load_calibration
+from ..association.projectors import LatentSupport
 from ..config import StackConfig, to_mapping
 from ..contracts.clock import ManualClock
 from ..contracts.packets import InterfaceSpec
 from ..contracts.world import F64, Pose
 from ..cortex.text import HashTextEncoder, TextEncoder
+from ..diencephalon.thalamus.ood import OodMonitor
 from ..embodiments.quadrotor import Plant
+from ..embodiments.rendering import GAZEBO_RENDERER
 from ..models import SubcorticalModels
 from ..training.data import OPTIONAL, REQUIRED, Episode
 from .expert import ExpertConfig, PrimitiveLabelConfig, PrivilegedExpert, label_primitive
@@ -79,6 +83,15 @@ from .missions import (
     seeded_models,
 )
 from .probe import MixingConfig, PerturbationConfig
+from .realtime import (
+    PLANTS,
+    GazeboPlantConfig,
+    RealtimeSession,
+    WorldCache,
+    gazebo_goal_oracle,
+    make_simulator,
+    realtime_mission_stack,
+)
 from .recorder import RunLog, RunRecorder
 from .registry import ARRIVAL_M, RuntimeOptions, apply_overrides
 from .scenarios import Scenario, ScenarioConfig, episode_seed, make_scenario, scenario_seeds
@@ -89,8 +102,11 @@ __all__ = [
     "CollectionSummary",
     "DaggerConfig",
     "EpisodeRecord",
+    "RealtimeEpisode",
     "assemble_episode",
     "collect",
+    "episode_metadata",
+    "fly_realtime_episode",
     "hindsight_milestones",
     "save_episode",
 ]
@@ -111,7 +127,10 @@ class DaggerConfig:
         episodes: scenarios to fly.
         split, seed_base: scenario seeds (development worlds by default).
         tag: name of the iteration; shards are ``dagger-<tag>-<seed>.npz``.
-        plant: ``"mock"`` or ``"px4_loopback"`` (adapter, link and fake PX4 in lockstep).
+        plant: ``"mock"``, ``"px4_loopback"`` (adapter, link and fake PX4 in lockstep) or
+            ``"px4_gazebo"`` (real time, PX4 SITL in Gazebo on its camera's frames, renderer 3;
+            :mod:`~brain_vpa.eval.realtime`; the sidecar adds the flight's timing record).
+        gazebo: the ``px4_gazebo`` plant's settings (its simulator instance among them).
         mission: budget, success criterion and tail.
         scenario, expert, labels: world generator, expert gains, primitive heuristic.
         mixing: DAgger's ``beta`` mixture; perturbation: remedy K3.
@@ -143,12 +162,19 @@ class DaggerConfig:
     stack_overrides: dict[str, Any] = field(default_factory=lambda: dict(BOOTSTRAP_STACK))
     runtime: dict[str, Any] = field(default_factory=lambda: dict(BOOTSTRAP_RUNTIME))
     calibration: str | None = None
+    gazebo: GazeboPlantConfig = field(default_factory=GazeboPlantConfig)
 
     def __post_init__(self) -> None:
         if self.episodes < 0 or self.min_decisions < 1 or self.shield_tolerance < 0.0:
             raise ValueError("need episodes >= 0, min_decisions >= 1, shield_tolerance >= 0")
-        if self.plant not in ("mock", "px4_loopback"):
-            raise ValueError("plant must be 'mock' or 'px4_loopback'")
+        if self.plant not in PLANTS:
+            raise ValueError(f"plant must be one of {PLANTS}")
+        if (self.plant == "px4_gazebo") != (self.scenario.renderer == GAZEBO_RENDERER):
+            raise ValueError(
+                f"renderer {GAZEBO_RENDERER} is Gazebo's camera: the px4_gazebo plant collects "
+                f"renderer-{GAZEBO_RENDERER} worlds, and only it (scenario.renderer is "
+                f"{self.scenario.renderer}, plant {self.plant!r})"
+            )
         if not self.tag or any(c not in _TAG_CHARS for c in self.tag):
             raise ValueError("tag must be letters, digits, '-' or '_'")
 
@@ -340,6 +366,86 @@ class CollectionSummary:
     manifest: Path
 
 
+def episode_metadata(
+    cfg: DaggerConfig,
+    scenario: Scenario,
+    result: MissionResult,
+    real_time: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """The sidecar of an episode's shard: the iteration, the world, the outcome, the mixing and,
+    for a real-time flight, its record (timing validity, timing, true clearance)."""
+    metadata: dict[str, Any] = {
+        "tag": cfg.tag,
+        "plant": cfg.plant,
+        "scenario": scenario.to_json(),
+        "outcome": result.outcome.value,
+        "duration_s": result.duration_s,
+        "completion_s": None if math.isnan(result.completion_s) else result.completion_s,
+        "final_distance_m": None
+        if math.isnan(result.final_distance_m)
+        else result.final_distance_m,
+        "beta": cfg.mixing.beta,
+        "perturbation_bound": list(cfg.perturbation.bound),
+    }
+    if real_time is not None:
+        metadata["real_time"] = real_time
+    return metadata
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class RealtimeEpisode:
+    """One real-time collection flight: its outcome, recording, stack and record."""
+
+    result: MissionResult
+    log: RunLog
+    stack: Stack
+    real_time: dict[str, Any]
+
+
+def fly_realtime_episode(
+    session: RealtimeSession,
+    scenario: Scenario,
+    cfg: DaggerConfig,
+    *,
+    stack_config: StackConfig,
+    models: SubcorticalModels,
+    options: RuntimeOptions,
+    expert: PrivilegedExpert,
+    recorder: RunRecorder,
+    support: LatentSupport | None = None,
+    ood: OodMonitor | None = None,
+) -> RealtimeEpisode:
+    """Fly ``scenario`` once on ``session`` with the collection's mixing and perturbation
+    (seeded per world), the recorder on the slow thread. ``brain-vpa-collect --plant
+    px4_gazebo`` and ``brain-vpa-sitl --record`` share it."""
+    mixing = dataclasses.replace(cfg.mixing, seed=episode_seed(cfg.mixing.seed, scenario.seed))
+    perturbation = dataclasses.replace(
+        cfg.perturbation, seed=episode_seed(cfg.perturbation.seed, scenario.seed)
+    )
+
+    def build() -> tuple[Stack, RunRecorder]:
+        stack = realtime_mission_stack(
+            stack_config,
+            session.adapter,
+            scenario,
+            models=models,
+            options=options,
+            clock=session.clock,
+            support=support,
+            ood=ood,
+            oracle=gazebo_goal_oracle(models, session.receiver)
+            if options.goal == "oracle"
+            else None,
+        )
+        recorder.attach(stack, expert=expert, mixing=mixing, perturbation=perturbation)
+        return stack, recorder
+
+    flight = session.fly_mission(scenario, cfg.mission, build)
+    assert flight.log is not None and flight.stack is not None
+    real_time = {**flight.record(), "simulator": session.simulator.describe()}
+    return RealtimeEpisode(flight.result, flight.log, flight.stack, real_time)
+
+
 class _KnownMapVehicle:
     """Ground truth of a PX4 loopback vehicle in a known-map world (for :func:`fly`)."""
 
@@ -428,69 +534,98 @@ def collect(
     written: list[Path] = []
     skipped: list[int] = []
     outcomes: dict[str, int] = {}
-    for seed in scenario_seeds(cfg.episodes, split=cfg.split, base=cfg.seed_base):
-        scenario = make_scenario(seed, cfg.scenario)
-        clock: ManualClock | None = None
-        if cfg.plant == "mock":
-            mock = mock_plant(spec, scenario, cfg.scenario.altitude_m)
-            plant: Plant = mock
-            vehicle: MissionPlant = mock
-        else:
-            plant, vehicle, clock = _px4_loopback(spec, scenario, cfg.scenario.altitude_m)
-        stack = mission_stack(
-            stack_config,
-            plant,
-            scenario,
-            models=fast_models,
-            options=options,
-            clock=clock,
-            text=encoder,
-            support=support,
-            ood=None if calibration is None else calibration.ood_monitor(),
-        )
-        expert = PrivilegedExpert(scenario.obstacles_xy, scenario.obstacle_radius_m, cfg.expert)
-        recorder = RunRecorder(spec)
-        recorder.attach(
-            stack,
-            expert=expert,
-            mixing=dataclasses.replace(cfg.mixing, seed=episode_seed(cfg.mixing.seed, seed)),
-            perturbation=dataclasses.replace(
-                cfg.perturbation, seed=episode_seed(cfg.perturbation.seed, seed)
+    session: RealtimeSession | None = None
+    if cfg.plant == "px4_gazebo":
+        plant_cfg = cfg.gazebo
+        session = RealtimeSession(
+            spec,
+            plant_cfg,
+            make_simulator(plant_cfg),
+            WorldCache(
+                plant_cfg.worlds_dir(),
+                None if plant_cfg.simulator == "fake" else plant_cfg.px4_dir(),
             ),
         )
-        result: MissionResult = fly(stack, vehicle, scenario, cfg.mission)
-        log = recorder.finish()
-        outcomes[result.outcome.value] = outcomes.get(result.outcome.value, 0) + 1
-        record = assemble_episode(
-            log,
-            spec,
-            expert=expert,
-            c_text=encoder.encode(scenario.instruction),
-            labels=cfg.labels,
-            shield_tolerance=cfg.shield_tolerance,
-            decision_period_us=stack.schedule.t_d_us,
-        )
-        if record is None or len(record.episode) < cfg.min_decisions:
-            skipped.append(seed)
-            continue
-        metadata = {
-            "tag": cfg.tag,
-            "plant": cfg.plant,
-            "scenario": scenario.to_json(),
-            "outcome": result.outcome.value,
-            "duration_s": result.duration_s,
-            "completion_s": None if math.isnan(result.completion_s) else result.completion_s,
-            "final_distance_m": result.final_distance_m,
-            "beta": cfg.mixing.beta,
-            "perturbation_bound": list(cfg.perturbation.bound),
-        }
-        path = save_episode(root / f"dagger-{cfg.tag}-{seed:07d}.npz", record, metadata)
-        written.append(path)
-        if progress is not None:
-            progress(
-                f"{path.name}: {result.outcome.value}, {len(record.episode)} decisions, "
-                f"{record.info['shield_steps']} shield steps"
+    timing_invalid = 0
+    try:
+        for seed in scenario_seeds(cfg.episodes, split=cfg.split, base=cfg.seed_base):
+            scenario = make_scenario(seed, cfg.scenario)
+            expert = PrivilegedExpert(scenario.obstacles_xy, scenario.obstacle_radius_m, cfg.expert)
+            recorder = RunRecorder(spec)
+            mixing = dataclasses.replace(cfg.mixing, seed=episode_seed(cfg.mixing.seed, seed))
+            perturbation = dataclasses.replace(
+                cfg.perturbation, seed=episode_seed(cfg.perturbation.seed, seed)
             )
+            real_time: dict[str, Any] | None = None
+            if session is not None:
+                episode = fly_realtime_episode(
+                    session,
+                    scenario,
+                    cfg,
+                    stack_config=stack_config,
+                    models=fast_models,
+                    options=options,
+                    support=support,
+                    ood=None if calibration is None else calibration.ood_monitor(),
+                    expert=expert,
+                    recorder=recorder,
+                )
+                result: MissionResult = episode.result
+                log, stack, real_time = episode.log, episode.stack, episode.real_time
+                timing_invalid += int(not real_time["timing_valid"])
+            else:
+                clock: ManualClock | None = None
+                if cfg.plant == "mock":
+                    mock = mock_plant(spec, scenario, cfg.scenario.altitude_m)
+                    plant: Plant = mock
+                    vehicle: MissionPlant = mock
+                else:
+                    plant, vehicle, clock = _px4_loopback(spec, scenario, cfg.scenario.altitude_m)
+                stack = mission_stack(
+                    stack_config,
+                    plant,
+                    scenario,
+                    models=fast_models,
+                    options=options,
+                    clock=clock,
+                    text=encoder,
+                    support=support,
+                    ood=None if calibration is None else calibration.ood_monitor(),
+                )
+                recorder.attach(stack, expert=expert, mixing=mixing, perturbation=perturbation)
+                result = fly(stack, vehicle, scenario, cfg.mission)
+                log = recorder.finish()
+            outcomes[result.outcome.value] = outcomes.get(result.outcome.value, 0) + 1
+            record = assemble_episode(
+                log,
+                spec,
+                expert=expert,
+                c_text=encoder.encode(scenario.instruction),
+                labels=cfg.labels,
+                shield_tolerance=cfg.shield_tolerance,
+                decision_period_us=stack.schedule.t_d_us,
+            )
+            if record is None or len(record.episode) < cfg.min_decisions:
+                skipped.append(seed)
+                continue
+            metadata = episode_metadata(cfg, scenario, result, real_time)
+            path = save_episode(root / f"dagger-{cfg.tag}-{seed:07d}.npz", record, metadata)
+            written.append(path)
+            if progress is not None:
+                timing = ""
+                if real_time is not None:
+                    timing = (
+                        "; timing valid"
+                        if real_time["timing_valid"]
+                        else f"; timing INVALID ({'; '.join(real_time['timing_reasons'][:2])})"
+                    )
+                progress(
+                    f"{path.name}: {result.outcome.value}, {len(record.episode)} decisions, "
+                    f"{record.info['shield_steps']} shield steps{timing}"
+                )
+    finally:
+        if session is not None:
+            session.close()
     manifest = root / f"manifest-{cfg.tag}.json"
     manifest.write_text(
         json.dumps(
@@ -499,6 +634,7 @@ def collect(
                 "episodes": [p.name for p in written],
                 "skipped_seeds": skipped,
                 "outcomes": outcomes,
+                "timing_invalid": timing_invalid,
                 "dagger": to_mapping(cfg),
                 "stack": to_mapping(stack_config),
                 "calibration": None if calibration is None else calibration.summary(),

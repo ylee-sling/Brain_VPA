@@ -139,7 +139,10 @@ class ThreadedRunner:
     A decision needs a new observation (Algorithm 1, line 6): the fast thread decides only on an
     observation captured later than the last one it decided on, and after a start at time 0 (a
     camera source's capture time before its first frame). A period without one is a missed
-    decision (``missed_decisions``, Eq. (36)); the executor plays on the chunk it has.
+    decision (``missed_decisions``, Eq. (36)), and so is a period the fast thread skipped
+    because its previous decision ran past it (``skipped_periods``, counted in both; Milestone
+    14, phase C); the executor plays on the chunk it has. ``max_missed_run`` is the longest run
+    of consecutive missed decisions, which Eq. (36) bounds by ``n_miss``.
 
     Args:
         schedule, clock, plant, reflex, fast: as for :class:`LockstepRunner`.
@@ -176,10 +179,15 @@ class ThreadedRunner:
         self._slow_period_us = period
         self.timing = timing
         self._stop = threading.Event()
+        #: Set once the reflex thread has stopped writing (whoever takes the actuator next may
+        #: start then, before the other tiers have wound down).
+        self.reflex_stopped = threading.Event()
         self._errors: list[BaseException] = []
         self.reflex_ticks = 0
         self.decisions = 0
         self.missed_decisions = 0
+        self.skipped_periods = 0
+        self.max_missed_run = 0
         self.governor_steps = 0
         self.slow_ticks = 0
         self.max_reflex_lateness_us = 0
@@ -218,6 +226,8 @@ class ThreadedRunner:
         except BaseException as exc:
             self._errors.append(exc)
             self._stop.set()
+        finally:
+            self.reflex_stopped.set()
 
     def _fast_thread(self, t0_us: int) -> None:
         period = self._schedule.t_d_us
@@ -231,17 +241,26 @@ class ThreadedRunner:
             self._fast.record_chunk_ages(timing.histogram("chunk.age_us"))
         last: int | None = None
         captured = 0  # capture time of the last observation decided on
+        run = 0  # consecutive missed decisions
         try:
             while not self._stop.is_set():
                 self._sleep_until(t0_us + index * period)
                 now = self._clock.now_us()
                 due = t0_us + index * period
-                index = max(index, (now - t0_us) // period)
+                caught_up = max(index, (now - t0_us) // period)
+                run += caught_up - index  # periods that passed without a decision
+                self.missed_decisions += caught_up - index
+                self.skipped_periods += caught_up - index
+                index = caught_up
                 observation = self._plant.observe(now)
                 index += 1
                 if observation.t_cap_us <= captured:
                     self.missed_decisions += 1
+                    run += 1
+                    self.max_missed_run = max(self.max_missed_run, run)
                     continue
+                self.max_missed_run = max(self.max_missed_run, run)
+                run = 0
                 captured = observation.t_cap_us
                 self._fast.decide((index - 1) * self._schedule.n_d, now, observation)
                 self.decisions += 1

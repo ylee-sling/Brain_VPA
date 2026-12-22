@@ -16,7 +16,11 @@ Two drivers run it:
 * ``ProcessCortexLink`` for real runs: the planner lives in a worker process; a bridge thread
   relays between the pipe and the buses. If the worker stops answering, keep-alives stop, the
   D-bus link expires, and the fast loop goes through ``LINK`` to its terminal safe behavior.
-  The fast loop itself never waits for any of this.
+  The fast loop itself never waits for any of this. With a :class:`Deliberation` it holds each
+  plan until a planner of the modelled size would have finished it (``base + tokens / pass
+  budget`` after the request, as the inline link computes it), so real-time missions with the
+  mock planner take as long to replan as the lockstep runs they are compared with
+  (Milestone 14, phase C).
 """
 
 from __future__ import annotations
@@ -51,6 +55,7 @@ __all__ = [
     "CortexInvocation",
     "CortexService",
     "CortexStats",
+    "Deliberation",
     "InlineCortexLink",
     "ProcessCortexLink",
 ]
@@ -104,6 +109,44 @@ class CortexInvocation:
             raise ValueError("cortex invocation must be 'surprise', 'fixed' or 'clocked'")
         if self.period_us <= 0:
             raise ValueError("period_us must be positive")
+
+
+@dataclass(frozen=True, slots=True)
+class Deliberation:
+    """How long a process cortex's plan takes to deliberate, as the inline link models it.
+
+    A plan goes on the D-bus ``base_latency_us + tokens / rate`` after its request was sent,
+    with ``rate`` the governor's cortical pass budget (``GovernorSettings.cortical_passes_per_s``;
+    ``default_passes_per_s`` without a governor), read when the plan comes back. While the
+    governor denies cortical compute (a rate of 0) the plan waits, and the time starts again
+    once the budget returns. A planner slower than the model is never held back further.
+
+    Attributes:
+        settings: the governor's settings mailbox, or None.
+        base_latency_us: fixed part of the deliberation time [us].
+        default_passes_per_s: pass rate without a governor.
+    """
+
+    settings: LatestValue[GovernorSettings] | None = None
+    base_latency_us: int = 100_000
+    default_passes_per_s: float = 20.0
+
+    def __post_init__(self) -> None:
+        if self.base_latency_us < 0 or not self.default_passes_per_s > 0.0:
+            raise ValueError("need base_latency_us >= 0 and default_passes_per_s > 0")
+
+    def rate(self) -> float:
+        if self.settings is None:
+            return self.default_passes_per_s
+        return self.settings.read().cortical_passes_per_s
+
+    def delay_us(self, tokens: int) -> int | None:
+        """The deliberation time of a plan of ``tokens`` at the current rate; None while the
+        governor denies cortical compute."""
+        rate = self.rate()
+        if rate <= 0.0:
+            return None
+        return self.base_latency_us + round(tokens / rate * 1e6)
 
 
 class CortexService:
@@ -371,6 +414,11 @@ class ProcessCortexLink:
         encoder_path, encoder_kwargs: the same for the text encoder.
         poll_s: bridge polling period [s].
         liveness_us: the worker counts as alive if it sent anything within this time [us].
+        deliberation: hold each plan for its modelled deliberation time (module docstring);
+            None submits a plan as soon as it comes back.
+
+    A plan the composer cannot compose (an oracle that cannot render, a malformed plan) is
+    counted as a plan error and kept in ``errors``; the bridge thread goes on.
     """
 
     def __init__(
@@ -384,11 +432,18 @@ class ProcessCortexLink:
         encoder_kwargs: Mapping[str, Any] | None = None,
         poll_s: float = 0.02,
         liveness_us: int = 1_000_000,
+        deliberation: Deliberation | None = None,
     ) -> None:
         self._service = service
         self._clock = clock_us
         self._poll_s = poll_s
         self._liveness_us = liveness_us
+        self._deliberation = deliberation
+        #: A plan back from the worker that waits for its deliberation time:
+        #: (sent [us], plan, request, ready [us] or None while the governor denies compute).
+        self._parked: tuple[int, EncodedPlan, PlanRequest, int | None] | None = None
+        self._sent_us: dict[int, int] = {}
+        self.denied_polls = 0
         context = multiprocessing.get_context("spawn")
         self._conn, child = context.Pipe(duplex=True)
         self._process = context.Process(
@@ -424,8 +479,25 @@ class ProcessCortexLink:
         self._child_conn.close()
         self._thread.start()
 
+    @property
+    def started(self) -> bool:
+        return self._thread.is_alive() or self._stop.is_set()
+
     def worker_alive(self) -> bool:
         return self._process.is_alive()
+
+    def heard(self) -> bool:
+        """Whether the worker has answered since it started (its first heartbeat): from then on
+        the bridge keeps the D-bus link alive."""
+        return self._last_heard_us is not None
+
+    def wait_heard(self, timeout_s: float) -> bool:
+        """Block (never on a runtime thread) until :meth:`heard` or the timeout: a worker that
+        is still importing its planner keeps the D-bus link silent."""
+        deadline = self._clock() + round(timeout_s * 1e6)
+        while not self.heard() and self._clock() < deadline and self._process.is_alive():
+            self._stop.wait(self._poll_s)
+        return self.heard()
 
     def kill_worker(self) -> None:
         """Kill the worker process (fault injection: the cortex crashes mid-flight)."""
@@ -448,10 +520,21 @@ class ProcessCortexLink:
     def _send(self, request: PlanRequest) -> None:
         self._next_id += 1
         self._pending = {self._next_id: request}  # an older request is superseded
+        self._sent_us = {self._next_id: self._clock()}
+        if self._parked is not None:  # so is a plan that waits for its deliberation time
+            self._parked = None
+            self._service.stats.superseded += 1
         try:
             self._conn.send(("plan", self._next_id, request))
         except (OSError, ValueError) as exc:
             self.errors.append(f"send failed: {exc}")
+
+    def _submit(self, plan: EncodedPlan, request: PlanRequest, now_us: int) -> None:
+        try:
+            self._service.submit(plan, request, now_us)
+        except (RuntimeError, ValueError) as exc:
+            self._service.stats.plan_errors += 1
+            self.errors.append(f"compose failed: {type(exc).__name__}: {exc}")
 
     def _receive(self, now_us: int) -> None:
         try:
@@ -460,10 +543,13 @@ class ProcessCortexLink:
                 self._last_heard_us = now_us
                 if message[0] == "plan":
                     request = self._pending.pop(message[1], None)
+                    sent = self._sent_us.pop(message[1], now_us)
                     if request is None:
                         self._service.stats.superseded += 1
+                    elif self._deliberation is None:
+                        self._submit(message[2], request, now_us)
                     else:
-                        self._service.submit(message[2], request, now_us)
+                        self._park(sent, message[2], request, now_us)
                 elif message[0] == "error":
                     self._pending.pop(message[1], None)
                     self._service.stats.plan_errors += 1
@@ -471,11 +557,35 @@ class ProcessCortexLink:
         except (EOFError, OSError):
             self._last_heard_us = None if not self._process.is_alive() else self._last_heard_us
 
+    def _park(self, sent_us: int, plan: EncodedPlan, request: PlanRequest, now_us: int) -> None:
+        assert self._deliberation is not None
+        delay = self._deliberation.delay_us(plan.response.tokens)
+        self._parked = (sent_us, plan, request, None if delay is None else sent_us + delay)
+        self._release(now_us)
+
+    def _release(self, now_us: int) -> None:
+        """Submit the parked plan once its deliberation time has passed."""
+        parked = self._parked
+        if parked is None or self._deliberation is None:
+            return
+        sent, plan, request, ready = parked
+        if ready is None:  # denied so far: the time starts when the budget returns
+            delay = self._deliberation.delay_us(plan.response.tokens)
+            if delay is None:
+                self.denied_polls += 1
+                return
+            ready = now_us + delay
+            self._parked = (sent, plan, request, ready)
+        if now_us >= ready:
+            self._parked = None
+            self._submit(plan, request, now_us)
+
     def _bridge(self) -> None:
         service, started = self._service, False
         while not self._stop.wait(self._poll_s):
             now = self._clock()
             self._receive(now)
+            self._release(now)
             heard = self._last_heard_us
             alive = heard is not None and now - heard <= self._liveness_us
             if alive and self._process.is_alive():

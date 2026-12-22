@@ -117,6 +117,23 @@ class Scenario:
         """The final waypoint, shape ``(4,)``."""
         return np.asarray(self.waypoints[-1], dtype=np.float64)
 
+    @classmethod
+    def from_json(cls, data: dict[str, Any]) -> Scenario:
+        """The scenario of :meth:`to_json` (a generated Gazebo world keeps it as its mission)."""
+        return cls(
+            seed=int(data["seed"]),
+            obstacles_xy=np.asarray(data["obstacles_xy"], dtype=np.float64).reshape(-1, 2),
+            obstacle_radius_m=float(data["obstacle_radius_m"]),
+            waypoints=tuple(
+                (float(w[0]), float(w[1]), float(w[2]), float(w[3])) for w in data["waypoints"]
+            ),
+            start_xy=(float(data["start_xy"][0]), float(data["start_xy"][1])),
+            start_yaw_rad=float(data["start_yaw_rad"]),
+            blocked=bool(data["blocked"]),
+            instruction=str(data["instruction"]),
+            renderer=int(data["renderer"]),
+        )
+
     def to_json(self) -> dict[str, Any]:
         return {
             "seed": self.seed,

@@ -25,9 +25,11 @@ safety, cortical and allostatic arms in Stage S0 before any checkpoint exists. W
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import math
 import multiprocessing
+import multiprocessing.util
 import time
 from collections import Counter
 from collections.abc import Callable, Iterator
@@ -40,10 +42,12 @@ import numpy.typing as npt
 
 from ..app.assembly import Stack
 from ..app.calibration import Calibration, load_calibration
+from ..association.projectors import LatentSupport
 from ..config import StackConfig
 from ..contracts.packets import InterfaceSpec
 from ..cortex.text import HashTextEncoder
 from ..embodiments.quadrotor import MockQuadrotor
+from ..embodiments.rendering import GAZEBO_RENDERER
 from ..models import SubcorticalModels
 from ..threads import configure_process, execution_info, plan_parallelism, torch_threads
 from .expert import ExpertConfig, PrivilegedExpert
@@ -60,6 +64,16 @@ from .missions import (
     seeded_models,
 )
 from .probe import MixingConfig, PerturbationConfig
+from .realtime import (
+    GazeboPlantConfig,
+    RealtimeSession,
+    ScriptSimulator,
+    SessionError,
+    WorldCache,
+    gazebo_goal_oracle,
+    make_simulator,
+    realtime_mission_stack,
+)
 from .recorder import RunLog, RunRecorder
 from .registry import ARMS, ARRIVAL_M, FAMILIES, Arm, RuntimeOptions, apply_overrides, flatten
 from .scenarios import Scenario, ScenarioConfig, episode_seed, make_scenario, scenario_seeds
@@ -109,6 +123,10 @@ class EvalConfig:
             a false pass [m].
         theta_max_c: junction limit used to count thermal violations [deg C].
         latent_stride: every n-th latent is kept for the effective rank (0 keeps none).
+        plant: ``"mock"`` (lockstep, the mock plant) or ``"px4_gazebo"`` (real time, PX4 SITL
+            in Gazebo; one simulator per worker, :mod:`~brain_vpa.eval.realtime`; the worlds
+            render as renderer 3).
+        gazebo: the ``px4_gazebo`` plant's settings.
     """
 
     arms: tuple[str, ...] = (
@@ -140,10 +158,20 @@ class EvalConfig:
     false_pass_radius_m: float = 1.0
     theta_max_c: float = 85.0
     latent_stride: int = 10
+    plant: str = "mock"
+    gazebo: GazeboPlantConfig = field(default_factory=GazeboPlantConfig)
 
     def __post_init__(self) -> None:
         if self.policy not in ("learner", "expert"):
             raise ValueError("policy must be 'learner' or 'expert'")
+        if self.plant not in ("mock", "px4_gazebo"):
+            raise ValueError("plant must be 'mock' or 'px4_gazebo'")
+        if (self.plant == "px4_gazebo") != (self.scenario.renderer == GAZEBO_RENDERER):
+            raise ValueError(
+                f"renderer {GAZEBO_RENDERER} is Gazebo's camera: the px4_gazebo plant flies "
+                f"renderer-{GAZEBO_RENDERER} worlds, and only it (scenario.renderer is "
+                f"{self.scenario.renderer}, plant {self.plant!r})"
+            )
         if self.episodes < 1:
             raise ValueError("episodes must be >= 1")
         if not 0.0 < self.alpha < 1.0:
@@ -205,6 +233,11 @@ class EpisodeMetrics:
     counts; numbered from 0 within the flight); ``stale_checks`` holds ``D_stale`` (Eq. 37) of
     every goal packet the D-bus judged (that of ``kappa_stale``).
 
+    Real time (Milestone 14, phase C): ``plant`` names the plant; on ``px4_gazebo``,
+    ``timing_valid`` and ``timing_reasons`` are the flight's timing validity (D1) and
+    ``real_time`` its record (:meth:`~brain_vpa.eval.realtime.RealtimeFlight.record`: the timing,
+    the true pose's least clearance, contact and restart). Lockstep flights are always valid.
+
     Milestones as poses (Milestone 14): ``goal_yaw_errors`` holds, for the same decisions, the
     waypoint's yaw relative to the vehicle's (absolute, wrapped) [rad], and ``goal_arrived``
     whether the pose test held (:func:`~brain_vpa.eval.missions.pose_test` with
@@ -214,6 +247,10 @@ class EpisodeMetrics:
     pass, the time from the first decision of its segment with the waypoint inside the
     arrival radius (position only) to the firing [ms]. A segment's decisions are those on
     which the gate evaluated its milestone, the firing decision included.
+    ``goal_entry_yaw_deg`` is the waypoint's yaw relative to the vehicle's at the first
+    decision inside the final waypoint's arrival box (the position part of the pose test)
+    [deg], NaN if the vehicle never entered it: the statistic of ``POSE_YAW_RAD``'s rule (Y3),
+    re-measured on PX4 in Gazebo (phase C).
 
     The arrays at the end feed pooled metrics (AUROC, effective rank) and are not exported.
     """
@@ -280,10 +317,15 @@ class EpisodeMetrics:
     stale_checks: npt.NDArray[np.float64] = field(default_factory=_empty, repr=False)
     pose_arrivals: int = 0
     firing_delays_ms: tuple[float, ...] = ()
+    goal_entry_yaw_deg: float = math.nan
     goal_yaw_errors: npt.NDArray[np.float64] = field(default_factory=_empty, repr=False)
     goal_arrived: npt.NDArray[np.bool_] = field(
         default_factory=lambda: np.zeros(0, dtype=np.bool_), repr=False
     )
+    plant: str = "mock"
+    timing_valid: bool = True
+    timing_reasons: tuple[str, ...] = ()
+    real_time: dict[str, Any] = field(default_factory=dict)
 
     def export(self) -> dict[str, Any]:
         """JSON-ready scalars and small mappings (the arrays are left out)."""
@@ -415,6 +457,20 @@ def episode_metrics(
     arrived = pose_test(d.pose[rows], d.waypoint[rows], radius_m=ARRIVAL_M, yaw_rad=yaw_tolerance)
     inside = pose_test(d.pose[rows], d.waypoint[rows], radius_m=ARRIVAL_M, yaw_rad=None)
     yaw_errors = np.abs((d.waypoint[rows, 3] - d.pose[rows, 3] + np.pi) % (2.0 * np.pi) - np.pi)
+    # The yaw error on entering the final waypoint's arrival box (Y3's statistic): at the first
+    # decision with that waypoint whose position passes the box, whether or not the gate ran.
+    goal = scenario.goal
+    has_waypoint = ~np.isnan(d.waypoint).any(axis=1)
+    at_goal = np.flatnonzero(has_waypoint)
+    at_goal = at_goal[np.isclose(d.waypoint[at_goal, :3], goal[:3]).all(axis=1)]
+    entered = at_goal[
+        pose_test(d.pose[at_goal], d.waypoint[at_goal], radius_m=ARRIVAL_M, yaw_rad=None)
+    ]
+    goal_entry_yaw_deg = math.nan
+    if entered.size:
+        first = int(entered[0])
+        turn = (d.waypoint[first, 3] - d.pose[first, 3] + np.pi) % (2.0 * np.pi) - np.pi
+        goal_entry_yaw_deg = math.degrees(abs(float(turn)))
     n_dw = int(stack.cfg.fast.n_dw)
     pose_arrivals = 0
     for segment in np.unique(segments):
@@ -533,6 +589,7 @@ def episode_metrics(
         stale_checks=np.asarray(stale, dtype=np.float64),
         pose_arrivals=pose_arrivals,
         firing_delays_ms=tuple(delays),
+        goal_entry_yaw_deg=goal_entry_yaw_deg,
         goal_yaw_errors=yaw_errors.astype(np.float64),
         goal_arrived=arrived,
     )
@@ -584,10 +641,13 @@ def _arm_stack(item: Arm, base: StackConfig, cfg: EvalConfig) -> StackConfig:
 
 class _PairedFlights:
     """What a paired evaluation builds once (arms, calibration, stack configurations) and, on
-    first use, the models; :meth:`fly` flies every arm on one scenario seed."""
+    first use, the models and (``px4_gazebo``) the worker's simulator session; :meth:`fly`
+    flies every arm on one scenario seed."""
 
-    def __init__(self, cfg: EvalConfig, stack_cfg: StackConfig) -> None:
+    def __init__(self, cfg: EvalConfig, stack_cfg: StackConfig, *, worker: int = 0) -> None:
         self.cfg = cfg
+        self.worker = worker
+        self.session: RealtimeSession | None = None
         self.arms = resolve_arms(cfg)
         self.calibration: Calibration | None = (
             load_calibration(cfg.calibration) if cfg.calibration is not None else None
@@ -619,8 +679,109 @@ class _PairedFlights:
                 self._models[name] = cache[key]
         return self._models[arm_id]
 
+    def close(self) -> None:
+        """Land and stop the worker's simulator, if it has one."""
+        if self.session is not None:
+            session, self.session = self.session, None
+            session.close()
+
+    def _session(self) -> RealtimeSession:
+        if self.session is None:
+            plant = self.cfg.gazebo
+            px4 = None if plant.simulator == "fake" else plant.px4_dir()
+            self.session = RealtimeSession(
+                self.spec,
+                plant,
+                make_simulator(plant, self.worker),
+                WorldCache(plant.worlds_dir(), px4),
+            )
+        return self.session
+
+    def _fly_realtime(self, seed: int) -> list[EpisodeMetrics]:
+        """Every arm on the world of ``seed`` in real time, on this worker's simulator."""
+        cfg, spec, calibration = self.cfg, self.spec, self.calibration
+        scenario = make_scenario(seed, cfg.scenario)
+        session = self._session()
+        out: list[EpisodeMetrics] = []
+        for item in self.arms:
+            options = item.runtime_options(self.base_runtime)
+            config = self.configs[item.arm_id]
+            models = self.models(item.arm_id)
+            support = None
+            if options.needs_support:
+                if calibration is None or not calibration.has_banks:
+                    raise ValueError(
+                        f"{item.arm_id} on px4_gazebo needs the calibration's support bank (the "
+                        "corridor stand-in renders with the mock plant's camera)"
+                    )
+                support = calibration.support()
+
+            def build(
+                config: StackConfig = config,
+                models: SubcorticalModels = models,
+                options: RuntimeOptions = options,
+                support: LatentSupport | None = support,
+            ) -> tuple[Stack, RunRecorder]:
+                stack = realtime_mission_stack(
+                    config,
+                    session.adapter,
+                    scenario,
+                    models=models,
+                    options=options,
+                    clock=session.clock,
+                    support=support,
+                    ood=None if calibration is None else calibration.ood_monitor(),
+                    oracle=gazebo_goal_oracle(models, session.receiver)
+                    if options.goal == "oracle"
+                    else None,
+                )
+                recorder = RunRecorder(spec, keep_views=False)
+                self._attach(recorder, stack, scenario, seed)
+                return stack, recorder
+
+            flight = session.fly_mission(scenario, cfg.mission, build)
+            assert flight.log is not None and flight.stack is not None
+            stack = flight.stack
+            metrics = episode_metrics(
+                item.arm_id,
+                scenario,
+                flight.log,
+                flight.result,
+                stack,
+                min_clearance_m=flight.min_clearance_m,
+                cfg=cfg,
+            )
+            out.append(
+                dataclasses.replace(
+                    metrics,
+                    plant="px4_gazebo",
+                    timing_valid=flight.valid,
+                    timing_reasons=flight.reasons,
+                    real_time=flight.record(),
+                )
+            )
+        return out
+
+    def _attach(self, recorder: RunRecorder, stack: Stack, scenario: Scenario, seed: int) -> None:
+        """Tap ``stack``; with the expert's policy the expert drives (with its perturbation)."""
+        cfg = self.cfg
+        if cfg.policy == "expert":
+            seen = np.zeros((0, 2)) if cfg.expert_blind else scenario.obstacles_xy
+            recorder.attach(
+                stack,
+                expert=PrivilegedExpert(seen, scenario.obstacle_radius_m, cfg.expert),
+                mixing=MixingConfig(beta=1.0),
+                perturbation=dataclasses.replace(
+                    cfg.perturbation, seed=episode_seed(cfg.perturbation.seed, seed)
+                ),
+            )
+        else:
+            recorder.attach(stack)
+
     def fly(self, seed: int) -> list[EpisodeMetrics]:
         """Every arm, in order, on the world of ``seed``."""
+        if self.cfg.plant == "px4_gazebo":
+            return self._fly_realtime(seed)
         cfg, spec, calibration = self.cfg, self.spec, self.calibration
         scenario = make_scenario(seed, cfg.scenario)
         out: list[EpisodeMetrics] = []
@@ -651,18 +812,7 @@ class _PairedFlights:
                 ood=None if calibration is None else calibration.ood_monitor(),
             )
             recorder = RunRecorder(spec, keep_views=False)
-            if cfg.policy == "expert":
-                seen = np.zeros((0, 2)) if cfg.expert_blind else scenario.obstacles_xy
-                recorder.attach(
-                    stack,
-                    expert=PrivilegedExpert(seen, scenario.obstacle_radius_m, cfg.expert),
-                    mixing=MixingConfig(beta=1.0),
-                    perturbation=dataclasses.replace(
-                        cfg.perturbation, seed=episode_seed(cfg.perturbation.seed, seed)
-                    ),
-                )
-            else:
-                recorder.attach(stack)
+            self._attach(recorder, stack, scenario, seed)
             result = fly(stack, plant, scenario, cfg.mission)
             log = recorder.finish()
             out.append(
@@ -683,13 +833,29 @@ class _PairedFlights:
 _WORKER: dict[str, _PairedFlights] = {}
 
 
-def _start_worker(cfg: EvalConfig, stack_cfg: StackConfig, threads: int) -> None:
+def _start_worker(cfg: EvalConfig, stack_cfg: StackConfig, threads: int, workers: Any) -> None:
+    """A worker process: its threads, and its index (its simulator, ``px4_gazebo``) from the
+    queue ``workers``; its simulator lands and stops when the worker exits."""
     configure_process(threads)
-    _WORKER["flights"] = _PairedFlights(cfg, stack_cfg)
+    worker = int(workers.get(timeout=60.0)) if workers is not None else 0
+    flights = _PairedFlights(cfg, stack_cfg, worker=worker)
+    _WORKER["flights"] = flights
+    if cfg.plant == "px4_gazebo":
+        multiprocessing.util.Finalize(flights, flights.close, exitpriority=10)
 
 
 def _fly_in_worker(seed: int) -> list[EpisodeMetrics]:
     return _WORKER["flights"].fly(seed)
+
+
+def _stop_simulators(cfg: EvalConfig, workers: int) -> None:
+    """Stop every worker's script simulator (they stop themselves on a normal exit; this is for
+    workers that died)."""
+    if cfg.plant != "px4_gazebo" or cfg.gazebo.simulator != "script":
+        return
+    for worker in range(workers):
+        with contextlib.suppress(SessionError, OSError):
+            ScriptSimulator(cfg.gazebo, cfg.gazebo.instance + worker).stop()
 
 
 def run_paired(
@@ -725,17 +891,27 @@ def run_paired(
 
     if plan.workers == 1:
         start_method = "in-process"
-        with torch_threads(plan.threads):
-            collect(map(flights.fly, seeds))
+        try:
+            with torch_threads(plan.threads):
+                collect(map(flights.fly, seeds))
+        finally:
+            flights.close()
     else:
         start_method = "spawn"
-        with ProcessPoolExecutor(
-            max_workers=plan.workers,
-            mp_context=multiprocessing.get_context(start_method),
-            initializer=_start_worker,
-            initargs=(cfg, stack_cfg, plan.threads),
-        ) as pool:
-            collect(pool.map(_fly_in_worker, seeds))
+        context = multiprocessing.get_context(start_method)
+        indices = context.Queue()
+        for worker in range(plan.workers):
+            indices.put(worker)
+        try:
+            with ProcessPoolExecutor(
+                max_workers=plan.workers,
+                mp_context=context,
+                initializer=_start_worker,
+                initargs=(cfg, stack_cfg, plan.threads, indices),
+            ) as pool:
+                collect(pool.map(_fly_in_worker, seeds))
+        finally:
+            _stop_simulators(cfg, plan.workers)
     execution = execution_info(plan, start_method=start_method)
     execution["wall_s"] = round(time.perf_counter() - started, 3)
     calibration = flights.calibration

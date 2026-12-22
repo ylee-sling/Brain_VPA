@@ -37,7 +37,9 @@ import numpy as np
 import numpy.typing as npt
 
 __all__ = [
+    "BASE_LINK_Z_M",
     "GROUND_Z_M",
+    "X500_REACH_M",
     "CameraFrame",
     "PinholeCamera",
     "SimClockTrack",
@@ -47,7 +49,9 @@ __all__ = [
     "horizontal_clearance",
     "quaternion_matrix",
     "remove_ground",
+    "stack_to_truth",
     "synthetic_depth",
+    "truth_in_stack",
 ]
 
 F32 = npt.NDArray[np.float32]
@@ -58,6 +62,12 @@ U8 = npt.NDArray[np.uint8]
 #: ``base_link`` on the ground at boot, and ``base_link`` rests 0.23 m above the ground
 #: (Gazebo's true pose against PX4's estimate before take-off, 2026-12-22).
 GROUND_Z_M = -0.23
+#: ``base_link`` above the x500 model's origin, along the body's z axis [m] (PX4's ``x500_base``).
+BASE_LINK_Z_M = 0.24
+#: How far the x500 reaches horizontally from ``base_link`` [m]: a rotor's centre (0.246 m) plus
+#: half a propeller (0.140 m), rounded up. Gazebo's cylinders stop the vehicle physically, so its
+#: true pose closer than this to a cylinder's surface is a contact (Milestone 14, phase C).
+X500_REACH_M = 0.39
 
 
 class SimClockTrack:
@@ -84,6 +94,7 @@ class SimClockTrack:
         self._capacity = int(capacity)
         self._sim: list[int] = []
         self._local: list[int] = []
+        self._latest: tuple[int, int] | None = None
         self.restarts = 0
         self.out_of_order = 0
 
@@ -103,9 +114,15 @@ class SimClockTrack:
                 return
         sims.append(int(sim_us))
         self._local.append(int(local_us))
+        self._latest = (int(sim_us), int(local_us))
         if len(sims) > 2 * self._capacity:
             del sims[: self._capacity]
             del self._local[: self._capacity]
+
+    def latest(self) -> tuple[int, int] | None:
+        """The newest pair ``(simulation time, arrival on the stack's clock)`` [us]; any thread
+        may read it (one reference)."""
+        return self._latest
 
     def to_local_us(self, sim_us: int) -> int | None:
         """When the simulation was at ``sim_us``, on the stack's clock; ``None`` outside the
@@ -249,6 +266,28 @@ def quaternion_matrix(quaternion: npt.ArrayLike) -> F64:
             [2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)],
         ]
     )
+
+
+def truth_in_stack(position: npt.ArrayLike, orientation: npt.ArrayLike) -> tuple[F64, float]:
+    """Gazebo's true pose of the x500 model (world frame, ENU) as the stack sees the vehicle:
+    ``base_link``'s position in the stack's frame (PX4's local frame: the origin at ``base_link``
+    resting on the ground at the world's origin, so a height of ``-GROUND_Z_M`` above the
+    ground) [m], and the heading [rad]."""
+    rotation = quaternion_matrix(orientation)
+    base = np.asarray(position, dtype=np.float64).reshape(3) + rotation[:, 2] * BASE_LINK_Z_M
+    base[2] += GROUND_Z_M
+    return base, math.atan2(float(rotation[1, 0]), float(rotation[0, 0]))
+
+
+def stack_to_truth(position_m: npt.ArrayLike, orientation: npt.ArrayLike) -> F64:
+    """The inverse of :func:`truth_in_stack`'s position: the model origin in the world frame of a
+    vehicle whose ``base_link`` is at ``position_m`` in the stack's frame, with attitude
+    ``orientation`` ``(w, x, y, z)`` (FLU in ENU)."""
+    rotation = quaternion_matrix(orientation)
+    base = np.asarray(position_m, dtype=np.float64).reshape(3).copy()
+    base[2] -= GROUND_Z_M
+    out: F64 = base - rotation[:, 2] * BASE_LINK_Z_M
+    return out
 
 
 def depth_points(

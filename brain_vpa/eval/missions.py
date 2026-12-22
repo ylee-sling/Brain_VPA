@@ -40,11 +40,11 @@ from ..app.assembly import (
 from ..association.composer import GoalOracle
 from ..association.projectors import LatentSupport
 from ..config import StackConfig
-from ..contracts.clock import ManualClock
+from ..contracts.clock import ManualClock, SystemMonotonicClock
 from ..contracts.packets import InterfaceSpec, SymbolicPrecondition
-from ..contracts.rules import MilestoneSpec, PlanRequest, PlanResponse
+from ..contracts.rules import MilestoneSpec, PlanRequest
 from ..contracts.world import F64, ComputeConfig
-from ..cortex.planner import MockCortex, Planner
+from ..cortex.planner import MockCortex, Planner, PreconditionPlanner
 from ..cortex.text import HashTextEncoder, TextEncoder
 from ..diencephalon.hypothalamus.governor import Governor
 from ..diencephalon.hypothalamus.profiles import planning_profiles
@@ -76,6 +76,8 @@ __all__ = [
     "corridor_support",
     "fly",
     "goal_precondition",
+    "mission_base_stack",
+    "mission_precondition",
     "mission_stack",
     "mock_plant",
     "pose_test",
@@ -220,21 +222,6 @@ def pose_test(
     return np.asarray(holds & np.isfinite(w).all(axis=1), dtype=np.bool_)
 
 
-class PreconditionPlanner:
-    """Planner wrapper that attaches :func:`goal_precondition` to every milestone (A5)."""
-
-    def __init__(self, inner: Planner, precondition: SymbolicPrecondition) -> None:
-        self._inner = inner
-        self._precondition = precondition
-
-    def plan(self, request: PlanRequest) -> PlanResponse:
-        response = self._inner.plan(request)
-        milestones = tuple(
-            dataclasses.replace(ms, precondition=self._precondition) for ms in response.milestones
-        )
-        return dataclasses.replace(response, milestones=milestones)
-
-
 def corridor_support(
     models: SubcorticalModels,
     plant_factory: Callable[[tuple[float, float], float], Plant],
@@ -296,6 +283,60 @@ def _restricted_profiles(
     )
 
 
+def mission_base_stack(
+    cfg: StackConfig,
+    plant: Plant,
+    *,
+    models: SubcorticalModels,
+    options: RuntimeOptions,
+    clock: ManualClock | SystemMonotonicClock | None = None,
+    support: LatentSupport | None = None,
+    ood: OodMonitor | None = None,
+    device: DeviceProfile = ORIN_NANO_SUPER_8GB,
+) -> Stack:
+    """The stack of one mission without its cortex: the arm's safety switches, its governor or
+    fixed compute configuration. :func:`mission_stack` adds the lockstep cortex,
+    :func:`~brain_vpa.eval.realtime.realtime_mission_stack` a process cortex."""
+    if options.needs_support and support is None:
+        raise ValueError("these runtime options need a latent support")
+    stack = build_stack(
+        cfg,
+        plant,
+        clock=clock,
+        models=models,
+        ood=ood,
+        admissibility=support if options.admissibility else None,
+        shield_mode=options.shield,
+        attenuation=options.attenuation,
+    )
+    opts = options
+    profiles = _restricted_profiles(stack, device, opts)
+    if opts.governor != "none":
+        policy: Callable[..., Governor] | None = {
+            "allostatic": None,
+            "fixed": FixedModeGovernor,
+            "reactive": ReactiveGovernor,
+        }[opts.governor]
+        attach_governor(stack, device=device, profiles=profiles, policy=policy)
+    elif opts.euler_steps is not None or opts.ensemble_heads is not None:
+        base = default_settings(stack.spec, cfg.lcne.theta0)
+        chi = ComputeConfig(
+            power_mode=base.chi.power_mode,
+            euler_steps=(opts.euler_steps or (base.chi.euler_steps,))[0],
+            ensemble_heads=(opts.ensemble_heads or (base.chi.ensemble_heads,))[0],
+        )
+        stack.ports.settings.publish(dataclasses.replace(base, chi=chi))
+    return stack
+
+
+def mission_precondition(options: RuntimeOptions, d_state: int) -> SymbolicPrecondition | None:
+    """The milestones' precondition of an arm (the pose test of the geometric and combined
+    gates), or None."""
+    if not options.preconditions:
+        return None
+    return goal_precondition(d_state, options.precondition_radius_m, options.precondition_yaw_rad)
+
+
 def mission_stack(
     cfg: StackConfig,
     plant: Plant,
@@ -317,45 +358,23 @@ def mission_stack(
     consecutive novel decisions); without it the OOD score is 0.
     """
     opts = options if options is not None else RuntimeOptions()
-    if opts.needs_support and support is None:
-        raise ValueError("these runtime options need a latent support")
-    stack = build_stack(
+    stack = mission_base_stack(
         cfg,
         plant,
-        clock=clock,
         models=models,
+        options=opts,
+        clock=clock,
+        support=support,
         ood=ood,
-        admissibility=support if opts.admissibility else None,
-        shield_mode=opts.shield,
-        attenuation=opts.attenuation,
+        device=device,
     )
-    profiles = _restricted_profiles(stack, device, opts)
-    if opts.governor != "none":
-        policy: Callable[..., Governor] | None = {
-            "allostatic": None,
-            "fixed": FixedModeGovernor,
-            "reactive": ReactiveGovernor,
-        }[opts.governor]
-        attach_governor(stack, device=device, profiles=profiles, policy=policy)
-    elif opts.euler_steps is not None or opts.ensemble_heads is not None:
-        base = default_settings(stack.spec, cfg.lcne.theta0)
-        chi = ComputeConfig(
-            power_mode=base.chi.power_mode,
-            euler_steps=(opts.euler_steps or (base.chi.euler_steps,))[0],
-            ensemble_heads=(opts.ensemble_heads or (base.chi.ensemble_heads,))[0],
-        )
-        stack.ports.settings.publish(dataclasses.replace(base, chi=chi))
     planner: Planner = MockCortex(
         list(scenario.waypoints), min_free_range_m=cfg.bus.min_free_range_m
     )
     oracle = scene_goal_oracle(models, plant, scenario) if opts.goal == "oracle" else None
-    if opts.preconditions:
-        planner = PreconditionPlanner(
-            planner,
-            goal_precondition(
-                stack.spec.d_state, opts.precondition_radius_m, opts.precondition_yaw_rad
-            ),
-        )
+    precondition = mission_precondition(opts, stack.spec.d_state)
+    if precondition is not None:
+        planner = PreconditionPlanner(planner, precondition)
     attach_cortex(
         stack,
         planner,

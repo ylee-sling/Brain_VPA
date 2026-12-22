@@ -46,6 +46,15 @@ shadow. The launcher waits up to ``--camera-wait`` seconds for frames before it 
 summary's ``camera`` block has the receiver's counters, the simulation clock's real-time factor,
 how frames were paired with poses, the decisions missed for want of a new frame, and the
 shadow's comparison with the known map.
+
+Recording (Milestone 14, phase C): ``--record DIR`` flies the Gazebo world's mission once as a
+DAgger collection flight through the real-time mission harness (:mod:`brain_vpa.eval.realtime`:
+the vehicle ferried to the start, the stack with a process cortex, the recorder on the slow
+thread, the outcome from Gazebo's true pose, the flight's timing record), writes the shard
+``DIR/dagger-TAG-SEED.npz`` and its sidecar as ``brain-vpa-collect --plant px4_gazebo`` does,
+and lands::
+
+    brain-vpa-sitl --gazebo-world worlds/7 --engage --tiny --record data/sitl --beta 1
 """
 
 from __future__ import annotations
@@ -66,6 +75,7 @@ import numpy as np
 from ..config import from_mapping, load_yaml
 from ..contracts.clock import SystemMonotonicClock
 from ..contracts.timing import TimingRecorder
+from ..cortex.text import HashTextEncoder
 from ..drivers.fake_px4_udp import FakePx4UdpServer
 from ..drivers.gz_camera import DepthShadow, GazeboCameraReceiver
 from ..drivers.mavlink_udp import MavlinkUdpDriver
@@ -194,6 +204,18 @@ def _parser() -> argparse.ArgumentParser:
         help="append each change of the link's state and override here as it happens",
     )
     parser.add_argument("--json", type=Path, help="write the run summary to this file")
+    record = parser.add_argument_group("recording (Milestone 14, phase C)")
+    record.add_argument(
+        "--record",
+        type=Path,
+        metavar="DIR",
+        help="fly the --gazebo-world's mission as a DAgger collection flight (the privileged "
+        "expert labels, drives with probability --beta, the recorder on the slow thread) and "
+        "write its shard to DIR, as brain-vpa-collect --plant px4_gazebo does; needs --engage",
+    )
+    record.add_argument("--beta", type=float, help="the expert's share (default: the config's, 1)")
+    record.add_argument("--tag", default="sitl", help="the shard's tag (dagger-TAG-SEED.npz)")
+    record.add_argument("--dagger-config", type=Path, help="collection YAML (configs/dagger.yaml)")
     return parser
 
 
@@ -533,8 +555,137 @@ def _drop_window(text: str | None) -> tuple[float, int] | None:
     return after_s, round(duration_s * 1e6)
 
 
+def record_mission(args: argparse.Namespace) -> int:
+    """``--record``: fly the Gazebo world's mission once through the real-time mission harness
+    (:mod:`brain_vpa.eval.realtime`) on the running simulator (or, with ``--fake``, the fake
+    one) and write its DAgger shard; lands at the end. Returns the exit status."""
+    from ..eval.dagger import (
+        assemble_episode,
+        episode_metadata,
+        fly_realtime_episode,
+        save_episode,
+    )
+    from ..eval.expert import PrivilegedExpert
+    from ..eval.realtime import (
+        AttachedSimulator,
+        FakeSimulator,
+        GazeboPlantConfig,
+        RealtimeSession,
+        Simulator,
+        WorldCache,
+    )
+    from ..eval.recorder import RunRecorder
+    from ..eval.registry import apply_overrides
+    from ..eval.scenarios import Scenario
+    from .collect_dagger import load_dagger_config
+
+    if args.gazebo_world is None or not args.engage:
+        raise SystemExit(
+            "--record flies a Gazebo world's mission: pass --gazebo-world and --engage"
+        )
+    for name in ("step_response", "stall_runtime_after", "drop_telemetry", "kill_cortex_after"):
+        if getattr(args, name) is not None:
+            raise SystemExit(f"--{name.replace('_', '-')} does not go with --record")
+    manifest = json.loads((args.gazebo_world / "world.json").read_text(encoding="utf-8"))
+    if manifest.get("renderer") != GAZEBO_RENDERER or not manifest.get("mission"):
+        raise SystemExit(f"{args.gazebo_world}: not a world of brain-vpa-gz-world")
+    scenario = Scenario.from_json(manifest["mission"])
+    dagger = load_dagger_config(args.dagger_config)
+    dagger = dataclasses.replace(
+        dagger,
+        tag=args.tag,
+        plant="px4_gazebo",
+        scenario=dataclasses.replace(dagger.scenario, renderer=GAZEBO_RENDERER),
+        mixing=dagger.mixing
+        if args.beta is None
+        else dataclasses.replace(dagger.mixing, beta=args.beta),
+    )
+    inputs = load_stack_inputs(args)
+    inputs.require_renderer(GAZEBO_RENDERER)
+    cfg = apply_overrides(inputs.cfg, dagger.stack_overrides)
+    spec = cfg.spec()
+    camera_json = {k: v for k, v in manifest["scene"]["camera"].items() if k != "focal_px"}
+    simulator: Simulator
+    if args.fake:
+        plant = GazeboPlantConfig(simulator="fake")
+        simulator = FakeSimulator()
+    else:
+        if not args.camera_socket:
+            raise SystemExit("Gazebo's camera needs --camera-socket (or BVGZ_SOCKET)")
+        connection = args.connection or load_sitl_config(args.sitl_config).link.connection
+        plant = GazeboPlantConfig(
+            simulator="attached", connection=connection, camera_socket=args.camera_socket
+        )
+        simulator = AttachedSimulator(connection, args.camera_socket)
+    if args.sitl_config is not None:
+        plant = dataclasses.replace(plant, sitl_config=str(args.sitl_config))
+    session = RealtimeSession(
+        spec,
+        plant,
+        simulator,
+        WorldCache(args.record / ".worlds", None, given={scenario.seed: args.gazebo_world}),
+        camera=GazeboCamera(**camera_json),
+    )
+    encoder = HashTextEncoder(spec.d_text)
+    expert = PrivilegedExpert(scenario.obstacles_xy, scenario.obstacle_radius_m, dagger.expert)
+    summary: dict[str, Any] = {"world": str(args.gazebo_world), "seed": scenario.seed}
+    code = 1
+    try:
+        episode = fly_realtime_episode(
+            session,
+            scenario,
+            dagger,
+            stack_config=cfg,
+            models=inputs.models.eval(),
+            options=dagger.runtime_options(),
+            support=inputs.support,
+            ood=inputs.ood,
+            expert=expert,
+            recorder=RunRecorder(spec),
+        )
+        result = episode.result
+        record = assemble_episode(
+            episode.log,
+            spec,
+            expert=expert,
+            c_text=encoder.encode(scenario.instruction),
+            labels=dagger.labels,
+            shield_tolerance=dagger.shield_tolerance,
+            decision_period_us=episode.stack.schedule.t_d_us,
+        )
+        summary.update(
+            outcome=result.outcome.value,
+            duration_s=round(result.duration_s, 3),
+            timing_valid=episode.real_time["timing_valid"],
+            timing_reasons=episode.real_time["timing_reasons"],
+            timing=episode.real_time["timing"],
+            min_clearance_m=episode.real_time["min_clearance_m"],
+        )
+        if record is None or len(record.episode) < dagger.min_decisions:
+            summary["shard"] = None
+            summary["notes"] = ["too few decisions with a milestone for a shard"]
+        else:
+            metadata = episode_metadata(dagger, scenario, result, episode.real_time)
+            path = save_episode(
+                args.record / f"dagger-{dagger.tag}-{scenario.seed:07d}.npz", record, metadata
+            )
+            summary.update(shard=str(path), decisions=len(record.episode))
+            code = 0
+    finally:
+        session.close(land=True)
+        state = session.link_state
+        summary["link_after"] = None if state is None else state.value
+    text = json.dumps(summary, indent=2, default=lambda v: np.asarray(v).tolist())
+    print(text)
+    if args.json is not None:
+        args.json.write_text(text + "\n", encoding="utf-8")
+    return code
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
+    if args.record is not None:
+        return record_mission(args)
     if args.step_response is not None and not args.engage:
         raise SystemExit("--step-response flies the vehicle: pass --engage as well")
     drop = _drop_window(args.drop_telemetry)

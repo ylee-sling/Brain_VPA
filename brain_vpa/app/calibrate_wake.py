@@ -27,6 +27,9 @@ the calibration's values. A ``kappa_stale`` at or above the 5 % quantile of ``D_
 between held-out worlds (``brain-vpa-calibrate``) is reported but not written, unless
 ``--force-kappa-stale``. Calibrate the oracle route (``--goal oracle``) into its own
 calibration directory: ``tau`` belongs to the goal route it was calibrated on.
+
+``--plant px4_gazebo`` flies the held-out flights in real time against PX4 SITL in Gazebo
+(Milestone 14), as the evaluations that will use the calibration fly.
 """
 
 from __future__ import annotations
@@ -46,6 +49,7 @@ from ..eval.wake import (
     calibrate_wake,
     write_wake_calibration,
 )
+from .gazebo_plant import add_plant_arguments
 from .run_eval import (
     add_goal_arguments,
     add_parallel_arguments,
@@ -137,6 +141,7 @@ def _parser() -> argparse.ArgumentParser:
     add_uncertainty_sustain_argument(parser)
     add_renderer_argument(parser)
     add_goal_arguments(parser)
+    add_plant_arguments(parser, plants=("mock", "px4_gazebo"))
     parser.add_argument("--config", type=Path, help="evaluation YAML (mission and worlds)")
     parser.add_argument("--stack-config", type=Path, help="stack YAML")
     parser.add_argument("--tiny", action="store_true", help="tiny random models (smoke runs)")
