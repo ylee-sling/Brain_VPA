@@ -107,6 +107,7 @@ from ..runtime import interpreter
 from ..runtime.cortex_link import Deliberation, ProcessCortexLink
 from ..runtime.interpreter import ProcessTuning, RealtimeSettings, gc_overlap_us
 from ..runtime.lockstep import RunSummary, ThreadedRunner
+from ..runtime.placement import inference_record, to_models
 from .missions import (
     MissionConfig,
     MissionResult,
@@ -136,6 +137,7 @@ __all__ = [
     "Simulator",
     "TimingGates",
     "WorldCache",
+    "exercise_models",
     "gazebo_goal_oracle",
     "gazebo_scene",
     "gc_record",
@@ -1194,8 +1196,7 @@ def gazebo_goal_oracle(
         if not reply.get("ok") or frame is None:
             raise RuntimeError(f"render_probe: {reply.get('error', 'no frame')}")
         with torch.no_grad():
-            views = torch.from_numpy(np.ascontiguousarray(frame.views))[None]
-            z, _ = models.encode(views.to(models.latent_scale.device))
+            z, _ = models.encode(to_models(models, np.ascontiguousarray(frame.views)[None]))
         latent: F64 = z[0].double().cpu().numpy()
         return latent
 
@@ -1266,10 +1267,51 @@ def realtime_mission_stack(
 _WARMED: weakref.WeakSet[SubcorticalModels] = weakref.WeakSet()
 
 
+def exercise_models(models: SubcorticalModels) -> int:
+    """Every shape of the fast loop's model calls once, on the models' device: ``encode``, and
+    ``act`` through the selector and with a forced primitive at each solver step count (1, 2)
+    and each number of forward heads (1 to ``N_e``) the governor can choose. A GPU loads a
+    kernel when it is first used (E0), and the lockstep warm-up's few decisions need not reach
+    ``act`` at all (random weights hold). Returns the ``act`` calls made."""
+    spec = models.spec
+    first = next(models.parameters())
+    device, dtype = first.device, first.dtype
+
+    def zeros(*shape: int) -> torch.Tensor:
+        return torch.zeros(*shape, device=device, dtype=dtype)
+
+    calls = 0
+    with torch.no_grad():
+        z, _ = models.encode(zeros(1, spec.n_views, *spec.obs_shape))
+        enabled = torch.ones(models.n_primitives, dtype=torch.bool, device=device)
+        feature = zeros(1, spec.d_goal_feature) if spec.d_goal_feature else None
+        for steps in (1, 2):
+            for heads in range(1, spec.n_ensemble + 1):
+                for forced in (None, 0):
+                    models.act(
+                        z,
+                        z,
+                        zeros(1, spec.d_text),
+                        zeros(1, spec.d_state),
+                        zeros(1, spec.d_action),
+                        zeros(1, spec.horizon_knots, spec.d_action),
+                        enabled=enabled,
+                        goal_feature=feature,
+                        euler_steps=steps,
+                        n_active=heads,
+                        forced_u=forced,
+                    )
+                    calls += 1
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    return calls
+
+
 def warm_up(cfg: StackConfig, models: SubcorticalModels, *, decisions: int = 10) -> bool:
-    """Run the fast loop's code paths once, in lockstep on the mock plant, so that the first
-    real-time mission of a process does not pay for its first inference (torch's first calls
-    took 1.8 s on the first decision here, 90 missed decisions). Once per models object;
+    """Run the fast loop's code paths once, in lockstep on the mock plant, and every shape of
+    its model calls (:func:`exercise_models`), so that the first real-time mission of a process
+    does not pay for its first inference (torch's first calls took 1.8 s on the first decision
+    here, 90 missed decisions; a GPU's kernels load on first use). Once per models object;
     returns whether it ran. Then, with the ``freeze`` and ``flight`` modes of the process's
     garbage collector, what is alive is frozen, once (:meth:`ProcessTuning.after_warm_up`)."""
     ran = False
@@ -1278,6 +1320,7 @@ def warm_up(cfg: StackConfig, models: SubcorticalModels, *, decisions: int = 10)
         stack = mission_stack(cfg, mock_plant(models.spec, scenario), scenario, models=models)
         stack.lockstep().run(decisions * stack.schedule.n_d)
         del stack
+        exercise_models(models)
         _WARMED.add(models)
         ran = True
     tuning = interpreter.current()
@@ -1823,6 +1866,8 @@ class RealtimeSession:
             **tuning.describe(),
             "torch_threads": torch.get_num_threads(),
             "slot": slot,
+            "inference": inference_record(stack.models),
+            "strays": tuning.strays(),
         }
         record["targets"] = timing_targets(
             record,

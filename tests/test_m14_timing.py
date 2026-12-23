@@ -593,6 +593,9 @@ def test_the_tuned_process_flies_with_its_settings(tuned_and_default: dict[str, 
         reserved, shared = process["cpus"]["reserved"], process["cpus"]["shared"]
         assert affinity["reflex"] == affinity["io"] == affinity["hold"] == reserved
         assert affinity["fast"] == affinity["slow"] == affinity["camera"] == shared
+    # E0: no other thread on the reserved CPU, and where the models ran.
+    assert process["strays"] == []
+    assert process["inference"] == {"device": "cpu", "dtype": "float32"}
     # No automatic collection while the stack flew: the only one is the forced one; the
     # flight's garbage is collected after it.
     gc_record = timing["gc"]
@@ -637,6 +640,7 @@ def test_the_default_process_collects_while_flying_control(
     timing = tuned_and_default["default"].timing
     process = timing["process"]
     assert process["gc"] == "default" and process["cpus"] is None
+    assert process["strays"] == []  # no reserved CPU, nothing to stray onto
     assert process["affinity"]["reflex"] == CPUS or not CPUS  # every CPU: no affinity
     assert timing["gc"]["collections"][0] > 0  # the young generation, while flying
     assert timing["gc"]["after_flight_us"] is None and timing["gc"]["frozen"] == 0

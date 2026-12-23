@@ -60,7 +60,7 @@ def build_report() -> tuple[dict[str, Any], bool]:
         "fast loop within 18-30M parameters": 18.0e6 <= total <= 30.0e6,
         "fast path free of locks, waits and sleeps": scan_fast_path() == {},
         "regions do not import each other": cross_region_imports() == {},
-        "training code reads device tensors through .cpu()": scan_device_path() == {},
+        "the package reads device tensors through .cpu()": scan_device_path() == {},
         "chunk tolerates the required missed decisions (Prop. 8)": (
             timing.missed_decision_tolerance(schedule.t_d_us) >= cfg.chunk.n_miss_required
         ),

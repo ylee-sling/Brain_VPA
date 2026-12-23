@@ -313,12 +313,16 @@ class SubcorticalModels(nn.Module):
         Args:
             z: ``(1, d)``; z_goal: ``(1, d)``; c_text: ``(1, d_c)``; state: ``(1, d_s)``;
             a_bar: ``(1, d_a)`` efference copy; noise: ``(1, H, d_a)`` already scaled by ``g_t``.
-            enabled: ``(N_u,)`` bool mask of selectable primitives.
+            enabled: ``(N_u,)`` bool mask of selectable primitives (on any device).
             forced_u: bypass the selector (recovery rules run a fixed primitive).
+
+        The inputs are on the models' device in their floating-point type. The ensemble's
+        dispersion is computed in FP32 whatever that type (FP16 heads would lose the small
+        differences that Eq. (5) measures); in FP32 that changes nothing.
         """
         logits: Tensor = self.selector(z, z_goal, c_text, goal_feature)
         if forced_u is None:
-            masked = logits[0].masked_fill(~enabled, float("-inf"))
+            masked = logits[0].masked_fill(~enabled.to(logits.device), float("-inf"))
             u = int(torch.argmax(masked).item())
         else:
             u = forced_u
@@ -327,7 +331,7 @@ class SubcorticalModels(nn.Module):
         embed_u: Tensor = self.embedding(token)
         heads: Tensor = self.predictor(z, embed_u, a_bar, skill=skill, n_active=n_active)
         z_hat = ensemble_mean(heads)
-        sigma = float(dispersion(heads, float(self.latent_scale.item()))[0].item())
+        sigma = float(dispersion(heads.float(), float(self.latent_scale.item()))[0].item())
         cond = self.conditioning(embed_u, z, z_hat, state, c_text)
         raw = self.solver.euler(noise, cond, steps=euler_steps, skill=skill)
         chunk = self.codec.decode(raw, a_bar)

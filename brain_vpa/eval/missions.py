@@ -62,6 +62,7 @@ from ..numerics import KnnScore
 from ..platform.jetson import ORIN_NANO_SUPER_8GB, DeviceProfile
 from ..runtime.cortex_link import CortexInvocation
 from ..runtime.lockstep import LockstepRunner, RunSummary
+from ..runtime.placement import to_models
 from .baselines import FixedModeGovernor, ReactiveGovernor
 from .registry import ARRIVAL_M, POSE_YAW_RAD, RuntimeOptions
 from .scenarios import Scenario
@@ -254,10 +255,9 @@ def corridor_support(
                 xy = centre + offset * normal
                 poses.append(((float(xy[0]), float(xy[1])), heading))
     frames = np.stack([plant_factory(xy, yaw).observe(0).views for xy, yaw in poses])
-    dtype = next(models.parameters()).dtype
     with torch.no_grad():
-        z, _ = models.encode(torch.from_numpy(frames).to(dtype))
-    bank = z.float().numpy().astype(np.float64)
+        z, _ = models.encode(to_models(models, frames))
+    bank = z.float().cpu().numpy().astype(np.float64)
     return LatentSupport(KnnScore(bank, k=min(k, bank.shape[0] - 1), min_scale=1e-6))
 
 
@@ -411,7 +411,7 @@ def scene_goal_oracle(models: SubcorticalModels, plant: Plant, scenario: Scenari
         w = np.asarray(milestone.waypoint, dtype=np.float64)
         views = camera.render(w[:3], float(w[3]) if w.shape[0] > 3 else 0.0)
         with torch.no_grad():
-            z, _ = models.encode(torch.from_numpy(views)[None].to(models.latent_scale.device))
+            z, _ = models.encode(to_models(models, views[None]))
         latent: npt.NDArray[np.float64] = z[0].double().cpu().numpy()
         return latent
 

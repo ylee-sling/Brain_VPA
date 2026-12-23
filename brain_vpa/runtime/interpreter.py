@@ -29,6 +29,10 @@ module holds the process-level settings that phase D measures, one factor at a t
 * **the depth shadow's rate** (``shadow_every``), which the session applies to its camera
   receiver (0 turns the shadow off).
 
+Threads that a library starts on its own (CUDA's, Milestone 14 E0) are moved to the shared
+CPUs with every other thread when the settings are applied, or inherit them from the thread
+that starts them later; :meth:`ProcessTuning.strays` lists any that ended up on a reserved CPU.
+
 :class:`GcMonitor` records every collection's pause (:data:`gc.callbacks`), so that a flight's
 record can set its command gaps beside them. The settings apply to the whole process:
 :func:`acquire` applies them (or joins the same settings already applied), :func:`release`
@@ -217,6 +221,14 @@ def _tasks() -> list[int]:
         return []
 
 
+def _task_name(tid: int) -> str:
+    """A thread's name as the kernel has it (``/proc/self/task/TID/comm``)."""
+    try:
+        return Path(f"/proc/self/task/{tid}/comm").read_text(encoding="utf-8").strip()
+    except OSError:
+        return "?"
+
+
 class ProcessTuning:
     """The settings applied to this process (one at a time; :func:`acquire`).
 
@@ -235,6 +247,7 @@ class ProcessTuning:
         self.monitor = GcMonitor()
         self.frozen = 0
         self.affinity: dict[str, list[int]] = {}
+        self._writer_tids: set[int] = set()
         self._users = 0
         self._previous_switch_s: float | None = None
         self._original_cpus: tuple[int, ...] | None = None
@@ -279,9 +292,29 @@ class ProcessTuning:
         """Called by a thread as it starts: a command writer (:data:`WRITER_ROLES`) moves to
         its reserved CPU; every role records where it runs."""
         if self.layout is not None and role in WRITER_ROLES:
+            self._writer_tids.add(threading.get_native_id())  # before it moves: no false stray
             os.sched_setaffinity(0, {self.layout.writer_cpu(slot)})
         with contextlib.suppress(OSError, AttributeError):
             self.affinity[role] = sorted(os.sched_getaffinity(0))
+
+    def strays(self) -> list[dict[str, Any]]:
+        """The process's threads other than the live command writers whose CPU set includes a
+        reserved CPU, as ``{"tid", "name", "cpus"}`` (empty without affinity). Threads a library
+        starts by itself, such as CUDA's, belong on the shared CPUs."""
+        if self.layout is None:
+            return []
+        reserved = set(self.layout.reserved)
+        live = set(_tasks())
+        self._writer_tids &= live
+        out: list[dict[str, Any]] = []
+        for tid in sorted(live - self._writer_tids):
+            try:
+                cpus = os.sched_getaffinity(tid)
+            except (ProcessLookupError, PermissionError, OSError):
+                continue
+            if cpus & reserved:
+                out.append({"tid": tid, "name": _task_name(tid), "cpus": sorted(cpus)})
+        return out
 
     # -- the garbage collector -----------------------------------------------------------------
     def after_warm_up(self) -> bool:

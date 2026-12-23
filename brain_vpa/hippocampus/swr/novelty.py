@@ -56,7 +56,7 @@ def forward_surprise(models: SubcorticalModels, window: Window) -> npt.NDArray[n
         skill = token if token in models.skills else None
         heads = models.predict(z[rows], u[rows], a_bar[rows], skill=skill)
         error[rows] = torch.linalg.vector_norm(z_next[rows] - ensemble_mean(heads), dim=-1)
-    return (error / (math.sqrt(z.shape[1]) * scale)).double().numpy()
+    return (error / (math.sqrt(z.shape[1]) * scale)).double().cpu().numpy()
 
 
 def cut_segments(
