@@ -1,9 +1,14 @@
 # Copyright (C) 2026 SLING AI Inc.
 # SPDX-License-Identifier: GPL-3.0-only
-"""Command-line options of a flying process's interpreter (Milestone 14, phase D), shared by
-the tools that fly the ``px4_gazebo`` plant (``brain-vpa-collect``, ``-eval``,
-``-calibrate-wake``, through :mod:`brain_vpa.app.gazebo_plant`) and by ``brain-vpa-sitl
---record``. What they set: :class:`~brain_vpa.runtime.interpreter.RealtimeSettings`.
+"""Command-line options of a flying process, shared by the tools that fly missions.
+
+* The interpreter (Milestone 14, phase D): the tools that fly the ``px4_gazebo`` plant
+  (``brain-vpa-collect``, ``-eval``, ``-calibrate-wake``, through
+  :mod:`brain_vpa.app.gazebo_plant`) and ``brain-vpa-sitl --record``. What they set:
+  :class:`~brain_vpa.runtime.interpreter.RealtimeSettings`.
+* Where the fast-loop models run (Milestone 14, E0): ``--device`` and ``--precision`` on the
+  same tools, on any plant. What they set:
+  :class:`~brain_vpa.runtime.placement.InferencePlacement`.
 """
 
 from __future__ import annotations
@@ -12,8 +17,14 @@ import argparse
 import dataclasses
 
 from ..runtime.interpreter import GC_MODES, RealtimeSettings
+from ..runtime.placement import PRECISIONS, InferencePlacement
 
-__all__ = ["add_realtime_arguments", "realtime_settings"]
+__all__ = [
+    "add_inference_arguments",
+    "add_realtime_arguments",
+    "inference_placement",
+    "realtime_settings",
+]
 
 #: ``(option attribute, RealtimeSettings field)`` of the interpreter's options.
 _REALTIME = (
@@ -63,3 +74,35 @@ def realtime_settings(args: argparse.Namespace, base: RealtimeSettings) -> Realt
         return dataclasses.replace(base, **given)
     except ValueError as exc:
         raise SystemExit(f"real-time settings: {exc}") from None
+
+
+def add_inference_arguments(group: argparse._ArgumentGroup | argparse.ArgumentParser) -> None:
+    """Where the fast-loop models run (E0)."""
+    group.add_argument(
+        "--device",
+        help="where the fast-loop models run: cpu (default) or cuda (cuda:N); on CUDA in strict "
+        "FP32 (TF32 off, cuDNN deterministic), the inputs and results moved per decision",
+    )
+    group.add_argument(
+        "--precision",
+        choices=tuple(PRECISIONS),
+        help="the models' floating-point type: fp32 (default) or fp16 (the latent scale stays "
+        "FP32; measured in E0, not flown in run 5)",
+    )
+
+
+def inference_placement(
+    args: argparse.Namespace, base: InferencePlacement
+) -> InferencePlacement | None:
+    """``base`` with ``--device`` and ``--precision`` where given; None if neither was."""
+    given = {
+        key: getattr(args, key)
+        for key in ("device", "precision")
+        if getattr(args, key, None) is not None
+    }
+    if not given:
+        return None
+    try:
+        return dataclasses.replace(base, **given)
+    except ValueError as exc:
+        raise SystemExit(f"inference placement: {exc}") from None

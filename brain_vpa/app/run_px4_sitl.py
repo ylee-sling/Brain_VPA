@@ -95,7 +95,12 @@ from ..runtime.cortex_link import ProcessCortexLink
 from ..runtime.lockstep import ThreadedRunner
 from ..training.calibrate import identify_delay
 from .assembly import Stack, attach_governor, build_stack, cortex_service
-from .realtime_options import add_realtime_arguments, realtime_settings
+from .realtime_options import (
+    add_inference_arguments,
+    add_realtime_arguments,
+    inference_placement,
+    realtime_settings,
+)
 from .run_brain_vpa import load_stack_inputs, parse_waypoints
 
 __all__ = ["SitlRuntime", "build_sitl_runtime", "load_sitl_config", "main"]
@@ -223,6 +228,7 @@ def _parser() -> argparse.ArgumentParser:
         help="torch threads of this process, with one BLAS thread (default: torch's own)",
     )
     add_realtime_arguments(record)
+    add_inference_arguments(record)
     return parser
 
 
@@ -584,6 +590,7 @@ def record_mission(args: argparse.Namespace) -> int:
     from ..eval.recorder import RunRecorder
     from ..eval.registry import apply_overrides
     from ..eval.scenarios import Scenario
+    from ..runtime.placement import place_models
     from ..threads import configure_process
     from .collect_dagger import load_dagger_config
 
@@ -614,6 +621,10 @@ def record_mission(args: argparse.Namespace) -> int:
     )
     inputs = load_stack_inputs(args)
     inputs.require_renderer(GAZEBO_RENDERER)
+    placement = inference_placement(args, dagger.inference)
+    if placement is not None:
+        dagger = dataclasses.replace(dagger, inference=placement)
+    place_models(inputs.models, dagger.inference)
     cfg = apply_overrides(inputs.cfg, dagger.stack_overrides)
     spec = cfg.spec()
     camera_json = {k: v for k, v in manifest["scene"]["camera"].items() if k != "focal_px"}

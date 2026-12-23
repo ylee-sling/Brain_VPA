@@ -56,6 +56,7 @@ from ..eval.runner import EvalConfig, run_paired
 from ..models import TINY_MODEL, ModelConfig
 from .calibration import calibrated_uncertainty_sustain
 from .gazebo_plant import add_plant_arguments, apply_plant_options
+from .realtime_options import add_inference_arguments, inference_placement
 
 __all__ = [
     "GATES",
@@ -238,7 +239,8 @@ def uncertainty_sustain(value: str, calibration: Path | None) -> int:
 
 
 def add_parallel_arguments(parser: argparse.ArgumentParser) -> None:
-    """``--workers`` and ``--threads`` (shared by the commands that fly missions)."""
+    """``--workers``, ``--threads``, ``--device`` and ``--precision`` (shared by the commands
+    that fly missions)."""
     parser.add_argument(
         "--workers",
         type=int,
@@ -251,13 +253,17 @@ def add_parallel_arguments(parser: argparse.ArgumentParser) -> None:
         help="torch threads per worker (default: the CPUs divided between the workers); "
         "workers x threads never exceeds the CPUs",
     )
+    add_inference_arguments(parser)
 
 
 def apply_shared_options(cfg: EvalConfig, args: argparse.Namespace) -> EvalConfig:
     """The options that ``brain-vpa-eval`` and ``brain-vpa-calibrate-wake`` share: policy,
     checkpoint, calibration, the bootstrap gate, the stop-then-snapshot, the UNCERTAINTY
-    sustain, the renderer and the plant."""
+    sustain, the renderer, the plant and where the models run."""
     changes: dict[str, Any] = {}
+    placement = inference_placement(args, cfg.inference)
+    if placement is not None:
+        changes["inference"] = placement
     if args.policy is not None:
         changes["policy"] = args.policy
     if args.checkpoint is not None:

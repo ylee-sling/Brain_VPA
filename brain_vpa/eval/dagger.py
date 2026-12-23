@@ -70,6 +70,7 @@ from ..diencephalon.thalamus.ood import OodMonitor
 from ..embodiments.quadrotor import Plant
 from ..embodiments.rendering import GAZEBO_RENDERER
 from ..models import SubcorticalModels
+from ..runtime.placement import InferencePlacement, place_models
 from ..training.data import OPTIONAL, REQUIRED, Episode
 from .expert import ExpertConfig, PrimitiveLabelConfig, PrivilegedExpert, label_primitive
 from .missions import (
@@ -93,7 +94,7 @@ from .realtime import (
     realtime_mission_stack,
 )
 from .recorder import RunLog, RunRecorder
-from .registry import ARRIVAL_M, RuntimeOptions, apply_overrides, pose_yaw_rad
+from .registry import ARRIVAL_M, RuntimeOptions, apply_overrides, plant_runtime
 from .scenarios import Scenario, ScenarioConfig, episode_seed, make_scenario, scenario_seeds
 
 __all__ = [
@@ -142,6 +143,8 @@ class DaggerConfig:
             ``calibration.yaml``), applied as ``brain-vpa-run`` applies it: thresholds under
             ``stack_overrides``, a fresh OOD monitor per mission, and the support bank for
             runtime options that use a latent support.
+        inference: where the fast-loop models run (Milestone 14, E0; the CPU in FP32 by
+            default).
     """
 
     episodes: int = 8
@@ -163,6 +166,7 @@ class DaggerConfig:
     runtime: dict[str, Any] = field(default_factory=lambda: dict(BOOTSTRAP_RUNTIME))
     calibration: str | None = None
     gazebo: GazeboPlantConfig = field(default_factory=GazeboPlantConfig)
+    inference: InferencePlacement = field(default_factory=InferencePlacement)
 
     def __post_init__(self) -> None:
         if self.episodes < 0 or self.min_decisions < 1 or self.shield_tolerance < 0.0:
@@ -179,9 +183,9 @@ class DaggerConfig:
             raise ValueError("tag must be letters, digits, '-' or '_'")
 
     def runtime_options(self) -> RuntimeOptions:
-        """``runtime``, with the pose test's yaw tolerance of the plant unless it sets one
-        (:func:`~brain_vpa.eval.registry.pose_yaw_rad`)."""
-        runtime = {"precondition_yaw_rad": pose_yaw_rad(self.plant), **self.runtime}
+        """``runtime``, over the plant's defaults (the pose test's yaw tolerance, the governor's
+        ``T_age``; :func:`~brain_vpa.eval.registry.plant_runtime`)."""
+        runtime = {**plant_runtime(self.plant), **self.runtime}
         return dataclasses.replace(RuntimeOptions(), **runtime)
 
 
@@ -518,7 +522,9 @@ def collect(
     base = stack_cfg if calibration is None else calibration.apply(stack_cfg)
     stack_config = apply_overrides(base, cfg.stack_overrides)
     spec = stack_config.spec()
-    fast_models = models if models is not None else seeded_models(spec, stack_config)
+    fast_models = place_models(
+        models if models is not None else seeded_models(spec, stack_config), cfg.inference
+    )
     # The learner's checkpoint and the calibration must come from frames of the worlds'
     # renderer (Milestone 13); the expert's iteration-0 collection has neither.
     check_renderers(

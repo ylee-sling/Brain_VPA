@@ -11,16 +11,20 @@ No GPU here or in CI, so the device seam is tested three ways, each with a contr
 * the source scan: no ``.numpy()`` without ``.cpu()`` anywhere in the package.
 
 Then the placement (validation, the default left untouched, a missing device refused, FP16 with
-an FP32 latent scale, strict FP32 on CUDA), the warm-up's calls of ``act`` at every shape, and a
-thread that strays onto a reserved CPU.
+an FP32 latent scale, strict FP32 on CUDA), the governor's ``T_age`` floored at ``ell_max`` on
+Gazebo, the command-line options, a thread that strays onto a reserved CPU, and the inference
+check on CPU paths.
 """
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import dataclasses
 import itertools
+import json
 import os
+import shutil
 import threading
 from collections.abc import Iterator
 from pathlib import Path
@@ -30,18 +34,26 @@ import numpy as np
 import pytest
 import torch
 
+from brain_vpa.app import collect_dagger, run_eval, run_px4_sitl
+from brain_vpa.app.realtime_options import add_inference_arguments, inference_placement
 from brain_vpa.config import StackConfig
 from brain_vpa.contracts import InterfaceSpec
-from brain_vpa.eval import realtime
-from brain_vpa.eval.dagger import BOOTSTRAP_RUNTIME, BOOTSTRAP_STACK
+from brain_vpa.diencephalon.hypothalamus.speed import reaction_time_s
+from brain_vpa.eval import inference_check, realtime
+from brain_vpa.eval.dagger import BOOTSTRAP_RUNTIME, BOOTSTRAP_STACK, DaggerConfig
 from brain_vpa.eval.missions import (
+    mission_base_stack,
+    mission_profiles,
     mission_stack,
     mock_plant,
     seeded_models,
 )
-from brain_vpa.eval.registry import RuntimeOptions, apply_overrides
+from brain_vpa.eval.registry import RuntimeOptions, apply_overrides, plant_runtime
+from brain_vpa.eval.runner import EvalConfig
 from brain_vpa.eval.scenarios import make_scenario
+from brain_vpa.eval.timing_sweep import gpu_samples, render, summarize
 from brain_vpa.models import ModelConfig, SubcorticalModels
+from brain_vpa.platform.jetson import ORIN_NANO_SUPER_8GB
 from brain_vpa.runtime import interpreter, placement
 from brain_vpa.runtime.fast_loop import FastLoop
 from brain_vpa.runtime.interpreter import RealtimeSettings
@@ -52,6 +64,7 @@ from brain_vpa.runtime.placement import (
     prepare_cuda,
     strict_fp32_flags,
 )
+from brain_vpa.training.data import synthetic_episode
 from brain_vpa.verification.source_scan import (
     DEVICE_PATH,
     host_reads_without_cpu,
@@ -370,6 +383,82 @@ def test_cuda_is_prepared_in_strict_fp32(cuda_flags: None) -> None:
 
 
 # ===========================================================================
+# The governor's T_age on Gazebo
+# ===========================================================================
+def test_the_governor_assumes_at_least_ell_max_on_gazebo(tiny_cfg: ModelConfig) -> None:
+    cfg = StackConfig()  # full-size parameter counts: the planning profiles' own ages
+    spec = cfg.spec()
+    models = seeded_models(spec, _tiny_stack(tiny_cfg))
+    scenario = make_scenario(1)
+    planning = dataclasses.replace(RuntimeOptions(), **plant_runtime("mock"))
+    gazebo = dataclasses.replace(RuntimeOptions(), **plant_runtime("px4_gazebo"))
+    assert planning.governor_t_age == "planning" and gazebo.governor_t_age == "ell_max"
+    stack = mission_base_stack(cfg, mock_plant(spec, scenario), models=models, options=planning)
+    assert mission_profiles(stack, ORIN_NANO_SUPER_8GB, planning) is None  # as before E0
+    floored = mission_profiles(stack, ORIN_NANO_SUPER_8GB, gazebo)
+    assert floored is not None
+    assert {p.t_age_us for p in floored} == {cfg.chunk.ell_max_us}  # every planning age below
+    # Control: a lower ell_max raises only the profiles below it; nothing else changes.
+    low = dataclasses.replace(cfg, chunk=dataclasses.replace(cfg.chunk, ell_max_us=20_000))
+    stack_low = mission_base_stack(low, mock_plant(spec, scenario), models=models, options=planning)
+    plain = mission_profiles(
+        stack_low, ORIN_NANO_SUPER_8GB, dataclasses.replace(planning, euler_steps=(2, 1))
+    )
+    raised = mission_profiles(stack_low, ORIN_NANO_SUPER_8GB, gazebo)
+    assert plain is not None and raised is not None and len(plain) == len(raised)
+    ages = sorted(p.t_age_us for p in plain)
+    assert ages[0] < 20_000 < ages[-1]
+    for before, after in zip(plain, raised, strict=True):
+        assert after.t_age_us == max(before.t_age_us, 20_000)
+        assert dataclasses.replace(after, t_age_us=before.t_age_us) == before
+    # The safe speed then assumes the slower reaction (Proposition 4).
+    assert reaction_time_s(45_000, 240_000, 500_000) > reaction_time_s(ages[0], 240_000, 500_000)
+
+
+def test_the_plant_defaults_reach_both_configurations_and_yield_to_runtime() -> None:
+    gazebo = {"plant": "px4_gazebo", "scenario": _gazebo_scenario()}
+    assert EvalConfig(**gazebo).base_runtime().governor_t_age == "ell_max"
+    assert EvalConfig().base_runtime().governor_t_age == "planning"
+    assert DaggerConfig(**gazebo).runtime_options().governor_t_age == "ell_max"
+    explicit = EvalConfig(**gazebo, runtime={"governor_t_age": "planning"})
+    assert explicit.base_runtime().governor_t_age == "planning"
+    with pytest.raises(ValueError, match="T_age"):
+        RuntimeOptions(governor_t_age="measured")
+
+
+def _gazebo_scenario() -> Any:
+    from brain_vpa.embodiments.rendering import GAZEBO_RENDERER
+    from brain_vpa.eval.scenarios import ScenarioConfig
+
+    return ScenarioConfig(renderer=GAZEBO_RENDERER)
+
+
+# ===========================================================================
+# Options
+# ===========================================================================
+def test_the_device_options_reach_every_flying_tool() -> None:
+    parser = argparse.ArgumentParser()
+    add_inference_arguments(parser)
+    base = InferencePlacement()
+    assert inference_placement(parser.parse_args([]), base) is None
+    got = inference_placement(parser.parse_args(["--device", "cuda", "--precision", "fp16"]), base)
+    assert got == InferencePlacement(device="cuda", precision="fp16")
+    with pytest.raises(SystemExit):
+        inference_placement(parser.parse_args(["--device", "tpu"]), base)
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--precision", "int8"])
+    # brain-vpa-eval and -calibrate-wake share apply_shared_options.
+    args = run_eval._parser().parse_args(["--device", "cuda:0", "--allow-untrained"])
+    assert run_eval.apply_shared_options(EvalConfig(), args).inference.device == "cuda:0"
+    plain = run_eval._parser().parse_args([])
+    assert run_eval.apply_shared_options(EvalConfig(), plain).inference.is_default
+    # brain-vpa-collect and brain-vpa-sitl --record parse them too.
+    assert collect_dagger._parser().parse_args(["--out", "x", "--precision", "fp16"]).precision
+    sitl = run_px4_sitl._parser().parse_args(["--device", "cuda", "--device-profile", "orin"])
+    assert sitl.device == "cuda" and sitl.device_profile == "orin"
+
+
+# ===========================================================================
 # A thread on a reserved CPU
 # ===========================================================================
 CPUS = sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else []
@@ -421,3 +510,193 @@ def test_a_thread_on_a_reserved_cpu_is_a_stray_unless_it_writes() -> None:
         s.join(5.0)
     finally:
         interpreter.release(tuning)
+
+
+# ===========================================================================
+# The inference check
+# ===========================================================================
+def test_the_inference_check_compares_paths_on_the_cpu(
+    spec: InterfaceSpec, tiny_cfg: ModelConfig
+) -> None:
+    stack = _tiny_stack(tiny_cfg)
+    frames = inference_check.synthetic_frames(spec, 12, seed=3)
+    models = seeded_models(spec, stack)
+    result = inference_check.run_check(
+        frames, models, paths=["cpu-fp16", "cuda-fp32"], stack=stack, timing_repeats=5
+    )
+    assert set(result["paths"]) == {"cpu-fp32", "cpu-fp16"}
+    if not torch.cuda.is_available():
+        assert result["skipped"] == {"cuda-fp32": "no CUDA device"}
+    half = result["comparisons"]["cpu-fp16"]
+    assert half["decisions"] == 12 and 0.0 < half["latent_rel"]["max"] < 1e-2
+    assert half["chunk_abs"]["max"] < 0.1 and half["primitive_agreement"] is not None
+    for name in ("cpu-fp32", "cpu-fp16"):
+        timing = result["paths"][name]["timing"]
+        assert timing["repeats"] == 5 and timing["decision"]["p50_us"] > 0.0
+    assert "cpu-fp16 | cpu float16" in inference_check.render(result)
+    if not torch.cuda.is_available():
+        with pytest.raises(RuntimeError, match="CUDA"):
+            inference_check.run_check(
+                frames, models, paths=["cuda-fp32"], stack=stack, timing_repeats=1, require=True
+            )
+
+
+def test_the_inference_check_sees_a_changed_model_control(
+    spec: InterfaceSpec, tiny_cfg: ModelConfig
+) -> None:
+    """The reference against itself differs nowhere; against slightly changed weights it does."""
+    stack = _tiny_stack(tiny_cfg)
+    frames = inference_check.synthetic_frames(spec, 8, seed=4)
+    models = seeded_models(spec, stack)
+    noise = torch.randn((1, spec.horizon_knots, spec.d_action))
+    ref = inference_check.run_path("ref", models, frames, noise=noise)
+    same = inference_check.run_path("same", models, frames, noise=noise)
+    kwargs = {"tau": 1.0, "sigma_crit": 0.3}
+    zero = inference_check.compare(ref, same, **kwargs)
+    assert zero["latent_rel"]["max"] == 0.0 and zero["chunk_abs"]["max"] == 0.0
+    assert zero["primitive_flips"] == 0 and zero["primitive_agreement"] == 1.0
+    with torch.no_grad():
+        for parameter in models.encoder.parameters():
+            parameter.mul_(1.01)
+    changed = inference_check.compare(
+        ref, inference_check.run_path("changed", models, frames, noise=noise), **kwargs
+    )
+    assert changed["latent_rel"]["max"] > 1e-4
+
+
+def test_frames_load_from_shards_with_their_goals_and_efference(
+    spec: InterfaceSpec, tmp_path: Path
+) -> None:
+    rng = np.random.default_rng(7)
+    for k in range(3):
+        synthetic_episode(spec, 40, rng).save(tmp_path / f"dagger-t-{k:07d}.npz")
+    frames = inference_check.load_frames(tmp_path, spec, max_frames=12)
+    assert len(frames) == 12 and frames.source == str(tmp_path)
+    episode = synthetic_episode(spec, 40, np.random.default_rng(7))  # the first shard again
+    rows = np.unique(np.linspace(0, 39, num=4).round().astype(np.int64))
+    assert np.array_equal(frames.views[:4], episode.views[rows])
+    assert np.array_equal(frames.goals[:4], episode.views[episode.milestone[rows]])
+    assert np.array_equal(frames.a_bar[0], np.zeros(spec.d_action, dtype=np.float32))
+    assert np.array_equal(frames.a_bar[1], episode.action[rows[1] - 1])
+    assert frames.goal_feature.shape == (12, spec.d_goal_feature)
+
+
+def test_the_inference_check_runs_from_the_command_line(tmp_path: Path) -> None:
+    out = tmp_path / "check.json"
+    args = ["--synthetic", "6", "--tiny", "--paths", "cpu-fp16", "--timing-repeats", "3"]
+    assert inference_check.main([*args, "--json", str(out)]) == 0
+    result = json.loads(out.read_text(encoding="utf-8"))
+    assert result["decisions"] == 6 and "cpu-fp16" in result["comparisons"]
+    with pytest.raises(SystemExit):
+        inference_check.main(["--tiny"])  # neither --data nor --synthetic
+
+
+# ===========================================================================
+# Block E0's reading of its sweep
+# ===========================================================================
+def _e0_cell(
+    root: Path,
+    name: str,
+    ages_ms: list[float],
+    *,
+    sims: int,
+    device: str = "cuda:0",
+    dtype: str = "float32",
+    link_fallback: bool = False,
+    gpu_csv: str | None = None,
+) -> None:
+    """A cell of ``len(ages_ms)`` flights whose chunk-age p99 is ``ages_ms`` (the last flight
+    falls back to HOVER with ``link_fallback``), with E0's process records."""
+    from test_m14_timing import _record
+
+    rng = np.random.default_rng(len(name) + sims)
+    directory = root / "cells" / name
+    directory.mkdir(parents=True)
+    episodes = []
+    for k, age in enumerate(ages_ms):
+        record = _record(rng, gap_ms=12.0, age_ms=age - 2.0, seed=700_000 + k)["timing"]
+        record["chunk_age_us"] = {"p99_us": round(age * 1e3)}
+        record["process"] = {
+            "inference": {"device": device, "dtype": dtype, "max_allocated_mb": 200.0 + k},
+            "strays": [],
+        }
+        reasons: list[str] = []
+        if link_fallback and k == len(ages_ms) - 1:
+            record["link_events"] = [
+                {"state": "active", "override": "HOVER", "t_s": 3.0, "reason": "lost"}
+            ]
+            reasons = ["link active/HOVER at 3.0 s: lost"]
+        if age > 45.0:
+            reasons.append(f"chunk age p99 {round(age * 1e3)} us above 45000 us")
+        episodes.append(
+            {
+                "seed": 700_000 + k,
+                "plant": "px4_gazebo",
+                "outcome": "success",
+                "timing_valid": not reasons,
+                "real_time": {"timing": record, "timing_reasons": reasons},
+            }
+        )
+    (directory / "report.json").write_text(json.dumps({"episodes": episodes}))
+    (directory / "cell.env").write_text(
+        f"name={name}\nsims={sims}\ntool=eval\nargs=\nstarted=100\nfinished=180\nexit=0\n"
+    )
+    if gpu_csv is not None:
+        (directory / "gpu.csv").write_text(gpu_csv)
+
+
+def test_the_e0_reading_picks_the_most_simulators_that_hold(tmp_path: Path) -> None:
+    """Four flights per cell: 1 and 2 simulators hold with ``ell_max`` kept (worst age p99 at
+    most 40 ms); 3 misses the margin (43 ms); 4 lost a flight to a link fallback. Controls:
+    without its margin the 2-simulator cell no longer holds, and without any cell that holds
+    ``ell_max`` is re-set from the widest cell's worst flight."""
+    csv = "2026/12/23 10:00:00.000, 20, 900\n2026/12/23 10:00:01.000, 40, 1100\nnot a sample\n"
+    _e0_cell(tmp_path, "cuda-1", [24.0, 25.0, 26.0, 27.0], sims=1)
+    _e0_cell(tmp_path, "cuda-2", [30.0, 35.0, 38.0, 31.0], sims=2, gpu_csv=csv)
+    _e0_cell(tmp_path, "cuda-3", [30.0, 43.0, 33.0, 32.0], sims=3)
+    _e0_cell(tmp_path, "cuda-4", [30.0, 31.0, 32.0, 33.0], sims=4, link_fallback=True)
+    _e0_cell(tmp_path, "cpu-2", [80.0, 90.0, 85.0, 88.0], sims=2, device="cpu")
+    order = "cuda-2\ncuda-1\ncuda-3\ncuda-4\ncpu-2\n"
+    (tmp_path / "cells.txt").write_text(order)
+    tiny = StackConfig(model=ModelConfig(encoder_width=48, encoder_heads=4, encoder_depth=1))
+    e0 = summarize(tmp_path, stack=tiny)["e0"]
+    holds = {
+        c["cell"]: (c["holds"], [k for k, ok in c["checks"].items() if not ok]) for c in e0["cells"]
+    }
+    assert holds == {
+        "cuda-1": (True, []),
+        "cuda-2": (True, []),
+        "cuda-3": (False, ["age_margin"]),
+        "cuda-4": (False, ["valid", "link"]),
+    }
+    assert e0["sims"] == 2 and e0["ell_max"]["keep"] and e0["ell_max"]["from_cell"] == "cuda-2"
+    assert e0["ell_max"]["ell_max_us"] == 45_000 and e0["ell_max"]["check"]["eq36_holds"]
+    assert e0["beside"]["cpu-2"]["of"] == "cuda-2"
+    assert e0["beside"]["cpu-2"]["inference"] == "cpu float32"
+    rows = {r["cell"]: r for r in summarize(tmp_path, stack=tiny)["cells"]}
+    assert rows["cuda-2"]["inference"] == "cuda float32" and rows["cuda-2"]["strays_max"] == 0
+    assert rows["cuda-2"]["gpu_process_mb_max"] == 203.0
+    assert rows["cuda-2"]["gpu"] == {
+        "samples": 2,
+        "util_mean_pct": 30.0,
+        "util_max_pct": 40.0,
+        "memory_used_mb_max": 1100.0,
+    }
+    text = render(summarize(tmp_path, stack=tiny))
+    assert "simulators that hold: 2" in text and "keep 45 ms" in text and "M14 timing sweep" in text
+    # Control 1: 2 simulators 1 ms over the margin; only 1 simulator holds.
+    (tmp_path / "cells" / "cuda-2").rename(tmp_path / "cuda-2.kept")
+    _e0_cell(tmp_path, "cuda-2", [30.0, 35.0, 41.0, 31.0], sims=2)
+    assert summarize(tmp_path, stack=tiny)["e0"]["sims"] == 1
+    # Control 2: no cell holds and the widest cell's worst flight is past the margin, so
+    # ell_max is re-set from it (52 ms, rounded up to 55; Eq. 36 still holds).
+    for name in ("cuda-1", "cuda-2", "cuda-4"):
+        shutil.rmtree(tmp_path / "cells" / name)
+    _e0_cell(tmp_path, "cuda-4", [30.0, 52.0, 32.0, 33.0], sims=4, link_fallback=True)
+    (tmp_path / "cells.txt").write_text("cuda-3\ncuda-4\n")
+    e0 = summarize(tmp_path, stack=tiny)["e0"]
+    assert e0["sims"] is None and not e0["ell_max"]["keep"]
+    assert e0["ell_max"]["from_cell"] == "cuda-4" and e0["ell_max"]["ell_max_us"] == 55_000
+    assert e0["ell_max"]["check"]["eq36_holds"]
+    assert "re-set to 55 ms" in render(summarize(tmp_path, stack=tiny))
+    assert gpu_samples(tmp_path / "missing.csv") is None

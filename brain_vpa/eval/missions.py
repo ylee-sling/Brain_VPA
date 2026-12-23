@@ -46,7 +46,7 @@ from ..contracts.rules import MilestoneSpec, PlanRequest
 from ..contracts.world import F64, ComputeConfig
 from ..cortex.planner import MockCortex, Planner, PreconditionPlanner
 from ..cortex.text import HashTextEncoder, TextEncoder
-from ..diencephalon.hypothalamus.governor import Governor
+from ..diencephalon.hypothalamus.governor import ConfigProfile, Governor
 from ..diencephalon.hypothalamus.profiles import planning_profiles
 from ..diencephalon.thalamus.ood import OodMonitor
 from ..embodiments.quadrotor import (
@@ -79,6 +79,7 @@ __all__ = [
     "goal_precondition",
     "mission_base_stack",
     "mission_precondition",
+    "mission_profiles",
     "mission_stack",
     "mock_plant",
     "pose_test",
@@ -261,10 +262,16 @@ def corridor_support(
     return LatentSupport(KnnScore(bank, k=min(k, bank.shape[0] - 1), min_scale=1e-6))
 
 
-def _restricted_profiles(
+def mission_profiles(
     stack: Stack, device: DeviceProfile, options: RuntimeOptions
-) -> tuple[Any, ...] | None:
-    if options.euler_steps is None and options.ensemble_heads is None:
+) -> tuple[ConfigProfile, ...] | None:
+    """The governor's configuration set ``X`` of one mission: None for the planning profiles
+    as they are (the governor fills them in); otherwise the planning profiles restricted to the
+    arm's solver steps and forward heads and, with ``governor_t_age == "ell_max"``, every
+    profile's decision age raised to at least the stack's ``chunk.ell_max_us`` (Milestone 14,
+    E0), so that Proposition 4's safe speed assumes the age the chunks are held to."""
+    floored = options.governor_t_age == "ell_max"
+    if options.euler_steps is None and options.ensemble_heads is None and not floored:
         return None
     report = stack.models.parameter_report()
     kwargs: dict[str, Any] = {}
@@ -272,7 +279,7 @@ def _restricted_profiles(
         kwargs["euler_steps"] = options.euler_steps
     if options.ensemble_heads is not None:
         kwargs["ensemble_heads"] = options.ensemble_heads
-    return planning_profiles(
+    profiles = planning_profiles(
         device,
         encoder=report["encoder"],
         selector=report["selector"],
@@ -281,6 +288,12 @@ def _restricted_profiles(
         n_ensemble=stack.spec.n_ensemble,
         **kwargs,
     )
+    if floored:
+        floor = stack.cfg.chunk.ell_max_us
+        profiles = tuple(
+            p if p.t_age_us >= floor else dataclasses.replace(p, t_age_us=floor) for p in profiles
+        )
+    return profiles
 
 
 def mission_base_stack(
@@ -310,7 +323,7 @@ def mission_base_stack(
         attenuation=options.attenuation,
     )
     opts = options
-    profiles = _restricted_profiles(stack, device, opts)
+    profiles = mission_profiles(stack, device, opts)
     if opts.governor != "none":
         policy: Callable[..., Governor] | None = {
             "allostatic": None,

@@ -1,6 +1,6 @@
 # Copyright (C) 2026 SLING AI Inc.
 # SPDX-License-Identifier: GPL-3.0-only
-"""Phase D's timing sweep (Milestone 14): the summary of ``scripts/timing_sweep.sh``.
+"""The timing sweeps of Milestone 14 (phase D, E0): the summary of ``scripts/timing_sweep.sh``.
 
 The sweep flies the expert on the same development worlds once per *cell*, changing one factor
 at a time from a baseline (the garbage collector, the switch interval, the depth shadow's rate,
@@ -24,6 +24,15 @@ sidecars (``brain-vpa-collect``). :func:`summarize` reads every cell and returns
   ``T_age``.
 
 Besides, D1's repeatability check: the outcomes of the two baseline cells, world by world.
+
+Since E0 (CUDA inference), each row also gives where the flights' models ran (device and type,
+the GPU memory a flying process held), the GPU's use over the cell (``gpu.csv``, sampled by
+``nvidia-smi``), threads found on a reserved CPU, and the chunk age's 99th percentile of the
+cell's worst flight. With E0's cells (``timing_sweep.sh`` with ``SWEEP=e0``) the summary ends
+with :func:`e0_reading`: per simulator count, whether the CUDA cell holds with ``ell_max`` kept
+at its configured 45 ms (its worst flight's chunk-age p99 at most 40 ms, at least 19 of 20
+flights valid, real-time factor 0.98 or more, no link fallback); the most simulators that hold;
+``ell_max`` kept or re-set; FP16, the CPU control and the CUDA repeat beside it.
 
 Usage::
 
@@ -53,14 +62,20 @@ from .realtime import TimingGates, timing_validity
 from .report import reason_kind, timing_pool
 
 __all__ = [
+    "E0_MARGIN_US",
+    "E0_RTF_MIN",
+    "E0_VALID_SHARE",
     "X500_DELAYS_US",
     "Cell",
     "cell_summary",
+    "e0_reading",
     "ell_max_check",
+    "gpu_samples",
     "load_cell",
     "main",
     "planning_t_age_us",
     "render",
+    "render_e0",
     "repeatability",
     "summarize",
 ]
@@ -85,6 +100,7 @@ class Cell:
     exit: int | None
     flights: list[dict[str, Any]] = field(default_factory=list)
     outcomes: dict[int, str] = field(default_factory=dict)
+    gpu: dict[str, Any] | None = None
 
 
 def _env(path: Path) -> dict[str, str]:
@@ -116,6 +132,7 @@ def load_cell(directory: Path) -> Cell:
         args=env.get("args", ""),
         wall_s=None if started is None or finished is None else float(finished - started),
         exit=_int(env.get("exit")),
+        gpu=gpu_samples(directory / "gpu.csv"),
     )
     report = directory / "report.json"
     if report.is_file():
@@ -140,6 +157,32 @@ def load_cell(directory: Path) -> Cell:
         cell.flights.append(real_time)
         cell.outcomes[seed] = str(data.get("outcome"))
     return cell
+
+
+def gpu_samples(path: Path) -> dict[str, Any] | None:
+    """The GPU's use over a cell from ``nvidia-smi --query-gpu=timestamp,utilization.gpu,
+    memory.used --format=csv,noheader,nounits -l 1`` (None without the file or a sample)."""
+    if not path.is_file():
+        return None
+    util: list[float] = []
+    memory: list[float] = []
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        parts = [part.strip() for part in line.split(",")]
+        if len(parts) < 3:
+            continue
+        try:
+            util.append(float(parts[1]))
+            memory.append(float(parts[2]))
+        except ValueError:
+            continue
+    if not util:
+        return None
+    return {
+        "samples": len(util),
+        "util_mean_pct": round(sum(util) / len(util), 1),
+        "util_max_pct": max(util),
+        "memory_used_mb_max": max(memory),
+    }
 
 
 def _ms(value: float | int | None, digits: int = 1) -> float | None:
@@ -304,10 +347,133 @@ def cell_summary(
         else round(cell.wall_s / len(cell.flights), 1),
         "process": pool.get("process"),
     }
+    processes = [dict(t.get("process") or {}) for t in timings]
+    devices = Counter(
+        f"{inf.get('device', '?').split(':')[0]} {inf.get('dtype', '?')}"
+        for inf in (p.get("inference") for p in processes)
+        if inf
+    )
+    gpu_mb = [
+        float(inf["max_allocated_mb"])
+        for inf in (p.get("inference") for p in processes)
+        if inf and inf.get("max_allocated_mb") is not None
+    ]
+    strays = [len(p["strays"]) for p in processes if p.get("strays") is not None]
+    worst = [
+        int(v)
+        for v in ((t.get("chunk_age_us") or {}).get("p99_us") for t in timings)
+        if v is not None
+    ]
+    row.update(
+        inference=devices.most_common(1)[0][0] if devices else None,
+        gpu_process_mb_max=max(gpu_mb, default=None),
+        strays_max=max(strays, default=None),
+        age_p99_worst_flight_ms=_ms(max(worst, default=None)),
+        age_p99_worst_flight_us=max(worst, default=None),
+        gpu=cell.gpu,
+    )
     age = (pooled.get("chunk.age_us") or {}).get("p99_us")
     if age is not None:
         row["ell_max"] = ell_max_check(int(age), stack=cfg, t_age_us=t_age_us)
     return row
+
+
+#: The margin below the configured ``ell_max`` that E0 asks of the worst flight's chunk age
+#: before it keeps ``ell_max`` [us].
+E0_MARGIN_US = 5_000
+#: The share of a cell's flights that must be timing-valid for the cell to hold.
+E0_VALID_SHARE = 0.95
+#: The least real-time factor of a cell that holds.
+E0_RTF_MIN = 0.98
+
+
+def e0_reading(
+    rows: Sequence[dict[str, Any]], *, stack: StackConfig | None = None
+) -> dict[str, Any]:
+    """E0's reading of its cells (named as ``timing_sweep.sh`` with ``SWEEP=e0`` names them):
+    per CUDA FP32 evaluation cell (``cuda-N``), whether it holds with ``ell_max`` kept (see
+    the module docstring); the most simulators that hold; ``ell_max`` kept, or re-set from
+    the worst flight of the cell with the most simulators (rounded up to 5 ms, with Eq. (36)
+    and Proposition 4); FP16 (``cuda16-N``), the CPU control (``cpu-N``), the recorder
+    (``cuda-N-rec``) and the repeat (``cuda-3b``) beside their CUDA FP32 cells."""
+    cfg = stack if stack is not None else StackConfig()
+    configured = cfg.chunk.ell_max_us
+    by_name = {r["cell"]: r for r in rows}
+    cuda = sorted(
+        (r for r in rows if r["cell"].startswith("cuda-") and r["cell"][5:].isdigit()),
+        key=lambda r: int(r["sims"] or 0),
+    )
+    cells: list[dict[str, Any]] = []
+    for r in cuda:
+        flights = int(r["flights"])
+        valid = flights - int(r["invalid"])
+        worst = r.get("age_p99_worst_flight_us")
+        links = sum(v for k, v in (r.get("invalid_by") or {}).items() if k.startswith("link"))
+        checks = {
+            "valid": flights > 0 and valid >= E0_VALID_SHARE * flights,
+            "age_margin": worst is not None and worst <= configured - E0_MARGIN_US,
+            "rtf": r.get("rtf_min") is not None and float(r["rtf_min"]) >= E0_RTF_MIN,
+            "link": links == 0,
+        }
+        cells.append(
+            {
+                "cell": r["cell"],
+                "sims": r["sims"],
+                "inference": r.get("inference"),
+                "valid": f"{valid}/{flights}",
+                "age_p99_worst_flight_ms": r.get("age_p99_worst_flight_ms"),
+                "decision_age_p99_ms": r.get("chunk_age_p99_ms"),
+                "compute_p99_ms": r.get("compute_p99_ms"),
+                "max_missed_run": r.get("max_missed_run"),
+                "rtf_min": r.get("rtf_min"),
+                "gap_below_two_ticks": f"{r['gap_below_two_ticks']}/{flights}",
+                "checks": checks,
+                "holds": all(checks.values()),
+            }
+        )
+    held = [c for c in cells if c["holds"]]
+    sims = max((int(c["sims"]) for c in held), default=None)
+    out: dict[str, Any] = {
+        "configured_ell_max_us": configured,
+        "cells": cells,
+        "sims": sims,
+        "ell_max": None,
+        "beside": {},
+    }
+    if cells:
+        widest = (
+            max(cells, key=lambda c: int(c["sims"] or 0))
+            if sims is None
+            else next(c for c in cells if c["holds"] and int(c["sims"]) == sims)
+        )
+        worst = by_name[widest["cell"]].get("age_p99_worst_flight_us")
+        if worst is not None:
+            keep = worst <= configured - E0_MARGIN_US
+            check = ell_max_check(int(worst), stack=cfg)
+            out["ell_max"] = {
+                "from_cell": widest["cell"],
+                "keep": keep,
+                "ell_max_us": configured if keep else check["ell_max_us"],
+                "check": ell_max_check(configured, stack=cfg) if keep else check,
+            }
+    for name, r in by_name.items():
+        if name.startswith(("cuda16-", "cpu-")) or name.endswith("-rec") or name == "cuda-3b":
+            base = by_name.get(f"cuda-{r['sims']}")
+            out["beside"][name] = {
+                "of": None if base is None else base["cell"],
+                "inference": r.get("inference"),
+                "valid": f"{int(r['flights']) - int(r['invalid'])}/{r['flights']}",
+                "compute_p99_ms": [
+                    r.get("compute_p99_ms"),
+                    None if base is None else base.get("compute_p99_ms"),
+                ],
+                "age_p99_worst_flight_ms": [
+                    r.get("age_p99_worst_flight_ms"),
+                    None if base is None else base.get("age_p99_worst_flight_ms"),
+                ],
+                "gap_below_two_ticks": f"{r['gap_below_two_ticks']}/{r['flights']}",
+            }
+    return out
 
 
 def _round(value: Any, digits: int = 3) -> float | None:
@@ -341,6 +507,10 @@ def summarize(root: Path, *, stack: StackConfig | None = None) -> dict[str, Any]
     }
     if "base-a" in cells and "base-b" in cells:
         out["repeatability"] = repeatability(cells["base-a"], cells["base-b"])
+    if "cuda-3" in cells and "cuda-3b" in cells:
+        out["repeatability_cuda"] = repeatability(cells["cuda-3"], cells["cuda-3b"])
+    if any(name.startswith("cuda-") for name in cells):
+        out["e0"] = e0_reading(out["cells"], stack=stack)
     return out
 
 
@@ -353,7 +523,7 @@ def _fmt(value: Any, spec: str = "") -> str:
 def render(summary: dict[str, Any]) -> str:
     """The summary as text to paste back: a table, then ``ell_max`` and repeatability."""
     lines = [
-        f"M14 phase D timing sweep: {summary['root']}",
+        f"M14 timing sweep: {summary['root']}",
         "cell | sims | ok/flights coll | invalid D (C) | gap<2t | gap p99/max | reflex period "
         "p99/max | compute p99/max | age p99/max | late % | missed | rtf min | GC long/max ms "
         "| long gaps (GC) | busy med/max, busiest | cores | rss+ | s/flight",
@@ -433,10 +603,80 @@ def render(summary: dict[str, Any]) -> str:
             + (f" ({', '.join(str(s) for s in rep['seeds'])})" if rep["seeds"] else "")
             + " (D1: at most 2 of 20)"
         )
+    rep = summary.get("repeatability_cuda")
+    if rep:
+        lines.append(
+            f"repeatability (cuda-3 vs cuda-3b): {rep['differ']} of {rep['worlds']} worlds differ"
+            + (f" ({', '.join(str(s) for s in rep['seeds'])})" if rep["seeds"] else "")
+        )
+    inference_rows = [r for r in summary["cells"] if r.get("inference")]
+    if inference_rows:
+        lines.append(
+            "where the models ran: cell | device dtype | process GPU MB max | GPU use mean/max % "
+            "(memory MB max) | threads on a reserved CPU | worst flight's age p99 ms"
+        )
+        for r in inference_rows:
+            gpu = r.get("gpu") or {}
+            use = (
+                f"{gpu['util_mean_pct']}/{gpu['util_max_pct']} ({gpu['memory_used_mb_max']:.0f})"
+                if gpu
+                else "-"
+            )
+            lines.append(
+                f"  {r['cell']} | {r['inference']} | {_fmt(r.get('gpu_process_mb_max'))} | {use} | "
+                f"{_fmt(r.get('strays_max'))} | {_fmt(r.get('age_p99_worst_flight_ms'))}"
+            )
+    e0 = summary.get("e0")
+    if e0:
+        lines.extend(render_e0(e0))
     for r in summary["cells"][:1]:
         if r.get("process"):
             lines.append(f"baseline process: {json.dumps(r['process'], sort_keys=True)}")
     return "\n".join(lines)
+
+
+def render_e0(e0: dict[str, Any]) -> list[str]:
+    """E0's reading (:func:`e0_reading`) as text."""
+    configured = e0["configured_ell_max_us"] / 1e3
+    lines = [
+        f"E0 reading (ell_max kept at {configured:.0f} ms if the worst flight's chunk-age p99 is "
+        f"at most {configured - E0_MARGIN_US / 1e3:.0f} ms; a cell holds with at least "
+        f"{E0_VALID_SHARE:.0%} valid, rtf >= {E0_RTF_MIN}, no link fallback):",
+        "  cell | sims | device | valid | worst age p99 | pooled age p99 | compute p99 | missed "
+        "| rtf min | gap<2t | holds (failing checks)",
+    ]
+    for c in e0["cells"]:
+        failing = [k for k, ok in c["checks"].items() if not ok]
+        lines.append(
+            f"  {c['cell']} | {c['sims']} | {c['inference']} | {c['valid']} | "
+            f"{_fmt(c['age_p99_worst_flight_ms'])} | {_fmt(c['decision_age_p99_ms'])} | "
+            f"{_fmt(c['compute_p99_ms'])} | {_fmt(c['max_missed_run'])} | {_fmt(c['rtf_min'])} | "
+            f"{c['gap_below_two_ticks']} | {'yes' if c['holds'] else 'no (' + ', '.join(failing) + ')'}"
+        )
+    lines.append(
+        f"  simulators that hold: {e0['sims'] if e0['sims'] is not None else 'none at the configured ell_max'}"
+    )
+    ell = e0.get("ell_max")
+    if ell:
+        check = ell["check"]
+        v = check["v_max_mps"]
+        verb = "keep" if ell["keep"] else "re-set to"
+        lines.append(
+            f"  ell_max ({ell['from_cell']}): {verb} {ell['ell_max_us'] / 1e3:.0f} ms; Eq. 36 "
+            f"{'holds' if check['eq36_holds'] else 'FAILS'} (n_miss {check['n_miss_tolerated']}, "
+            f"bound {check['eq36_bound_us'] / 1e3:.0f} ms); v_max at T_age = ell_max "
+            + " / ".join(f"{x:.2f}" for x in v["configured"].values())
+            + " | "
+            + " / ".join(f"{x:.2f}" for x in v["x500"].values())
+        )
+    for name, b in e0["beside"].items():
+        lines.append(
+            f"  {name} beside {b['of'] or '-'}: {b['inference']}, valid {b['valid']}, compute p99 "
+            f"{_fmt(b['compute_p99_ms'][0])} vs {_fmt(b['compute_p99_ms'][1])}, worst age p99 "
+            f"{_fmt(b['age_p99_worst_flight_ms'][0])} vs {_fmt(b['age_p99_worst_flight_ms'][1])}, "
+            f"gap<2t {b['gap_below_two_ticks']}"
+        )
+    return lines
 
 
 def main(argv: Sequence[str] | None = None) -> int:

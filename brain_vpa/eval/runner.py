@@ -49,6 +49,7 @@ from ..cortex.text import HashTextEncoder
 from ..embodiments.quadrotor import MockQuadrotor
 from ..embodiments.rendering import GAZEBO_RENDERER
 from ..models import SubcorticalModels
+from ..runtime.placement import InferencePlacement, place_models
 from ..threads import configure_process, execution_info, plan_parallelism, torch_threads
 from .expert import ExpertConfig, PrivilegedExpert
 from .missions import (
@@ -83,7 +84,7 @@ from .registry import (
     RuntimeOptions,
     apply_overrides,
     flatten,
-    pose_yaw_rad,
+    plant_runtime,
 )
 from .scenarios import Scenario, ScenarioConfig, episode_seed, make_scenario, scenario_seeds
 
@@ -136,6 +137,8 @@ class EvalConfig:
             in Gazebo; one simulator per worker, :mod:`~brain_vpa.eval.realtime`; the worlds
             render as renderer 3).
         gazebo: the ``px4_gazebo`` plant's settings.
+        inference: where every worker runs its fast-loop models (Milestone 14, E0; the CPU in
+            FP32 by default).
     """
 
     arms: tuple[str, ...] = (
@@ -169,6 +172,7 @@ class EvalConfig:
     latent_stride: int = 10
     plant: str = "mock"
     gazebo: GazeboPlantConfig = field(default_factory=GazeboPlantConfig)
+    inference: InferencePlacement = field(default_factory=InferencePlacement)
 
     def __post_init__(self) -> None:
         if self.policy not in ("learner", "expert"):
@@ -189,9 +193,9 @@ class EvalConfig:
             raise ValueError("arms must be distinct")
 
     def base_runtime(self) -> RuntimeOptions:
-        """The base runtime options: ``runtime``, with the pose test's yaw tolerance of the
-        plant unless ``runtime`` sets one (:func:`~brain_vpa.eval.registry.pose_yaw_rad`)."""
-        runtime = {"precondition_yaw_rad": pose_yaw_rad(self.plant), **self.runtime}
+        """The base runtime options: ``runtime``, over the plant's defaults (the pose test's
+        yaw tolerance, the governor's ``T_age``; :func:`~brain_vpa.eval.registry.plant_runtime`)."""
+        runtime = {**plant_runtime(self.plant), **self.runtime}
         return dataclasses.replace(RuntimeOptions(), **runtime)
 
     def reference(self, family: str) -> str:
@@ -680,13 +684,14 @@ class _PairedFlights:
 
     def models(self, arm_id: str) -> SubcorticalModels:
         """The arm's models; arms with the same model configuration and checkpoint share one
-        instance, drawn from the same seed."""
+        instance, drawn from the same seed and placed as ``inference`` says."""
         if not self._models:
             cache: dict[tuple[str, str | None], SubcorticalModels] = {}
             for name, config in self.configs.items():
                 key = (repr(config.model), config.checkpoint)
                 if key not in cache:
-                    cache[key] = seeded_models(self.spec, config)
+                    models = seeded_models(self.spec, config)
+                    cache[key] = place_models(models, self.cfg.inference)
                     check_renderers(self.cfg.scenario.renderer, models=cache[key])
                 self._models[name] = cache[key]
         return self._models[arm_id]
@@ -927,6 +932,7 @@ def run_paired(
             _stop_simulators(cfg, plan.workers)
     execution = execution_info(plan, start_method=start_method)
     execution["wall_s"] = round(time.perf_counter() - started, 3)
+    execution["inference"] = cfg.inference.describe()
     calibration = flights.calibration
     return EvalResult(
         config=cfg,

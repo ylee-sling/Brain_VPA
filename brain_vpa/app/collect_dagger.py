@@ -39,6 +39,7 @@ from ..eval.realtime import PLANTS
 from ..models import TINY_MODEL, ModelConfig
 from ..threads import configure_process
 from .gazebo_plant import add_plant_arguments, apply_plant_options
+from .realtime_options import add_inference_arguments, inference_placement
 from .run_eval import add_renderer_argument
 
 __all__ = ["load_dagger_config", "main"]
@@ -75,6 +76,7 @@ def _parser() -> argparse.ArgumentParser:
         help="torch threads of this process, with one BLAS thread (default: torch's own, which "
         "follows OMP_NUM_THREADS)",
     )
+    add_inference_arguments(parser)
     add_renderer_argument(parser)
     add_plant_arguments(parser, plants=PLANTS)
     parser.add_argument(
@@ -103,6 +105,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         changes["mixing"] = dataclasses.replace(cfg.mixing, beta=args.beta)
     if args.calibration is not None:
         changes["calibration"] = str(args.calibration)
+    placement = inference_placement(args, cfg.inference)
+    if placement is not None:
+        changes["inference"] = placement
     plant = apply_plant_options(args, cfg.plant, cfg.gazebo, cfg.scenario.renderer)
     renderer = plant.pop("renderer", args.renderer)
     changes.update(plant)
