@@ -42,6 +42,8 @@ __all__ = [
     "BINARY_METRICS",
     "CONTINUOUS_METRICS",
     "build_report",
+    "inference_tally",
+    "inference_text",
     "primary_metric",
     "reason_kind",
     "timing_pool",
@@ -304,7 +306,63 @@ def _real_time(episodes: Sequence[EpisodeMetrics]) -> dict[str, Any] | None:
         "late_chunk_share": float(late.sum() / chunks.sum()) if chunks.sum() else math.nan,
     }
     out.update(timing_pool([e.real_time.get("timing", {}) for e in flights]))
+    out["inference"] = inference_tally(
+        [((e.real_time.get("timing") or {}).get("process") or {}).get("inference") for e in flights]
+    )
     return out
+
+
+def inference_tally(records: Sequence[dict[str, Any] | None]) -> dict[str, Any]:
+    """Where flights' models ran, from each flight's ``process.inference`` (Milestone 14, E0):
+    flights per device kind and type, the FP32 flags of those on CUDA, the most GPU memory a
+    flying process held [MB], and ``strict_fp32``: whether every CUDA flight in FP32 had TF32
+    off for matrix products and convolutions (None without one). Flights without a record are
+    counted apart (``unrecorded``)."""
+    placements: Counter[str] = Counter()
+    flags: Counter[str] = Counter()
+    gpu: list[float] = []
+    unrecorded = 0
+    strict: bool | None = None
+    for record in records:
+        if not record:
+            unrecorded += 1
+            continue
+        kind = str(record.get("device", "?")).split(":")[0]
+        dtype = str(record.get("dtype", "?"))
+        placements[f"{kind} {dtype}"] += 1
+        fp32 = record.get("fp32")
+        if isinstance(fp32, dict):
+            flags[f"matmul {fp32.get('matmul', '?')}, conv {fp32.get('conv', '?')}"] += 1
+            if kind == "cuda" and dtype == "float32":
+                ieee = fp32.get("matmul") == "ieee" and fp32.get("conv") == "ieee"
+                strict = ieee if strict is None else strict and ieee
+        if record.get("max_allocated_mb") is not None:
+            gpu.append(float(record["max_allocated_mb"]))
+    return {
+        "flights": len(records),
+        "unrecorded": unrecorded,
+        "placements": dict(sorted(placements.items())),
+        "fp32": dict(sorted(flags.items())),
+        "strict_fp32": strict,
+        "gpu_mb_max": max(gpu, default=None),
+    }
+
+
+def inference_text(tally: dict[str, Any] | None) -> str:
+    """:func:`inference_tally` in one line (``-`` without flights)."""
+    if not tally or not tally.get("flights"):
+        return "-"
+    n = tally["flights"]
+    parts = [f"{where} in {k} of {n} flights" for where, k in tally["placements"].items()]
+    if tally.get("unrecorded"):
+        parts.append(f"{tally['unrecorded']} of {n} unrecorded")
+    for flags, k in tally.get("fp32", {}).items():
+        parts.append(f"FP32 {flags} in {k}")
+    if tally.get("strict_fp32") is False:
+        parts.append("TF32 WAS ON in a CUDA FP32 flight")
+    if tally.get("gpu_mb_max") is not None:
+        parts.append(f"GPU memory at most {tally['gpu_mb_max']:.1f} MB")
+    return "; ".join(parts)
 
 
 def timing_pool(timings: Sequence[dict[str, Any]], *, tick_us: int = 10_000) -> dict[str, Any]:
@@ -687,6 +745,17 @@ def to_markdown(report: dict[str, Any]) -> str:
                 f"| {'-' if longest is None else f'{longest / 1e3:.1f}'} "
                 f"| {gaps.get('n', '-')} ({gaps.get('gc', '-')}) |"
             )
+        lines += [
+            "",
+            "Where the models ran (Milestone 14, E0): the device and type of each flight's models, "
+            "the FP32 flags of those on CUDA (TF32 off: ieee) and the most GPU memory a flying "
+            "process held.",
+            "",
+            "| arm | where |",
+            "|---|---|",
+        ]
+        for arm_id, r in real_time.items():
+            lines.append(f"| {arm_id} | {inference_text(r.get('inference'))} |")
     execution = report.get("execution") or {}
     if execution:
         lines += [

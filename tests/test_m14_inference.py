@@ -23,6 +23,7 @@ import contextlib
 import dataclasses
 import itertools
 import json
+import math
 import os
 import shutil
 import threading
@@ -524,9 +525,10 @@ def test_the_inference_check_compares_paths_on_the_cpu(
     result = inference_check.run_check(
         frames, models, paths=["cpu-fp16", "cuda-fp32"], stack=stack, timing_repeats=5
     )
-    assert set(result["paths"]) == {"cpu-fp32", "cpu-fp16"}
-    if not torch.cuda.is_available():
-        assert result["skipped"] == {"cuda-fp32": "no CUDA device"}
+    # On a GPU (the pilot's box runs the suite before run 5) CUDA's path is compared too.
+    cuda = torch.cuda.is_available()
+    assert set(result["paths"]) == {"cpu-fp32", "cpu-fp16"} | ({"cuda-fp32"} if cuda else set())
+    assert result["skipped"] == ({} if cuda else {"cuda-fp32": "no CUDA device"})
     half = result["comparisons"]["cpu-fp16"]
     assert half["decisions"] == 12 and 0.0 < half["latent_rel"]["max"] < 1e-2
     assert half["chunk_abs"]["max"] < 0.1 and half["primitive_agreement"] is not None
@@ -700,3 +702,113 @@ def test_the_e0_reading_picks_the_most_simulators_that_hold(tmp_path: Path) -> N
     assert e0["ell_max"]["check"]["eq36_holds"]
     assert "re-set to 55 ms" in render(summarize(tmp_path, stack=tiny))
     assert gpu_samples(tmp_path / "missing.csv") is None
+
+
+# ===========================================================================
+# Where flights' models ran, in reports (run 5)
+# ===========================================================================
+def _flight(seed: int, inference: dict[str, Any] | None) -> Any:
+    from brain_vpa.eval.runner import EpisodeMetrics
+
+    values: dict[str, Any] = {
+        f.name: 0
+        for f in dataclasses.fields(EpisodeMetrics)
+        if f.name not in ("sigma_bar", "ood", "danger", "latents")
+    }
+    process = {} if inference is None else {"inference": inference}
+    values.update(
+        arm="A1.surprise", seed=seed, blocked=False, outcome="success", success=True,
+        collision=False, timeout=False, terminal=False, completion_s=1.0, refusal_rate=math.nan,
+        interrupts_by_cause={}, refusals_by_reason={}, interrupts_by_kind={},
+        interrupts_by_origin={}, triggers={}, gate_peak=1.5, settle_waits_ms=(),
+        level_histogram=(0, 0, 0, 0, 0), mode_time_s={}, firing_delays_ms=(),
+        plant="px4_gazebo", timing_valid=True, timing_reasons=(),
+        real_time={"timing": {"process": process}},
+    )  # fmt: skip
+    return EpisodeMetrics(
+        **values,
+        sigma_bar=np.zeros(3),
+        ood=np.zeros(3),
+        danger=np.zeros(3, dtype=np.bool_),
+        latents=np.zeros((0, 4), dtype=np.float32),
+    )
+
+
+STRICT = {"matmul": "ieee", "conv": "ieee"}
+
+
+def test_reports_say_where_each_flights_models_ran() -> None:
+    """Every arm's real-time summary tallies the flights' placement and FP32 flags, and the
+    report's markdown shows it. Controls: a flight with TF32 on is flagged, and a flight
+    without a record is counted apart, not as one on the GPU."""
+    from brain_vpa.eval.registry import ARMS
+    from brain_vpa.eval.report import build_report, inference_tally, inference_text, to_markdown
+    from brain_vpa.eval.runner import EvalResult
+
+    cuda = {"device": "cuda:0", "dtype": "float32", "max_allocated_mb": 73.5, "fp32": STRICT}
+    tally = inference_tally([cuda, dict(cuda, max_allocated_mb=80.0), None])
+    assert tally == {
+        "flights": 3,
+        "unrecorded": 1,
+        "placements": {"cuda float32": 2},
+        "fp32": {"matmul ieee, conv ieee": 2},
+        "strict_fp32": True,
+        "gpu_mb_max": 80.0,
+    }
+    text = inference_text(tally)
+    assert "cuda float32 in 2 of 3 flights" in text and "1 of 3 unrecorded" in text
+    assert "TF32" not in text and "80.0 MB" in text
+    tf32 = inference_tally([cuda, dict(cuda, fp32={"matmul": "ieee", "conv": "tf32"})])
+    assert tf32["strict_fp32"] is False and "TF32 WAS ON" in inference_text(tf32)  # control
+    cpu = inference_tally([{"device": "cpu", "dtype": "float32"}])
+    assert cpu["strict_fp32"] is None and inference_text(cpu) == "cpu float32 in 1 of 1 flights"
+    assert inference_text(inference_tally([])) == "-"
+    flights = [_flight(0, cuda), _flight(1, cuda), _flight(2, None)]
+    result = EvalResult(
+        config=EvalConfig(arms=("A1.surprise",)),
+        arms=(ARMS["A1.surprise"],),
+        seeds=(0, 1, 2),
+        episodes={"A1.surprise": flights},
+        stack={},
+        execution={"workers": 1, "torch_threads": 1, "cpus": 8, "start_method": "spawn"},
+    )
+    report = build_report(result)
+    got = report["arms"]["A1.surprise"]["real_time"]["inference"]
+    assert got["placements"] == {"cuda float32": 2} and got["unrecorded"] == 1
+    assert "| A1.surprise | cuda float32 in 2 of 3 flights" in to_markdown(report)
+
+
+def test_the_wake_block_says_where_its_flights_models_ran(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``brain-vpa-calibrate-wake`` sets theta_0 from its flights' numbers, so its block
+    records where their models ran, as the evaluations do. Control: flights on the mock plant
+    (no real-time record) add nothing."""
+    from brain_vpa.eval import wake as wake_module
+    from brain_vpa.eval.runner import EvalResult
+
+    cuda = {"device": "cuda:0", "dtype": "float32", "max_allocated_mb": 73.5, "fp32": STRICT}
+
+    def fake_paired(flights: list[Any]) -> Any:
+        def run(cfg: EvalConfig, *args: Any, **kwargs: Any) -> EvalResult:
+            return EvalResult(
+                config=cfg,
+                arms=(),
+                seeds=tuple(range(len(flights))),
+                episodes={wake_module.SHADOW_ARM: flights},
+                stack={wake_module.SHADOW_ARM: {"lcne.theta0": 2.0}},
+                execution={"workers": 1, "inference": {"device": "cuda", "precision": "fp32"}},
+            )
+
+        return run
+
+    flights = [_flight(seed, cuda) for seed in range(4)]
+    monkeypatch.setattr(wake_module, "run_paired", fake_paired(flights))
+    wake = wake_module.calibrate_wake(EvalConfig(), StackConfig(), tau_eps=None, stale_alpha=None)
+    flown = wake.summary()["execution"]["flights_inference"]
+    assert flown["placements"] == {"cuda float32": 4} and flown["strict_fp32"] is True
+    assert wake.execution["inference"] == {"device": "cuda", "precision": "fp32"}  # configured
+    mock = [dataclasses.replace(f, plant="mock", real_time={}) for f in flights]  # control
+    monkeypatch.setattr(wake_module, "run_paired", fake_paired(mock))
+    wake = wake_module.calibrate_wake(EvalConfig(), StackConfig(), tau_eps=None, stale_alpha=None)
+    assert "flights_inference" not in wake.execution

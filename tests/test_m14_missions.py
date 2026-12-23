@@ -484,6 +484,9 @@ def test_the_expert_completes_open_worlds_in_real_time(collected: Path) -> None:
         timing = real_time["timing"]
         assert timing["decisions"] > 50 and 0.9 < timing["real_time_factor"] < 1.1
     assert dataset_renderer(sorted(collected.glob("*.npz"))) == GAZEBO_RENDERER
+    # E0: the manifest says where the collection's models ran.
+    (manifest,) = sorted(collected.glob("manifest-*.json"))
+    assert json.loads(manifest.read_text())["inference"] == {"device": "cpu", "dtype": "float32"}
 
 
 def test_the_hand_overs_between_missions_leave_no_command_gap(collected: Path) -> None:

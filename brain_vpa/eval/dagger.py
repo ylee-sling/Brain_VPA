@@ -70,7 +70,7 @@ from ..diencephalon.thalamus.ood import OodMonitor
 from ..embodiments.quadrotor import Plant
 from ..embodiments.rendering import GAZEBO_RENDERER
 from ..models import SubcorticalModels
-from ..runtime.placement import InferencePlacement, place_models
+from ..runtime.placement import InferencePlacement, inference_record, place_models
 from ..training.data import OPTIONAL, REQUIRED, Episode
 from .expert import ExpertConfig, PrimitiveLabelConfig, PrivilegedExpert, label_primitive
 from .missions import (
@@ -644,6 +644,7 @@ def collect(
                 "skipped_seeds": skipped,
                 "outcomes": outcomes,
                 "timing_invalid": timing_invalid,
+                "inference": inference_record(fast_models),
                 "dagger": to_mapping(cfg),
                 "stack": to_mapping(stack_config),
                 "calibration": None if calibration is None else calibration.summary(),
