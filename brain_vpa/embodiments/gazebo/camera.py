@@ -47,6 +47,7 @@ __all__ = [
     "depth_points",
     "frame_views",
     "horizontal_clearance",
+    "nearest_columns",
     "quaternion_matrix",
     "remove_ground",
     "stack_to_truth",
@@ -421,6 +422,49 @@ class VoxelMemory:
     def points(self) -> F64:
         """Voxel centres held ``(M, 3)`` [m], oldest first (a copy)."""
         return self._points.copy()
+
+
+def nearest_columns(
+    points: npt.ArrayLike, position_m: npt.ArrayLike, *, column_m: float, limit: int
+) -> F64:
+    """The shield's obstacle points from a depth memory (Milestone 14, D3): of each vertical
+    column of ``column_m`` by ``column_m`` the point nearest ``position_m`` (in 3-D), then the
+    ``limit`` nearest of those, nearest first, shape ``(min(columns, limit), 3)`` [m].
+
+    A column gives one point however tall what it holds is, so an obstacle near the vehicle,
+    seen over many rows, cannot crowd a farther one out of the ``limit`` points. Points that are
+    not finite, or whose column falls outside the packed range, are dropped. Ties keep the
+    points' order."""
+    if limit < 1 or not column_m > 0.0:
+        raise ValueError("limit must be positive and column_m positive")
+    held = np.asarray(points, dtype=np.float64).reshape(-1, 3)
+    if held.shape[0] == 0:
+        return np.zeros((0, 3), dtype=np.float64)
+    origin = np.asarray(position_m, dtype=np.float64).reshape(3)
+    distance = np.linalg.norm(held - origin[None, :], axis=1)
+    with np.errstate(invalid="ignore"):
+        cells = np.floor(held[:, :2] / float(column_m))
+    usable = (
+        np.isfinite(distance)
+        & np.all(np.isfinite(cells), axis=1)
+        & np.all((cells >= -_PACK_OFFSET) & (cells < _PACK_OFFSET), axis=1)
+    )
+    if not usable.all():
+        held, distance, cells = held[usable], distance[usable], cells[usable]
+        if held.shape[0] == 0:
+            return np.zeros((0, 3), dtype=np.float64)
+    shifted = cells.astype(np.int64) + _PACK_OFFSET
+    column = (shifted[:, 0] << _PACK_BITS) | shifted[:, 1]
+    order = np.lexsort((distance, column))  # by column, nearest first within it (stable)
+    by_column = column[order]
+    first = np.ones(order.shape[0], dtype=np.bool_)
+    first[1:] = by_column[1:] != by_column[:-1]
+    chosen = order[first]
+    if chosen.shape[0] > limit:
+        chosen = chosen[np.argpartition(distance[chosen], limit - 1)[:limit]]
+    chosen = chosen[np.argsort(distance[chosen], kind="stable")]
+    selected: F64 = held[chosen].copy()
+    return selected
 
 
 def synthetic_depth(

@@ -17,7 +17,10 @@ serves it on ``SIM_DIR/I/camera.sock``), reads its packets
 * keeps the vehicle's true pose (POSE packets) for reports;
 * in shadow (D3), unprojects each frame's depth at the pose of its capture time
   (``pose_at``) into world points, keeps them in a voxel memory, publishes them in
-  ``GazeboPerception.depth_points``, and compares their clearance with the known map's;
+  ``GazeboPerception.depth_points``, and compares their clearance with the known map's; when
+  the shield reads depth (``GazeboPerception.depth_shield``, D3's A/B), it also publishes the
+  memory's nearest point of each column, the nearest ``ShadowConfig.shield_points`` of them,
+  in ``GazeboPerception.shield_points``;
 * answers :meth:`GazeboCameraReceiver.request` calls from other threads (never the hot path):
   ``ping``, ``stats``, ``set_pose``, ``render_probe`` (a frame of the probe camera) and
   ``swap_scenery``.
@@ -61,6 +64,7 @@ from ..embodiments.gazebo.camera import (
     depth_points,
     frame_views,
     horizontal_clearance,
+    nearest_columns,
     quaternion_matrix,
     remove_ground,
 )
@@ -85,6 +89,14 @@ class ShadowConfig:
         stride: every ``stride``-th row and column of the depth image is unprojected.
         near_obstacle_m: clearances are compared when the known map's is below this [m].
         samples: comparisons kept for the report.
+        shield_points, shield_column_m: what the shield reads when it reads depth (D3's A/B):
+            the nearest point of each vertical column of ``shield_column_m``, the
+            ``shield_points`` nearest of them (the shield's memory holds 256 points).
+        shield_band_m: of those, only points within this height of the vehicle [m]. The
+            shield's constraint summary (``b_t``: free range per sector) is horizontal, as the
+            known map's points are at the vehicle's height; a return far below or above it, such
+            as the ground lifted by an attitude a degree off at the frame's capture, would block
+            every sector, and the shield's memory keeps it until 256 newer points push it out.
     """
 
     voxel_m: float = 0.1
@@ -95,6 +107,9 @@ class ShadowConfig:
     stride: int = 2
     near_obstacle_m: float = 4.0
     samples: int = 100_000
+    shield_points: int = 256
+    shield_column_m: float = 0.1
+    shield_band_m: float = 1.0
 
 
 class DepthShadow:
@@ -122,6 +137,8 @@ class DepthShadow:
         self.points_per_frame: deque[int] = deque(maxlen=self.cfg.samples)
         #: (known clearance, clearance of the depth points) [m] where an obstacle is near
         self.comparisons: deque[tuple[float, float]] = deque(maxlen=self.cfg.samples)
+        #: points handed to the shield per frame, when it reads depth
+        self.shield_counts: deque[int] = deque(maxlen=self.cfg.samples)
 
     def reset(self) -> None:
         """Forget the memory and the statistics (a new world: the next mission of a session).
@@ -132,6 +149,7 @@ class DepthShadow:
         self.frames = 0
         self.points_per_frame.clear()
         self.comparisons.clear()
+        self.shield_counts.clear()
 
     def update(self, depth_m: npt.NDArray[Any], position: F64, attitude: F64, t_us: int) -> F64:
         """Unproject one frame at the camera's pose, update the memory, compare, and return the
@@ -150,14 +168,31 @@ class DepthShadow:
             self.comparisons.append((known, horizontal_clearance(held, position)))
         return held
 
+    def shield_selection(self, held: F64, position: F64) -> F64:
+        """What the shield reads from ``held`` (the memory's points) at ``position``: of the
+        points within ``shield_band_m`` of its height, the nearest point of each column, nearest
+        first (:func:`~brain_vpa.embodiments.gazebo.camera.nearest_columns`)."""
+        level = held[np.abs(held[:, 2] - float(position[2])) <= self.cfg.shield_band_m]
+        selected = nearest_columns(
+            level, position, column_m=self.cfg.shield_column_m, limit=self.cfg.shield_points
+        )
+        self.shield_counts.append(int(selected.shape[0]))
+        return selected
+
     def summary(self) -> dict[str, Any]:
         """Frames, points per frame and the clearance comparison of a run."""
         out: dict[str, Any] = {"frames": self.frames, "voxels": len(self.memory)}
         # list() copies a deque in one step under the interpreter lock: the writer may go on.
         points_per_frame, comparisons = list(self.points_per_frame), list(self.comparisons)
+        shield_counts = list(self.shield_counts)
         if points_per_frame:
             counts = np.asarray(points_per_frame)
             out["points_per_frame_p50"] = int(np.percentile(counts, 50))
+        if shield_counts:
+            handed = np.asarray(shield_counts)
+            out["shield_points_p50"] = int(np.percentile(handed, 50))
+            out["shield_points_min"] = int(handed.min())
+            out["shield_points_max"] = int(handed.max())
         if comparisons:
             pairs = np.asarray(comparisons, dtype=np.float64)
             known, seen = pairs[:, 0], pairs[:, 1]
@@ -462,10 +497,13 @@ class GazeboCameraReceiver:
             if previous is not None:
                 histograms["period"].record(max(t_cap - previous.t_cap_us, 0))
             histograms["convert"].record(self._clock.now_us() - arrived)
+        depth_shield = self._perception.depth_shield
         if self.shadow is not None and self._reset_shadow:
             self._reset_shadow = False
             self.shadow.reset()
             self._perception.depth_points.publish(np.zeros((0, 3)))
+            if depth_shield:
+                self._perception.shield_points.publish(np.zeros((0, 3)))
         if self.shadow is not None and self._pose_at is not None:
             self._shadow_count += 1
             if self._shadow_count >= self.shadow_every:
@@ -475,6 +513,9 @@ class GazeboCameraReceiver:
                     started = self._clock.now_us()
                     points = self.shadow.update(depth, pose[0], pose[1], t_cap)
                     self._perception.depth_points.publish(points)
+                    if depth_shield:
+                        selected = self.shadow.shield_selection(points, pose[0])
+                        self._perception.shield_points.publish(selected)
                     if histograms is not None:
                         histograms["shadow"].record(self._clock.now_us() - started)
 

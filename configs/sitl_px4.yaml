@@ -47,3 +47,4 @@ perception:
   depth_range_m: 8.0
   renderer: 2                   # known_map camera: 2 textured (M13), 1 for M1-M12 checkpoints
   texture_seed: 0               # colours and textures of the known_map world
+  shield_points: known          # gazebo only: "known" (the cylinders) or "depth" (the camera's, D3's A/B)

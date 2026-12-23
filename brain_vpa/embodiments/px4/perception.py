@@ -10,7 +10,9 @@ MAVLink carries the vehicle's state, not its camera. Three sources are provided:
   a simulator world whose obstacles are known; the cylinders must match the world.
 * :class:`GazeboPerception` (Milestone 14): Gazebo's camera frames (renderer 3), which the
   camera receiver (``brain_vpa.drivers.gz_camera``) publishes with their capture times, and
-  the known map's obstacle points for the shield (D3; points from depth run in shadow).
+  the known map's obstacle points for the shield (D3; points from depth run in shadow), or,
+  with ``shield_points: depth`` (D3's A/B), the depth memory's points that the receiver hands
+  the shield.
 * :class:`ExternalPerception` takes frames and points that another bridge thread publishes.
 
 A source is *timed* when its frames carry their own capture time: the adapter then pairs each
@@ -127,7 +129,9 @@ class GazeboPerception(KnownMap):
 
     The camera receiver writes ``frames`` (each a
     :class:`~brain_vpa.embodiments.gazebo.camera.CameraFrame`) and, in shadow, ``depth_points``
-    (the voxel memory's points from depth); the shield reads the known map's points.
+    (the voxel memory's points from depth). The shield reads the known map's points, or with
+    ``cfg.shield_points == "depth"`` the points the receiver publishes in ``shield_points``:
+    nothing until the first frame after a reset, and never a point the camera has not seen.
 
     Args:
         spec: interface specification (view shape).
@@ -148,6 +152,21 @@ class GazeboPerception(KnownMap):
         self.depth_points: LatestValue[F64] = LatestValue(
             np.zeros((0, 3)), name="gazebo depth points", enforce_ownership=enforce_ownership
         )
+        self.shield_points: LatestValue[F64] = LatestValue(
+            np.zeros((0, 3)), name="gazebo shield points", enforce_ownership=enforce_ownership
+        )
+
+    @property
+    def depth_shield(self) -> bool:
+        """The shield reads the depth memory's points (D3's A/B), not the known map's."""
+        return self._cfg.shield_points == "depth"
+
+    def obstacles(self, pose: Pose) -> F64:
+        """The shield's obstacle points ``(N, 3)`` [m]: the known map's nearest surface points
+        (:meth:`KnownMap.obstacles`), or the depth points the camera receiver published last."""
+        if self._cfg.shield_points == "depth":
+            return self.shield_points.read()
+        return super().obstacles(pose)
 
     def views(self, pose: Pose, t_us: int) -> tuple[int, F32]:
         frame = self.frames.read()

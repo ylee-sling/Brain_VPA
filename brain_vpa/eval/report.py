@@ -46,6 +46,8 @@ __all__ = [
     "inference_text",
     "primary_metric",
     "reason_kind",
+    "shield_tally",
+    "shield_text",
     "timing_pool",
     "to_markdown",
     "write_report",
@@ -309,7 +311,78 @@ def _real_time(episodes: Sequence[EpisodeMetrics]) -> dict[str, Any] | None:
     out["inference"] = inference_tally(
         [((e.real_time.get("timing") or {}).get("process") or {}).get("inference") for e in flights]
     )
+    out["shield"] = shield_tally([e.real_time.get("shield") for e in flights])
     return out
+
+
+def shield_tally(records: Sequence[dict[str, Any] | None]) -> dict[str, Any]:
+    """What flights' shields read (Milestone 14, D3), from each flight's ``shield`` record:
+    flights per source (``known``, ``depth``), flights without a record counted apart, and the
+    depth shadow over the flights that had it: frames, comparisons with the known map where an
+    obstacle was near, comparisons where depth saw nothing (``unseen``) or saw it more than 1 m
+    farther, the clearance error at the 95th percentile (the median flight's and the largest),
+    and with the depth shield the points it read per frame (the median flight's median, the
+    fewest)."""
+    points: Counter[str] = Counter()
+    unrecorded = 0
+    shadows: list[dict[str, Any]] = []
+    for record in records:
+        if not record:
+            unrecorded += 1
+            continue
+        points[str(record.get("points", "?"))] += 1
+        if record.get("shadow"):
+            shadows.append(record["shadow"])
+    out: dict[str, Any] = {
+        "flights": len(records),
+        "unrecorded": unrecorded,
+        "points": dict(sorted(points.items())),
+        "shadow_flights": len(shadows),
+    }
+    if shadows:
+        for key in ("frames", "compared", "unseen", "farther_by_1m"):
+            out[key] = int(sum(int(s.get(key) or 0) for s in shadows))
+        errors = [s["clearance_error_p95_m"] for s in shadows if "clearance_error_p95_m" in s]
+        out["clearance_error_p95_m"] = (
+            None
+            if not errors
+            else {"median": round(float(np.median(errors)), 3), "max": round(max(errors), 3)}
+        )
+        handed = [s["shield_points_p50"] for s in shadows if "shield_points_p50" in s]
+        fewest = [s["shield_points_min"] for s in shadows if "shield_points_min" in s]
+        out["shield_points"] = (
+            None
+            if not handed
+            else {"median": float(np.median(handed)), "min": int(min(fewest)) if fewest else None}
+        )
+    return out
+
+
+def shield_text(tally: dict[str, Any] | None) -> str:
+    """:func:`shield_tally` in one line (``-`` without flights)."""
+    if not tally or not tally.get("flights"):
+        return "-"
+    n = tally["flights"]
+    parts = [f"{source} in {k} of {n} flights" for source, k in tally["points"].items()]
+    if tally.get("unrecorded"):
+        parts.append(f"{tally['unrecorded']} of {n} unrecorded")
+    if tally.get("shadow_flights"):
+        compared = tally["compared"]
+        share = f" ({tally['unseen'] / compared:.1%})" if compared else ""
+        parts.append(
+            f"shadow: {compared} comparisons near obstacles, {tally['unseen']} unseen{share}, "
+            f"{tally['farther_by_1m']} farther by 1 m"
+        )
+        error = tally.get("clearance_error_p95_m")
+        if error:
+            parts.append(
+                f"clearance error p95 {error['median']:.3f} m (median flight), {error['max']:.3f} max"
+            )
+        handed = tally.get("shield_points")
+        if handed:
+            fewest = "-" if handed["min"] is None else str(handed["min"])
+            parts.append(f"the shield read {handed['median']:g} points per frame, {fewest} fewest")
+    return "; ".join(parts)
 
 
 def inference_tally(records: Sequence[dict[str, Any] | None]) -> dict[str, Any]:
@@ -756,6 +829,16 @@ def to_markdown(report: dict[str, Any]) -> str:
         ]
         for arm_id, r in real_time.items():
             lines.append(f"| {arm_id} | {inference_text(r.get('inference'))} |")
+        lines += [
+            "",
+            "What the shield read (Milestone 14, D3): the known map's points or the depth "
+            "camera's, and the depth shadow against the known map.",
+            "",
+            "| arm | shield |",
+            "|---|---|",
+        ]
+        for arm_id, r in real_time.items():
+            lines.append(f"| {arm_id} | {shield_text(r.get('shield'))} |")
     execution = report.get("execution") or {}
     if execution:
         lines += [

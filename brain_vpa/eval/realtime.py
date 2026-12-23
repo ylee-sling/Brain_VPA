@@ -95,7 +95,7 @@ from ..embodiments.gazebo.camera import (
 )
 from ..embodiments.gazebo.world import WORLD_FORMAT, GazeboCamera, GazeboScene, write_world
 from ..embodiments.px4.adapter import PX4SITLPlantAdapter
-from ..embodiments.px4.config import PerceptionConfig, Px4SitlConfig
+from ..embodiments.px4.config import SHIELD_POINTS, PerceptionConfig, Px4SitlConfig
 from ..embodiments.px4.link import Px4Link
 from ..embodiments.px4.perception import GazeboPerception
 from ..embodiments.px4.ports import Fallback, LinkState
@@ -286,6 +286,9 @@ class GazeboPlantConfig:
             reach).
         start_timeout_s, engage_timeout_s, land_timeout_s: bounds of the bring-up [s].
         frames_after_swap: frames to wait for after a scenery swap before a mission starts.
+        shield_points: what the shield reads: ``"known"`` (the world's cylinders, run 5's) or
+            ``"depth"`` (the depth camera's memory, D3's A/B: it needs the depth shadow,
+            ``realtime.shadow_every`` at least 1).
     """
 
     simulator: str = "script"
@@ -306,10 +309,15 @@ class GazeboPlantConfig:
     engage_timeout_s: float = 90.0
     land_timeout_s: float = 60.0
     frames_after_swap: int = 25
+    shield_points: str = "known"
 
     def __post_init__(self) -> None:
         if self.simulator not in ("script", "fake", "attached"):
             raise ValueError("simulator must be 'script', 'fake' or 'attached'")
+        if self.shield_points not in SHIELD_POINTS:
+            raise ValueError(f"shield_points must be one of {SHIELD_POINTS}")
+        if self.shield_points == "depth" and self.realtime.shadow_every < 1:
+            raise ValueError("the shield reads depth from the depth shadow: shadow_every >= 1")
         if self.simulator == "attached" and not (self.connection and self.camera_socket):
             raise ValueError("an attached simulator needs connection and camera_socket")
         if not 0 <= self.instance < 50:
@@ -1366,6 +1374,9 @@ class RealtimeFlight:
             could not go on).
         notes: what else happened (the runtime stopped early, the true pose went missing).
         stack: the stack that flew (for the evaluation's metrics).
+        shield: what the shield read (``points``: ``"known"`` or ``"depth"``) and the depth
+            shadow's summary of the flight (``shadow``: frames, comparisons with the known map,
+            unseen obstacles, the points handed to the shield; None without the shadow).
     """
 
     result: MissionResult
@@ -1378,6 +1389,7 @@ class RealtimeFlight:
     restarted: bool
     notes: tuple[str, ...] = ()
     stack: Stack | None = None
+    shield: dict[str, Any] | None = None
 
     def record(self) -> dict[str, Any]:
         """JSON-ready summary for shard sidecars and reports."""
@@ -1391,6 +1403,7 @@ class RealtimeFlight:
             "contact": self.contact,
             "restarted": self.restarted,
             "notes": list(self.notes),
+            "shield": self.shield,
         }
 
 
@@ -1496,6 +1509,7 @@ class RealtimeSession:
             obstacles_xy=(),
             fov_rad=cam.hfov_rad,
             depth_range_m=cam.depth_far_m,
+            shield_points=self.plant.shield_points,
         )
         sitl = dataclasses.replace(
             self.sitl,
@@ -1903,6 +1917,11 @@ class RealtimeSession:
             runner.reflex_ticks,
             summary,
         )
+        assert self._perception is not None
+        shield = {
+            "points": "depth" if self._perception.depth_shield else "known",
+            "shadow": None if receiver.shadow is None else receiver.shadow.summary(),
+        }
         restarted = False
         if monitor.contact or link.state is not LinkState.ACTIVE:
             reason = "contact" if monitor.contact else f"link {link.state.value}: {link.reason}"
@@ -1922,6 +1941,7 @@ class RealtimeSession:
             restarted=restarted,
             notes=tuple(notes),
             stack=stack,
+            shield=shield,
         )
 
 

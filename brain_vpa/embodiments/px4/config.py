@@ -12,7 +12,11 @@ from dataclasses import dataclass, field
 
 from ..rendering import GAZEBO_RENDERER, RECORDED_RENDERERS, RENDERER_VERSION, RENDERERS
 
-__all__ = ["PerceptionConfig", "Px4LinkConfig", "Px4SitlConfig", "SafetyEnvelope"]
+__all__ = ["SHIELD_POINTS", "PerceptionConfig", "Px4LinkConfig", "Px4SitlConfig", "SafetyEnvelope"]
+
+#: What the shield can read on Gazebo (Milestone 14, D3): the known map's points, or the depth
+#: camera's.
+SHIELD_POINTS: tuple[str, ...] = ("known", "depth")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -173,6 +177,9 @@ class PerceptionConfig:
         renderer, texture_seed: renderer version and the world's texture seed, as in the mock
             plant (renderer 1 for checkpoints trained before Milestone 13); ``"gazebo"`` frames
             are renderer 3.
+        shield_points: with ``"gazebo"``, what the shield reads: ``"known"`` (the listed
+            cylinders' nearest surface points) or ``"depth"`` (the camera's depth memory, for
+            D3's A/B); the other sources have no choice (``"known"``).
     """
 
     source: str = "known_map"
@@ -182,10 +189,15 @@ class PerceptionConfig:
     depth_range_m: float = 8.0
     renderer: int = RENDERER_VERSION
     texture_seed: int = 0
+    shield_points: str = "known"
 
     def __post_init__(self) -> None:
         if self.source not in ("known_map", "gazebo", "external"):
             raise ValueError("perception source must be 'known_map', 'gazebo' or 'external'")
+        if self.shield_points not in SHIELD_POINTS:
+            raise ValueError(f"shield_points must be one of {SHIELD_POINTS}")
+        if self.shield_points == "depth" and self.source != "gazebo":
+            raise ValueError("the shield reads depth only from Gazebo's camera (source 'gazebo')")
         if self.source == "gazebo" and self.renderer != GAZEBO_RENDERER:
             raise ValueError(
                 f"Gazebo's frames are renderer {GAZEBO_RENDERER}; set perception.renderer: "

@@ -11,7 +11,7 @@ bridge instead, for a dry run without PX4 or Gazebo.
 
 The flying process's interpreter (Milestone 14, phase D; :mod:`brain_vpa.runtime.interpreter`):
 ``--gc default|freeze|flight``, ``--switch-interval-us``, ``--affinity-reserve`` and
-``--shadow-every``.
+``--shadow-every``. What the shield reads (D3's A/B): ``--shield-points known|depth``.
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ import dataclasses
 from pathlib import Path
 from typing import Any
 
+from ..embodiments.px4.config import SHIELD_POINTS
 from ..embodiments.rendering import GAZEBO_RENDERER
 from ..eval.realtime import GazeboPlantConfig
 from .realtime_options import add_realtime_arguments, realtime_settings
@@ -56,6 +57,12 @@ def add_plant_arguments(parser: argparse.ArgumentParser, *, plants: tuple[str, .
         "--worlds", type=Path, help="where generated worlds are kept (~/brain-vpa-pilot/worlds)"
     )
     group.add_argument("--sitl-config", type=Path, help="adapter YAML (configs/sitl_px4.yaml)")
+    group.add_argument(
+        "--shield-points",
+        choices=SHIELD_POINTS,
+        help="what the shield reads: known (the world's cylinders; default) or depth (the depth "
+        "camera's memory, the nearest point of each column: D3's A/B; needs the depth shadow)",
+    )
     add_realtime_arguments(group)
 
 
@@ -77,6 +84,7 @@ def apply_plant_options(
         ("gz_python", "gz_python"),
         ("worlds", "worlds"),
         ("sitl_config", "sitl_config"),
+        ("shield_points", "shield_points"),
     ):
         value = getattr(args, name, None)
         if value is not None:
@@ -87,7 +95,10 @@ def apply_plant_options(
     if settings:
         if chosen != "px4_gazebo":
             raise SystemExit("the px4_gazebo plant's options need --plant px4_gazebo")
-        changes["gazebo"] = dataclasses.replace(gazebo, **settings)
+        try:
+            changes["gazebo"] = dataclasses.replace(gazebo, **settings)
+        except ValueError as exc:  # e.g. --shield-points depth with --shadow-every 0
+            raise SystemExit(f"px4_gazebo plant: {exc}") from exc
     if chosen == "px4_gazebo":
         requested = getattr(args, "renderer", None)
         if requested is not None and requested != GAZEBO_RENDERER:
