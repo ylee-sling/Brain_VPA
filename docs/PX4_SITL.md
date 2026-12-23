@@ -200,7 +200,7 @@ brain-vpa-calibrate-wake --checkpoint runs/it0/stage2/best.pt --calibration runs
 of the plumbing; its frames are renderer 2's look). On a world started by hand,
 `brain-vpa-sitl --gazebo-world DIR --engage --record OUT` flies that world's mission once and
 writes its DAgger shard. `scripts/pilot_sitl.sh` is run 5: run 4's protocol (`pilot.sh`) with
-every flight on `SIMS` simulators.
+every flight on `SIMS` simulators (run 5's settings below).
 
 ### Real-time behaviour (Milestone 14, phase D)
 
@@ -259,6 +259,30 @@ each path's time per decision. Block E0 (`m14_phaseE0.sh` on the box) runs it, t
 (`LOCKED="--gc flight --affinity-reserve 1 --shadow-every 1"`) and the GPU's use sampled
 (`E0_DEVICE=cpu` dry-runs it without a GPU). Its summary ends with the reading: the most
 simulators that hold, and `ell_max` kept at 45 ms or re-set.
+
+### Run 5 (Milestone 14, phase E)
+
+Block E0 found one simulator holding on the L4 with the models on CUDA in FP32 (chunk age 39.9
+ms at the 99th percentile in its worst flight, compute 16.4 ms) and two not, so run 5 flies one
+with `ell_max` at 45 ms (`docs/DECISIONS.md` J15-J17). These are `scripts/pilot_sitl.sh`'s
+defaults:
+
+```bash
+SIMS=1                     # simulators flying at once
+FLY_DEVICE=cuda            # --device of every tool that flies (cpu | cuda | cuda:N)
+FLY_PRECISION=fp32         # --precision: strict FP32 (TF32 off)
+REALTIME_ARGS="--gc flight --affinity-reserve 1 --shadow-every 1"
+FLIGHT_THREADS=1           # torch threads per flying process
+MIN_FREE_GB=100            # free disk, counting what a resumed run holds
+COLLECT_CHUNK=50           # flights per collection process: a resume flies again one chunk at most
+```
+
+The smoke flights stop the run unless the models ran on `FLY_DEVICE` in `FLY_PRECISION`, with
+TF32 off on CUDA. Reports (`real_time.inference`), collection manifests and the wake
+calibration's block say where each flight's models ran, and the summary prints it per
+evaluation, collection and calibration. A resumed run stays on the commit it started on
+(`NEW_COMMIT=1` takes the branch's head). On the NCP box `m14_phaseE.sh` starts, resumes and
+stops run 5 in a tmux server of its own, with the first start's settings; about 15 hours.
 
 ## Frames
 
@@ -347,8 +371,8 @@ line reached 76 ms at its 99th percentile, and the map check went down to -61 ms
 * Gazebo's camera runs in generated worlds, and the mission tools fly them in real time. Here
   the cameras rendered in software (real-time factor 0.35-0.42 with one camera, 0.13 during
   missions), so the timing of the camera path and the missions' outcomes are the NCP L4's to
-  measure (block C: the expert flew 50 of 50). Run 5's interpreter settings, `ell_max` and the
-  number of simulators wait for block D's sweep.
+  measure (block C: the expert flew 50 of 50). On the L4 one simulator holds the timing with the
+  fast loop on the GPU (block E0); more need the decision launched with less from Python (J17).
 * The SITL launcher runs the mock planner in a worker process; the token budget of an LLM
   planner is not yet forwarded to the worker.
 * The fake PX4 is a protocol and frame model, not a flight model: no thrust, drag, wind or

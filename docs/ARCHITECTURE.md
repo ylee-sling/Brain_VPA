@@ -73,7 +73,8 @@ configs/                    quadrotor_px4_sitl.yaml, sitl_px4.yaml, train_stage1
 scripts/                    run_px4_sitl.py, sitl_sim.sh (one PX4 simulator: Gazebo or SIH),
                             gz_bridge.py (Gazebo's camera to a Unix socket; its own process,
                             under Gazebo's Python), pilot.sh (the one-day GPU pilot),
-                            pilot_sitl.sh (run 5: the pilot on PX4 SITL in Gazebo)
+                            pilot_sitl.sh (run 5: the pilot on PX4 SITL in Gazebo, one
+                            simulator, the fast loop on CUDA in FP32)
 tests/                      one file per milestone, test_px4_adapter.py
 ```
 
