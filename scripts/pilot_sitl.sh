@@ -16,8 +16,11 @@
 # mission's world is swapped in while the vehicle is ferried back to the start, so the link never
 # falls back to HOVER or LAND between missions; a contact restarts that simulator. Every flight
 # carries a timing-validity record (real-time factor, setpoint gap, decision compute, chunk age,
-# missed decisions, link fallbacks, the hand-overs), which the summary counts. The depth-shield
-# A/B of D3 is not part of this script yet.
+# missed decisions, link fallbacks, the hand-overs), which the summary counts, and says where its
+# models ran. By default run 5 flies one simulator with the fast loop on the GPU in strict FP32
+# and J9's interpreter settings (block E0's reading: docs/DECISIONS.md J15-J16); the smoke flights
+# stop the run if the models ran elsewhere or with TF32 on. The depth-shield A/B of D3 runs after
+# this script, as its own block on this run's checkpoints.
 #
 # Run 5 lives in $WORK_DIR/$RUN_NAME (data, runs, worlds, logs), beside run 4; the clone
 # ($WORK_DIR/Brain_VPA, on BRANCH) and the venv ($WORK_DIR/.venv) are the pilot's. First launch
@@ -28,22 +31,27 @@
 #     "BRANCH=feat/m14c-gazebo-camera bash ~/brain-vpa-pilot/Brain_VPA/scripts/pilot_sitl.sh; exec bash"
 #
 # Rerunning resumes: finished steps are skipped (markers in $RUN_DIR/.done, manifests and
-# reports present). SIMULATOR=fake flies the fake PX4 and a fake camera bridge instead of
-# Gazebo (a dry run of the plumbing, without PX4 or Gazebo; its frames are not Gazebo's), and
-# TINY=1 shrinks every model (a dry run; never a result).
+# reports present; a collection is flown in chunks of COLLECT_CHUNK flights, so only an unfinished
+# chunk is flown again), on the commit the run started on ($RUN_DIR/commit; NEW_COMMIT=1 takes
+# BRANCH's head), with its free-disk check counting what the run already holds. SIMULATOR=fake
+# flies the fake PX4 and a fake camera bridge instead of Gazebo (a dry run of the plumbing, without
+# PX4 or Gazebo; its frames are not Gazebo's), and TINY=1 shrinks every model (a dry run; never a
+# result).
 
 : "${WORK_DIR:=$HOME/brain-vpa-pilot}"   # the pilot's clone (Brain_VPA) and venv (.venv) live here
 : "${RUN_NAME:=run5}"                    # this run's data, runs, worlds and logs: $WORK_DIR/$RUN_NAME
 : "${BRANCH:=main}"                      # the branch to run (feat/m14c-gazebo-camera until it is merged)
 : "${REPO_URL:=https://github.com/ylee-sling/Brain_VPA.git}"
 : "${SIMULATOR:=script}"                 # script: sitl_sim.sh (Gazebo and PX4); fake: the dry run's fake
-: "${SIMS:=3}"                           # simulators flying in parallel (phase D's capacity of the box)
+: "${SIMS:=1}"                           # simulators flying in parallel (E0, J15: one holds the timing)
 : "${SIM_INSTANCE0:=0}"                  # first sitl_sim.sh instance (UDP 14540 + I, Gazebo partition brainvpa_I)
 : "${PX4:=$HOME/PX4-Autopilot}"          # PX4 v1.17 checkout with its Gazebo build
 : "${SIM_DIR:=$WORK_DIR/sim}"            # sitl_sim.sh's state, logs and camera sockets
 : "${GZ_PYTHON:=/usr/bin/python3}"       # the Python with Gazebo's bindings (gz.transport13), for the bridge
 : "${FLIGHT_THREADS:=1}"                 # torch threads per flying process (phase D's choice)
-: "${REALTIME_ARGS:=}"                   # the flying processes' interpreter (phase D), e.g. "--gc flight --switch-interval-us 1000"
+: "${REALTIME_ARGS:=--gc flight --affinity-reserve 1 --shadow-every 1}"  # the flying processes' interpreter (J9)
+: "${FLY_DEVICE:=cuda}"                  # where flying processes run the fast loop (J11, J15): cuda, cuda:N or cpu
+: "${FLY_PRECISION:=fp32}"               # its precision: fp32 (run 5; strict on CUDA, TF32 off) or fp16
 : "${CACHE_DIR:=}"                       # local NVMe for the memory-mapped cache ("" = inside the data dirs)
 : "${NUM_WORKERS:=8}"                    # data-loader workers per training run
 : "${DEVICE:=cuda}"
@@ -52,6 +60,7 @@
 : "${CAL_EPISODES:=100}"                 # held-out calibration set: 50 form the NOVEL bank, 50 calibrate
 : "${WAKE_FLIGHTS:=50}"                  # held-out flights that calibrate theta_0, tau and kappa_stale
 : "${EVAL_EPISODES:=50}"                 # paired test missions per evaluation
+: "${COLLECT_CHUNK:=50}"                 # flights per brain-vpa-collect process (a resume repeats at most one chunk)
 : "${SETTLE_US:=}"                       # "" = the stack's default (2 s); 0 turns it off
 : "${PDOWN_STEPS:=$TRAIN_STEPS}"          # P_down steps per round
 : "${PDOWN_CONFIG:=}"                    # "" = configs/train_pdown.yaml of the clone
@@ -63,13 +72,14 @@
 : "${SMOKE_STEPS:=200}"                  # step-0 training smoke run length
 : "${SMOKE_TOL:=0.01}"                   # max relative CPU-vs-GPU difference of the first loss
 : "${RUN_TESTS:=1}"                      # 1: run the test suite on the box before the smoke test
-: "${MIN_FREE_GB:=40}"                   # free disk required under CACHE_DIR (or WORK_DIR)
+: "${MIN_FREE_GB:=100}"                  # free disk under CACHE_DIR (or WORK_DIR): ~900 flights' shards ~17 GB, cache ~45 GB
 : "${PYTHON:=}"                          # "" = first of python3.13/3.12/3.11/python3 that is >= 3.11
 : "${TORCH_INDEX_URL:=}"                 # "" = PyPI's default CUDA build; else the pytorch.org index
 : "${STAGE1_CONFIG:=}"                   # "" = configs/train_stage1.yaml of the clone
 : "${STAGE2_CONFIG:=}"                   # "" = configs/train_stage2.yaml of the clone
 : "${ROUND1_GATE:=geometric}"            # milestone gate while the learner collects round 1
 : "${TINY:=0}"                           # 1: tiny models everywhere (a dry run of the script; never a result)
+: "${NEW_COMMIT:=0}"                     # 1: resume on BRANCH's head instead of the commit the run started on
 : "${RUN_DIR:=$WORK_DIR/$RUN_NAME}"
 : "${LOG_FILE:=$RUN_DIR/logs/pilot_sitl.log}"
 
@@ -92,12 +102,13 @@ SETTLE_ARGS=()
 if [ -n "$SETTLE_US" ]; then SETTLE_ARGS=(--settle-us "$SETTLE_US"); fi
 TINY_ARGS=()
 if [ "$TINY" = "1" ]; then TINY_ARGS=(--tiny); fi
-# The px4_gazebo plant of brain-vpa-collect, -eval and -calibrate-wake (renderer 3 follows), and
-# the flying processes' interpreter settings (phase D: --gc, --switch-interval-us,
-# --affinity-reserve, --shadow-every).
+# The px4_gazebo plant of brain-vpa-collect, -eval and -calibrate-wake (renderer 3 follows), the
+# flying processes' interpreter settings (phase D: --gc, --switch-interval-us, --affinity-reserve,
+# --shadow-every) and where they run the fast loop (E0: --device, --precision).
 read -r -a REALTIME <<< "$REALTIME_ARGS"
 PLANT_ARGS=(--plant px4_gazebo --simulator "$SIMULATOR" --px4 "$PX4" --sim-dir "$SIM_DIR"
-  --gz-python "$GZ_PYTHON" --worlds "$WORLDS" "${REALTIME[@]}")
+  --gz-python "$GZ_PYTHON" --worlds "$WORLDS" "${REALTIME[@]}"
+  --device "$FLY_DEVICE" --precision "$FLY_PRECISION")
 
 # Each step logs its start; the next log line (or the end) logs how long it took.
 PILOT_T0=$(date +%s); STEP_NAME=""; STEP_T0=$PILOT_T0; STEP_TIMES=()
@@ -135,13 +146,18 @@ case "$SIMULATOR" in script|fake) ;; *) echo "SIMULATOR must be script or fake";
 case "$ROUND1_GATE" in latent|geometric) ;; *) echo "ROUND1_GATE must be latent or geometric"; exit 1 ;; esac
 case "$GOAL_SUPPORT" in retrieval|none) ;; *) echo "GOAL_SUPPORT must be retrieval or none"; exit 1 ;; esac
 [[ "$SIMS" =~ ^[1-9][0-9]*$ ]] || { echo "SIMS must be a positive number"; exit 1; }
+[[ "$COLLECT_CHUNK" =~ ^[1-9][0-9]*$ ]] || { echo "COLLECT_CHUNK must be a positive number"; exit 1; }
+[[ "$FLY_DEVICE" =~ ^(cpu|cuda(:[0-9]+)?)$ ]] || { echo "FLY_DEVICE must be cpu, cuda or cuda:N"; exit 1; }
+case "$FLY_PRECISION" in fp32|fp16) ;; *) echo "FLY_PRECISION must be fp32 or fp16"; exit 1 ;; esac
+NEEDS_GPU=0
+if [ "$DEVICE" = "cuda" ] || [ "$FLY_DEVICE" != "cpu" ]; then NEEDS_GPU=1; fi
 [[ "$SIM_INSTANCE0" =~ ^[0-9]+$ ]] && [ $((SIM_INSTANCE0 + SIMS)) -le 50 ] \
   || { echo "SIM_INSTANCE0 + SIMS must stay within sitl_sim.sh's instances 0..49"; exit 1; }
-if [ "$DEVICE" = "cuda" ]; then
+if [ "$NEEDS_GPU" = "1" ]; then
   command -v nvidia-smi >/dev/null 2>&1 || { echo "nvidia-smi not found: no NVIDIA driver"; exit 1; }
   nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader
 fi
-echo "CPUs: $(nproc); simulators: $SIMS ($SIMULATOR, instances $SIM_INSTANCE0..$((SIM_INSTANCE0 + SIMS - 1))); torch threads per flight: $FLIGHT_THREADS; interpreter: ${REALTIME_ARGS:-defaults}; stop-then-snapshot: ${SETTLE_US:-2000000 us (default)}"
+echo "CPUs: $(nproc); simulators: $SIMS ($SIMULATOR, instances $SIM_INSTANCE0..$((SIM_INSTANCE0 + SIMS - 1))); torch threads per flight: $FLIGHT_THREADS; interpreter: ${REALTIME_ARGS:-defaults}; fast loop: $FLY_DEVICE $FLY_PRECISION; training: $DEVICE; stop-then-snapshot: ${SETTLE_US:-2000000 us (default)}"
 if [ $((SIMS * 2 + 1)) -gt "$(nproc)" ]; then
   echo "warning: $SIMS simulators need about $((SIMS * 2 + 1)) CPUs (each flight takes about two); timing may fail"
 fi
@@ -168,17 +184,35 @@ done
 echo "python: $PY ($("$PY" --version))"
 DISK_DIR="${CACHE_DIR:-$WORK_DIR}"; mkdir -p "$DISK_DIR"
 FREE_GB=$(( $(df -Pk "$DISK_DIR" | awk 'NR==2 {print $4}') / 1024 / 1024 ))
-echo "free disk under $DISK_DIR: ${FREE_GB} GB"
-[ "$FREE_GB" -ge "$MIN_FREE_GB" ] || { echo "need at least $MIN_FREE_GB GB free under $DISK_DIR"; exit 1; }
+# A resumed run already holds part of what it needs there: it counts with the free space.
+HELD_DIR="$RUN_DIR"; if [ -n "$CACHE_DIR" ]; then HELD_DIR="$CACHE_DIR/$RUN_NAME"; fi
+HELD_KB=$(du -sk "$HELD_DIR" 2>/dev/null | awk '{print $1}') || true
+HELD_GB=$(( ${HELD_KB:-0} / 1024 / 1024 ))
+echo "free disk under $DISK_DIR: ${FREE_GB} GB; this run holds ${HELD_GB} GB there"
+[ $((FREE_GB + HELD_GB)) -ge "$MIN_FREE_GB" ] \
+  || { echo "need at least $MIN_FREE_GB GB for this run under $DISK_DIR (free, with what it holds)"; exit 1; }
 
 log "repository ($BRANCH)"
-if [ -d "$REPO/.git" ]; then
-  git -C "$REPO" fetch origin
-  git -C "$REPO" checkout "$BRANCH"
-  git -C "$REPO" pull --ff-only origin "$BRANCH"
+RUN_COMMIT=""
+if [ -s "$RUN_DIR/commit" ]; then RUN_COMMIT=$(cat "$RUN_DIR/commit"); fi
+if [ -n "$RUN_COMMIT" ] && [ "$NEW_COMMIT" != "1" ]; then
+  # A resumed run goes on with the commit it started on: what was pushed to BRANCH since does not
+  # reach its later steps (NEW_COMMIT=1 resumes on BRANCH's head).
+  git -C "$REPO" checkout -q --detach "$RUN_COMMIT" \
+    || { echo "cannot check out $RUN_COMMIT, the commit this run started on"; exit 1; }
+  echo "resuming on the commit this run started on (NEW_COMMIT=1 would take $BRANCH's head)"
 else
-  git clone --branch "$BRANCH" "$REPO_URL" "$REPO"
+  if [ -d "$REPO/.git" ]; then
+    git -C "$REPO" fetch origin
+    git -C "$REPO" checkout "$BRANCH"
+    git -C "$REPO" pull --ff-only origin "$BRANCH"
+  else
+    git clone --branch "$BRANCH" "$REPO_URL" "$REPO"
+  fi
+  if [ -n "$RUN_COMMIT" ]; then echo "NEW_COMMIT=1: resuming on $BRANCH's head, not on $RUN_COMMIT"; fi
+  git -C "$REPO" rev-parse HEAD > "$RUN_DIR/commit"
 fi
+echo "$(date '+%F %T') $(git -C "$REPO" rev-parse --short HEAD)" >> "$RUN_DIR/commits"
 git -C "$REPO" log -1 --format='commit %h %s'
 if ! cmp -s "$REPO/scripts/pilot_sitl.sh" "$RUN_DIR/pilot_sitl.sh"; then
   echo "note: $REPO/scripts/pilot_sitl.sh changed with this pull; this run uses the copy it started with"
@@ -200,7 +234,7 @@ fi
 python -m pip install -e "${REPO}[dev]"
 python -c 'import pathlib, sys, brain_vpa; sys.exit(pathlib.Path(brain_vpa.__file__).resolve().parents[1] != pathlib.Path(sys.argv[1]).resolve())' "$REPO" \
   || { echo "the venv's brain_vpa is not the clone at $REPO"; exit 1; }
-if [ "$DEVICE" = "cuda" ]; then
+if [ "$NEEDS_GPU" = "1" ]; then
   python - <<'PY' || { echo "PyTorch cannot use the GPU. Driver: $(nvidia-smi --query-gpu=driver_version --format=csv,noheader | head -1). Pick the pytorch.org index for this driver, set TORCH_INDEX_URL, rm -rf $VENV, and rerun."; exit 1; }
 import sys
 import torch
@@ -275,15 +309,24 @@ if [ "$GAZEBO_SMOKE" -gt 0 ] && [ ! -e "$DONE/smoke-sim" ]; then
   SIM_SMOKE="$RUNS/smoke/sim"; rm -rf "$SIM_SMOKE"
   OMP_NUM_THREADS=$FLIGHT_THREADS MKL_NUM_THREADS=$FLIGHT_THREADS brain-vpa-collect --tiny \
     --out "$SIM_SMOKE" --episodes "$GAZEBO_SMOKE" --split dev --seed-base 900000 --tag smoke \
-    "${PLANT_ARGS[@]}" --sim-instance "$SIM_INSTANCE0" 2>&1 | tee "$LOGS/smoke-sim.log"
-  python - "$SIM_SMOKE" "$GAZEBO_SMOKE" <<'PY'
+    --threads "$FLIGHT_THREADS" "${PLANT_ARGS[@]}" --sim-instance "$SIM_INSTANCE0" 2>&1 | tee "$LOGS/smoke-sim.log"
+  python - "$SIM_SMOKE" "$GAZEBO_SMOKE" "$FLY_DEVICE" "$FLY_PRECISION" <<'PY'
 import json, sys
 from pathlib import Path
 out, wanted = Path(sys.argv[1]), int(sys.argv[2])
+want = (sys.argv[3].split(":")[0], {"fp32": "float32", "fp16": "float16"}[sys.argv[4]])
 sidecars = [json.loads(p.read_text()) for p in sorted(out.glob("dagger-*.json"))]
 assert len(sidecars) == wanted, f"{len(sidecars)} of {wanted} smoke flights written"
 for s in sidecars:
     rt, t = s["real_time"], s["real_time"]["timing"]
+    inference = (t.get("process") or {}).get("inference") or {}
+    where = (str(inference.get("device", "?")).split(":")[0], inference.get("dtype"))
+    print(f"  world {s['scenario']['seed']}: models on {inference.get('device')} "
+          f"{inference.get('dtype')}, FP32 flags {inference.get('fp32', '-')}")
+    assert where == want, f"the models ran on {where[0]} {where[1]}, not {want[0]} {want[1]}"
+    if where == ("cuda", "float32"):  # strict FP32 (E0): TF32 off for matmuls and convolutions
+        flags = inference.get("fp32")
+        assert flags == {"matmul": "ieee", "conv": "ieee"}, f"TF32 in a CUDA FP32 flight: {flags}"
     print(f"  world {s['scenario']['seed']}: {s['outcome']} in {s['duration_s']:.1f} s; timing "
           f"{'valid' if rt['timing_valid'] else 'INVALID: ' + '; '.join(rt['timing_reasons'])}; "
           f"rtf {t['real_time_factor']}, compute p99 {t['decision_compute_us']['p99_us']} us, "
@@ -291,24 +334,37 @@ for s in sidecars:
           f"{t['command_gap_us']['max_us']} us, hand-overs {t['handover_in_us']}/{t['handover_out_us']} us, "
           f"camera latency p99 {t['camera_latency_us']['p99_us']} us")
     assert s["outcome"] == "success" and not rt["contact"] and not rt["restarted"], s["outcome"]
-print("simulator smoke ok: the expert flew every smoke world")
+print(f"simulator smoke ok: the expert flew every smoke world, the models on {want[0]} {want[1]}")
 PY
   touch "$DONE/smoke-sim"
 fi
 
-collect_round() {  # prefix out seed0 total [brain-vpa-collect args...]: total split between the simulators
+collect_share() {  # prefix out k first n [brain-vpa-collect args...]: simulator k's seeds
+  # first..first+n-1 in chunks of COLLECT_CHUNK, one after another (a manifest marks a chunk done)
+  local prefix=$1 out=$2 k=$3 first=$4 n=$5; shift 5
+  local done_n count tag c=0
+  for ((done_n = 0; done_n < n; done_n += COLLECT_CHUNK, c++)); do
+    count=$((n - done_n)); if [ "$count" -gt "$COLLECT_CHUNK" ]; then count=$COLLECT_CHUNK; fi
+    tag="$prefix-$k-$c"
+    if [ -e "$out/manifest-$tag.json" ]; then echo "  $tag: already collected"; continue; fi
+    echo "  $tag: seeds $((first + done_n))..$((first + done_n + count - 1)) on simulator $((SIM_INSTANCE0 + k)), log $LOGS/collect-$tag.log"
+    OMP_NUM_THREADS=$FLIGHT_THREADS MKL_NUM_THREADS=$FLIGHT_THREADS brain-vpa-collect --out "$out" \
+      --episodes "$count" --seed-base "$((first + done_n))" --tag "$tag" --threads "$FLIGHT_THREADS" \
+      "${PLANT_ARGS[@]}" --sim-instance $((SIM_INSTANCE0 + k)) "${TINY_ARGS[@]}" "$@" \
+      > "$LOGS/collect-$tag.log" 2>&1 || { echo "  $tag failed: see $LOGS/collect-$tag.log"; return 1; }
+  done
+}
+
+collect_round() {  # prefix out seed0 total [brain-vpa-collect args...]: total split between the
+  # simulators, each simulator's share in chunks (a resumed run collects again only the chunk it
+  # was in: at most COLLECT_CHUNK flights)
   local prefix=$1 out=$2 seed0=$3 total=$4; shift 4
-  local per=$(( (total + SIMS - 1) / SIMS )) pids=() k n first tag fail=0
+  local per=$(( (total + SIMS - 1) / SIMS )) pids=() k n first fail=0
   for ((k = 0; k < SIMS; k++)); do
     first=$((seed0 + per * k)); n=$((total - per * k))
     if [ "$n" -gt "$per" ]; then n=$per; fi
     if [ "$n" -le 0 ]; then continue; fi
-    tag="$prefix-$k"
-    if [ -e "$out/manifest-$tag.json" ]; then echo "  $tag: already collected"; continue; fi
-    echo "  $tag: seeds $first..$((first + n - 1)) on simulator $((SIM_INSTANCE0 + k)), log $LOGS/collect-$tag.log"
-    OMP_NUM_THREADS=$FLIGHT_THREADS MKL_NUM_THREADS=$FLIGHT_THREADS brain-vpa-collect --out "$out" \
-      --episodes "$n" --seed-base "$first" --tag "$tag" "${PLANT_ARGS[@]}" \
-      --sim-instance $((SIM_INSTANCE0 + k)) "${TINY_ARGS[@]}" "$@" > "$LOGS/collect-$tag.log" 2>&1 &
+    collect_share "$prefix" "$out" "$k" "$first" "$n" "$@" &
     pids+=($!)
   done
   for p in "${pids[@]}"; do wait "$p" || fail=1; done
@@ -318,14 +374,17 @@ collect_round() {  # prefix out seed0 total [brain-vpa-collect args...]: total s
 import json, sys
 from pathlib import Path
 manifests = sorted(Path(sys.argv[1]).glob(f"manifest-{sys.argv[2]}-*.json"))
-outcomes, invalid, written = {}, 0, 0
+outcomes, invalid, written, where = {}, 0, 0, set()
 for path in manifests:
     m = json.loads(path.read_text())
     written += len(m["episodes"])
     invalid += int(m.get("timing_invalid", 0))
     for k, v in m["outcomes"].items():
         outcomes[k] = outcomes.get(k, 0) + v
-print(f"  {sys.argv[2]}: {written} episodes written, outcomes {outcomes}, timing-invalid flights {invalid}")
+    i = m.get("inference") or {}
+    where.add(f"{i.get('device', '?')} {i.get('dtype', '?')} (FP32 {i.get('fp32', '-')})")
+print(f"  {sys.argv[2]}: {written} episodes written, outcomes {outcomes}, timing-invalid flights "
+      f"{invalid}; models on {', '.join(sorted(where)) or '-'}")
 PY
 }
 
@@ -453,8 +512,9 @@ if [ "$SUSTAIN_CONTROL" = "1" ]; then evaluate it1 learner geometric projected 5
 
 log "summary"
 python - "$RUNS" "$DATA" <<'PY'
-import json, sys
+import json, re, sys
 from pathlib import Path
+from brain_vpa.eval.report import inference_text
 runs, data = Path(sys.argv[1]), Path(sys.argv[2])
 
 
@@ -509,12 +569,26 @@ for path in sorted(runs.glob("it*/eval-*/report.json")):
               f"{num(rt['command_gap_max_ms']['max'], '.1f')} ms; real-time factor "
               f"{num(rt['real_time_factor']['min'], '.3f')}-{num(rt['real_time_factor']['max'], '.3f')}; "
               f"late chunks {num(rt['late_chunk_share'], '.2%')}")
+        print(f"{'':26s} models: {inference_text(rt.get('inference'))}")
 
 
+rounds = {}  # a round's collection: its chunks' manifests (tags prefix-simulator-chunk)
 for path in sorted(data.glob("*/manifest-*.json")):
     m = json.loads(path.read_text())
-    print(f"collection {path.parent.name}/{m['tag']}: {len(m['episodes'])} episodes, outcomes "
-          f"{m['outcomes']}, timing-invalid {m.get('timing_invalid', '-')}")
+    rounds.setdefault(f"{path.parent.name}/{re.sub(r'(-[0-9]+)+$', '', m['tag'])}", []).append(m)
+for name, ms in rounds.items():
+    outcomes, where, gpu = {}, set(), []
+    for m in ms:
+        for k, v in m["outcomes"].items():
+            outcomes[k] = outcomes.get(k, 0) + v
+        i = m.get("inference") or {}
+        where.add(f"{i.get('device', '-')} {i.get('dtype', '')} (FP32 {i.get('fp32', '-')})")
+        if i.get("max_allocated_mb") is not None:
+            gpu.append(float(i["max_allocated_mb"]))
+    print(f"collection {name}: {sum(len(m['episodes']) for m in ms)} episodes in {len(ms)} "
+          f"processes, outcomes {outcomes}, timing-invalid "
+          f"{sum(int(m.get('timing_invalid', 0)) for m in ms)}; models on "
+          f"{', '.join(sorted(where))}" + (f", GPU memory at most {max(gpu):.1f} MB" if gpu else ""))
 
 
 for path in sorted(runs.glob("it*/calibration*/summary.json")):
@@ -537,6 +611,9 @@ for path in sorted(runs.glob("it*/calibration*/summary.json")):
         print(f"{name}: theta_0 = {num(wake['theta0'], '.4f')} (level {num(wake['level'], '.3f')}; "
               f"{num(wake['theta0_before'], 'g')} woke {wake['flights_waking_before']} of "
               f"{wake['flights']} held-out flights)")
+        flown = (wake.get("execution") or {}).get("flights_inference")
+        if flown:
+            print(f"{name}: wake flights' models: {inference_text(flown)}")
     if gate:
         print(f"{name}: tau = {num(gate['tau'])} on the {gate['route']} route (false-pass level "
               f"{num(gate['segment_level'], '.3f')} per milestone segment, {gate['segment_k']} of "
@@ -555,5 +632,6 @@ PY
 end_step
 echo "[run5] wall time per step:"
 printf '  %s\n' "${STEP_TIMES[@]}"
-echo "[run5] total $(hms $(( $(date +%s) - PILOT_T0 )))"
+echo "[run5] total $(hms $(( $(date +%s) - PILOT_T0 ))) since this start"
+echo "[run5] starts (time, commit): $(paste -sd ';' "$RUN_DIR/commits" | sed 's/;/; /g')"
 echo "[run5] RUN 5 COMPLETE. Reports: $RUNS/*/eval-*/report.md  Logs: $LOG_FILE"
