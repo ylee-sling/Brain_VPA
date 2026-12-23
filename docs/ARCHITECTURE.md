@@ -64,7 +64,8 @@ brain_vpa/
                             session per simulator, the hold writer, the outcome from the true
                             pose, timing validity), timing_sweep.py (phase D's and E0's sweep
                             summary), inference_check.py (the models on each device and
-                            precision beside the CPU in FP32);
+                            precision beside the CPU in FP32), shield_ab.py (D3's A/B: the
+                            shield on depth against the known map, world by world);
                             probe.py and expert.py run inside the brainstem tick
   verification/         L4  source_scan.py, suites.py, report.py
 configs/                    quadrotor_px4_sitl.yaml, sitl_px4.yaml, train_stage1.yaml,

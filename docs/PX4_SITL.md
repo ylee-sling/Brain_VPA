@@ -284,6 +284,22 @@ evaluation, collection and calibration. A resumed run stays on the commit it sta
 (`NEW_COMMIT=1` takes the branch's head). On the NCP box `m14_phaseE.sh` starts, resumes and
 stops run 5 in a tmux server of its own, with the first start's settings; about 15 hours.
 
+### The depth shield's A/B (Milestone 14, D3)
+
+```bash
+--shield-points depth   # known (default, run 5's) | depth: the shield reads the depth camera's memory
+```
+
+With `depth` the camera thread hands the shield, after each frame, the depth memory's points
+within 1 m of the vehicle's height: of each 0.1 m column the nearest, the 256 nearest of
+those (`docs/DECISIONS.md` J18-J21). It needs the depth shadow (`--shadow-every` at least 1).
+Flights record what their shield read and the shadow's comparison with the known map, and
+reports tally both per arm. `m14_phaseD3.sh` on the box, once run 5 has completed, flies run 5's
+round-1 expert and learner evaluations with the geometric gate again with the shield on depth
+(about 100 flights, 35 minutes), and `python -m brain_vpa.eval.shield_ab --pair NAME KNOWN_DIR
+DEPTH_DIR` pairs each with run 5's on the known map, world by world, refusing a pair that
+differs in anything but the shield.
+
 ## Frames
 
 | | Stack | PX4 |

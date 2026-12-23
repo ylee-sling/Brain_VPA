@@ -88,7 +88,8 @@ least `ell_max` on Gazebo; the inference check; J9-J14), and block E0 set run 5'
 1. **Run 5 on Gazebo frames** (Milestone 14): `scripts/pilot_sitl.sh` on the NCP box with block
    E0's reading (one simulator, the fast loop on the L4 in strict FP32, `ell_max` 45 ms; J15-J17),
    then D3's depth-shield A/B on run 5's checkpoints (the shield on the known map against the
-   depth camera's points, paired on the same worlds). Block E0 (2026-12-23): CUDA within 2e-3 of
+   depth camera's points within 1 m of the vehicle's height, paired on the same worlds:
+   `m14_phaseD3.sh`, J18-J21). Block E0 (2026-12-23): CUDA within 2e-3 of
    the CPU on recorded Gazebo frames with no decision changed, 6.55 ms per decision alone; one
    simulator holds every gate, two do not.
 2. **Data.** Collect expert and on-policy episodes with `brain-vpa-collect` (M8): iteration 0

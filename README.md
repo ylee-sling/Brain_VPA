@@ -212,7 +212,8 @@ period, the garbage collector's pauses and the command gaps they cover, and
 loop on the GPU (E0): `--device cuda` (strict FP32) and `--precision fp16` say where the models
 run, and `python -m brain_vpa.eval.inference_check` sets CUDA beside the CPU on recorded frames.
 Run 5 (phase E) flies one simulator with the models on CUDA in FP32, and its reports say where
-each flight's models ran.
+each flight's models ran. `--shield-points depth` has the shield read the depth camera's
+memory instead of the known map (D3's A/B, `python -m brain_vpa.eval.shield_ab`).
 
 ## Evaluation and data collection
 
