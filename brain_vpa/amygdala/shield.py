@@ -103,6 +103,14 @@ class BarrierShield:
         self._idx = np.array(spec.speed_idx, dtype=np.intp)
         self._memory: dict[tuple[float, float, float], F64] = {}
         self._capacity = memory_points
+        # The memory as one array (None once it changed), and the last observed points with
+        # their keys: an observation equal to them is walked with the same keys instead of
+        # rounding every coordinate again (a depth memory's points stay the same until the
+        # camera's next frame, while the shield ticks at 100 Hz; Milestone 14, D3). The walk
+        # itself, and so what the shield computes, does not change.
+        self._stacked: F64 | None = None
+        self._remembered: F64 | None = None
+        self._remembered_keys: list[tuple[float, float, float]] = []
         self._crumbs: list[F64] = []
         self._crumb_spacing = breadcrumb_spacing_m
         self._max_crumbs = max_breadcrumbs
@@ -119,15 +127,25 @@ class BarrierShield:
 
     # -- memory -----------------------------------------------------------
     def _active(self, obs: ShieldObservation, params: ShieldParams) -> F64:
-        for point in obs.obstacles_m:
-            key = (round(float(point[0]), 3), round(float(point[1]), 3), round(float(point[2]), 3))
-            if key not in self._memory:
-                if len(self._memory) >= self._capacity:
-                    del self._memory[next(iter(self._memory))]
-                self._memory[key] = np.array(point, dtype=np.float64)
+        obstacles = obs.obstacles_m
+        last = self._remembered
+        if last is not None and last.shape == obstacles.shape and np.array_equal(last, obstacles):
+            keys = self._remembered_keys
+        else:
+            keys = [(round(x, 3), round(y, 3), round(z, 3)) for x, y, z in obstacles.tolist()]
+            self._remembered, self._remembered_keys = obstacles, keys
+        memory = self._memory
+        for i, key in enumerate(keys):
+            if key not in memory:
+                if len(memory) >= self._capacity:
+                    del memory[next(iter(memory))]
+                memory[key] = np.array(obstacles[i], dtype=np.float64)
+                self._stacked = None
         if not self._memory:
             return np.zeros((0, 3), dtype=np.float64)
-        points = np.stack(list(self._memory.values()))
+        if self._stacked is None:
+            self._stacked = np.stack(list(self._memory.values()))
+        points = self._stacked
         near = np.linalg.norm(points - obs.pose.position_m[None, :], axis=1) <= params.sense_range_m
         return np.asarray(points[near], dtype=np.float64)
 
