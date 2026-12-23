@@ -232,6 +232,34 @@ verdicts, the pooled percentiles, the collector, the CPU load, and `ell_max` re-
 pooled chunk age with Eq. (36)'s tolerance and Proposition 4's speed at that age.
 `scripts/pilot_sitl.sh` passes `REALTIME_ARGS` to every flying tool.
 
+### The fast loop on the GPU (Milestone 14, E0)
+
+Block D showed the full-size fast loop on the CPU taking 50-320 ms per decision at the 99th
+percentile beside the simulators, so every chunk was late (`docs/DECISIONS.md` J9-J14). The
+tools that fly take where the models run:
+
+```bash
+--device cuda       # cpu (default) | cuda | cuda:N: CUDA in strict FP32 (TF32 off, cuDNN deterministic)
+--precision fp16    # fp32 (default) | fp16 (the latent scale stays FP32); run 5 flies fp32
+```
+
+The fast loop moves each decision's inputs to its models' device and reads every result back
+through `.cpu()`; on the CPU in FP32 it computes exactly as before. A flight's record names the
+device and the GPU memory its process held, and any thread found on a reserved CPU besides the
+command writers. `brain-vpa-calibrate --device cuda` runs in the same strict FP32, so that the
+thresholds come from the numbers the flights compute. On Gazebo the governor's profiles assume a
+decision age of at least `ell_max` (Proposition 4's speed; J13).
+
+`python -m brain_vpa.eval.inference_check --data RECORD_DIR` sets CUDA FP32 and FP16 beside the
+CPU in FP32 on recorded frames: latent, gate distance against `tau`, class token (and `o_t` with
+`--calibration`), dispersion against `sigma_crit`, the primitive and its margin, the chunk, and
+each path's time per decision. Block E0 (`m14_phaseE0.sh` on the box) runs it, then
+`SWEEP=e0 scripts/timing_sweep.sh OUT_DIR`: CUDA on 1 to 4 simulators, the recorder and FP16 on
+3, the CPU on 2 and the 3-simulator cell again, each cell with the locked settings
+(`LOCKED="--gc flight --affinity-reserve 1 --shadow-every 1"`) and the GPU's use sampled
+(`E0_DEVICE=cpu` dry-runs it without a GPU). Its summary ends with the reading: the most
+simulators that hold, and `ell_max` kept at 45 ms or re-set.
+
 ## Frames
 
 | | Stack | PX4 |

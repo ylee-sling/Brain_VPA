@@ -40,7 +40,8 @@ brain_vpa/
   runtime/              L3  reflex_loop.py, fast_loop.py, governor_loop.py, cortex_link.py,
                             lockstep.py, interpreter.py (a flying process's garbage
                             collector, switch interval and CPU affinity; the collector's
-                            pauses)
+                            pauses), placement.py (the device and precision of the
+                            fast-loop models: CPU or CUDA in strict FP32, FP16)
   drivers/              L3  mavlink_udp.py (I/O thread of the PX4 link), fake_px4_udp.py,
                             gz_camera.py (I/O thread of Gazebo's camera, depth in shadow),
                             fake_gz_bridge.py (a fake camera bridge and PX4 in one process)
@@ -61,7 +62,9 @@ brain_vpa/
                             flights), imagery.py (F3's aliasing and sensitivity checks),
                             realtime.py (missions in real time on PX4 SITL in Gazebo: a
                             session per simulator, the hold writer, the outcome from the true
-                            pose, timing validity), timing_sweep.py (phase D's sweep summary);
+                            pose, timing validity), timing_sweep.py (phase D's and E0's sweep
+                            summary), inference_check.py (the models on each device and
+                            precision beside the CPU in FP32);
                             probe.py and expert.py run inside the brainstem tick
   verification/         L4  source_scan.py, suites.py, report.py
 configs/                    quadrotor_px4_sitl.yaml, sitl_px4.yaml, train_stage1.yaml,

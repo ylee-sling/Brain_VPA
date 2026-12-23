@@ -155,7 +155,7 @@ What the tests cover, by milestone:
 | `tests/test_m12_runtime_eval_reliability.py` | 17 | k-NN queries on one BLAS thread with bitwise-equal values; workers and threads never oversubscribe the CPUs; one and two worker processes fly identical episodes; raise origins separate gate wakes from refusal re-raises (control: the wire causes cannot) and hard triggers; alarm rates per trigger in reports; calibration reads every held-out episode (control: a cap, reported); split-conformal `theta_0`, the recording gate and its statistic deciding exactly which flights wake, written and loaded through the calibration; stop-then-snapshot at rest within its bound (control: in mid-flight without it), `T_esc` unchanged; the pilot script |
 
 The source scan asserts that the reflex and fast paths contain no lock, wait or sleep, that no
-brain region imports another, and that training code reads device tensors only through `.cpu()`. The paper's own script can be run next to the test suite:
+brain region imports another, and that the package (training and, since Milestone 14, the flying stack) reads device tensors only through `.cpu()`. The paper's own script can be run next to the test suite:
 `python verify_brain_vpa.py` (from the arXiv ancillary files).
 
 A dry run of the whole closed loop on the mock plant needs no weights:
@@ -208,7 +208,9 @@ running world's mission, and `scripts/pilot_sitl.sh` is run 5 (`docs/PX4_SITL.md
 Real-time behaviour (phase D): `--gc`, `--switch-interval-us`, `--affinity-reserve` and
 `--shadow-every` set the flying process's interpreter, every flight's record holds the reflex
 period, the garbage collector's pauses and the command gaps they cover, and
-`scripts/timing_sweep.sh` sweeps the settings and the number of simulators on the box.
+`scripts/timing_sweep.sh` sweeps the settings and the number of simulators on the box. The fast
+loop on the GPU (E0): `--device cuda` (strict FP32) and `--precision fp16` say where the models
+run, and `python -m brain_vpa.eval.inference_check` sets CUDA beside the CPU on recorded frames.
 
 ## Evaluation and data collection
 

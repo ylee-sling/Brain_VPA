@@ -56,7 +56,11 @@ expert 50 of 50, the exit not met on timing alone) and phase D (the flying proce
 as a setting: the garbage collector, the switch interval, CPU affinity, the depth shadow's rate;
 records that tell a late tick from a stopped process; validity by outcome, H1 as targets; the
 pose test at 10 degrees on Gazebo; the depth shadow in arrays; a chunk's arrival at its
-publication in real time; the timing sweep; J1-J8).
+publication in real time; the timing sweep; J1-J8). Block D (the L4, 2026-12-22): the expert 379
+of 380 with no collision and every flight timing-invalid, because the full-size fast loop on
+the CPU takes 50-320 ms per decision beside the simulators; E0 runs it on the GPU (the device
+seam the Jetson needs too; `--device`, `--precision`; strict FP32; the governor's `T_age` at
+least `ell_max` on Gazebo; the inference check; J9-J14).
 
 ## Next: from pre-training to Stage S1
 
@@ -80,9 +84,10 @@ publication in real time; the timing sweep; J1-J8).
      (`eval-*-geometric-sustain5`).
    - The clocked cortex arm (A1.clocked) can fall behind when a replan takes longer than its
      period; its M8 test flies a world without a blocker.
-1. **Run 5 on Gazebo frames** (Milestone 14): phase D's timing sweep on the NCP box (block D:
-   the interpreter's settings, `ell_max` from the measured chunk age, the number of simulators
-   that keep the timing), then `scripts/pilot_sitl.sh` with those settings.
+1. **Run 5 on Gazebo frames** (Milestone 14): block E0 on the NCP box (the fast loop on the
+   L4: CUDA against the CPU on recorded Gazebo frames, then CUDA on 1 to 4 simulators with
+   phase D's locked settings; `ell_max` and the number of simulators that hold), then
+   `scripts/pilot_sitl.sh` with those settings.
 2. **Data.** Collect expert and on-policy episodes with `brain-vpa-collect` (M8): iteration 0
    with the expert driving, then DAgger iterations with trained checkpoints; on PX4 SITL in
    Gazebo with `--plant px4_gazebo` (or `brain-vpa-sitl --record` on a running world).
