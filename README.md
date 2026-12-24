@@ -211,9 +211,12 @@ period, the garbage collector's pauses and the command gaps they cover, and
 `scripts/timing_sweep.sh` sweeps the settings and the number of simulators on the box. The fast
 loop on the GPU (E0): `--device cuda` (strict FP32) and `--precision fp16` say where the models
 run, and `python -m brain_vpa.eval.inference_check` sets CUDA beside the CPU on recorded frames.
-Run 5 (phase E) flies one simulator with the models on CUDA in FP32, and its reports say where
+Run 5 (phase E) flew one simulator with the models on CUDA in FP32, and its reports say where
 each flight's models ran. `--shield-points depth` has the shield read the depth camera's
-memory instead of the known map (D3's A/B, `python -m brain_vpa.eval.shield_ab`).
+memory instead of the known map (D3's A/B, `python -m brain_vpa.eval.shield_ab`). Results
+(`docs/DECISIONS.md`, J22-J26): no collision or contact in 2,050 real-time flights; with the
+geometric milestone gate the pilot-scale learner flew 47 and 44 of 50 test worlds (the expert 50
+and 49); the latent gate is not usable yet; the shield on depth met its A/B's rule.
 
 ## Evaluation and data collection
 

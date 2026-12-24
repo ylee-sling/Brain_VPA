@@ -722,6 +722,87 @@ fake simulator found that what the shield reads from depth has to be at the vehi
 | J20 | **The A/B block** (`m14_phaseD3.sh`, once run 5 has completed; about 35 minutes): the expert and the round-1 learner fly run 5's round-1 evaluations with the geometric gate again, on the same test worlds with the same checkpoint, calibration and settings (taken from run 5's `m14_phaseE.env` and its copy of `pilot_sitl.sh`), with `--shield-points depth`. `python -m brain_vpa.eval.shield_ab` pairs each with run 5's evaluation on the known map world by world: success and collision as paired 2x2 tables with McNemar's exact test, contacts and restarts, the true clearance (paired differences, sign test, and the worlds where depth came more than 0.2 m closer), the shield's share of altered ticks, timing validity, and the depth arm's shadow. It refuses a pair that differs in anything but the shield: the policy, the worlds, the stack's overrides, the runtime options, the calibration, where the models ran, the interpreter settings of the flights. Run 5's flights, recorded before the option, read the known map. The reading, agreed on 2026-12-24 before the block flies: the depth memory takes over only if, for both the expert and the learner, depth has no collision or contact in a world where the known map had none, and its success is not significantly lower (McNemar's exact test as the summary prints it: lower means p < 0.05 with more worlds that only the known map flew successfully). The summary prints the numbers; the reading is applied to them. | The plan's D3: collisions and success on paired worlds. Run 5's evaluations are the known arm, so the block flies about 100 flights instead of 200; real-time flights are not repeatable, and McNemar's test counts only the worlds whose outcomes differ, in either direction. The refusal keeps a mismatched replay from passing for the shield's effect. |
 | J21 | **Found for Stage S1: the shield's point memory never forgets** (256 points, first in, first out, Eq. 8's reference shield). A spurious point near the path stays until 256 newer points push it out, which in open terrain can be the whole mission, and the D-bus keeps refusing plans through it. The depth memory forgets after 2 s, the shield's does not. Unchanged here: the A/B measures the shield as specified; a memory that expires is the Stage S1 answer if the A/B shows such stops. | Seen in the dry run's failures (J18): at the end of each the depth memory was empty and the shield still held the lifted ground returns, after 10 s or more without a new one. |
 
+## Run 5 and the depth shield's A/B: results (Milestone 14, exit)
+
+Run 5 (the L4, 2026-12-23 and 24, commit bf94c60, `m14_phaseE.sh`): run 4's protocol on Gazebo
+frames from scratch with J15's settings, in 14 h 38 min. 900 collected flights (100 held out,
+400 per round), 200 wake-calibration flights and 950 evaluation flights (19 evaluations of the
+50 paired test worlds, arm A1.surprise), every flight's models on CUDA in strict FP32. No
+collision, no contact and no simulator restart in any flight. Success of 50 and, for the
+latent and oracle arms, the gate's firings and its false passes (firings beyond 1 m):
+
+| Arm | it0 expert | it0 learner | it1 expert | it1 learner |
+|---|---|---|---|---|
+| Geometric gate (per-flight sustain, Y1) | 50 | 47 | 49 | 44 |
+| Geometric gate, the stack's sustain of 5 | 48 (+0/-2) | 44 (+0/-3) | - | 44 (+2/-2) |
+| Latent gate, `P_down`'s goals | 31; 17, 14 | 27; 17, 17 | 24; 22, 19 | 23; 18, 14 |
+| Combined gate | 35 | 34 | 27 | 28 |
+| Latent gate, oracle goals | 37; 7, 0 | 18; 7, 0 | 43; 17, 2 | 20; 8, 5 |
+
+| Calibration | it0 | it1 |
+|---|---|---|
+| `P_down`'s support scale; fallback rate (certified 5 %) | 16.29; 4.8 % | 16.81; 3.9 % |
+| `theta_0` on `P_down`'s route and the oracle's; held-out flights woken at 2.0 | 2.303, 2.311; 31, 33 of 50 | 2.328, 2.331; 39, 39 of 50 |
+| Per-flight UNCERTAINTY sustain; held-out episodes alarmed at the stack's 5 | 14 decisions; 20 of 100 | 15 decisions; 21 of 100 |
+| `kappa_stale` on both routes (all written); judged packets refused at 0.5, then at `kappa_stale` | 0.818, 0.834; 52 of 114 then 4, 49 of 113 then 4 | 0.777, 0.864; 35 of 100 then 4, 32 of 95 then 3 |
+| `tau` with `P_down`'s goals; arrival power per decision, per segment | 14.5; 0.000, 0.000 | 15.37; 0.000, 0.000 |
+| `tau` with oracle goals; arrival power per decision, per segment | 5.964; 0.017, 0.000 | 7.251; 0.105, 0.093 |
+
+Against run 4 (renderer 2, the mock plant in lockstep, the CPU). The two runs are unpaired, 50
+worlds each, and the imagery, the plant, the runner and the inference changed together with
+phase 0's defaults, so a few worlds either way are noise:
+
+* The geometric gate, matched by sustain (run 4's default was the stack's 5): the round-0
+  learner 45 then 47 with the per-flight sustain and 42 then 44 with 5; the round-1 learner 44
+  then 44, and 45 then 44; the round-0 expert 50 then 50, and 49 then 48 (Fisher's exact test
+  p >= 0.7 for each). Round 1 again does not beat round 0.
+* The per-flight sustain won 7 worlds and lost 2 against the stack's 5 over run 5's three pairs
+  (sign test p = 0.18), after 4 and 1 in run 4.
+* The conformal thresholds landed where run 4's did: `theta_0` 2.30-2.33 (2.31, 2.35), the
+  fallback rate 4.8 and 3.9 % (3.4, 4.2), the sustain 14 and 15 decisions (14, 9).
+* `kappa_stale` is written in all four calibrations (run 4: once, 0.20). The judged packets
+  lie 0.43-0.49 from their snapshot (`D_stale`) at the median and 0.68-0.77 at the 90th
+  percentile, which is why 0.5 would refuse 34-46 % of them; in run 4, in lockstep on the mock
+  plant, the median was 0, so that run is no baseline here. The margin is thin: 0.78-0.86
+  against 0.93 between unrelated held-out worlds at their 5 % quantile (0.86-0.87 at their 1 %).
+
+Timing (J2). 52 of the 950 evaluation flights were timing-invalid (27 in round 0, 25 in round
+1; none in the four oracle arms), all on chunk age above `ell_max` but one on missed decisions,
+and 13 of the 400 round-1 collection flights; the success counts include them. Per evaluation,
+in its median flight: decision compute 15.9-21.0 ms at the 99th percentile (the combined arms
+20.5-21.0, above `T_d`), chunk age 34.7-41.0 ms, camera latency 6.7-8.6 ms; the real-time factor
+0.997-1.000; 0.02-0.48 % of chunks late. The round-0 learner flew 370 of the 400 round-1
+collection flights to the goal (30 timeouts).
+
+D3 (the L4, 2026-12-24, commit 68d7349, `m14_phaseD3.sh`): the expert and the round-1 learner
+on the 50 test worlds with the shield on depth, paired with run 5's round-1 geometric
+evaluations on the known map. No collision, contact or restart in either arm of either policy.
+Success: the expert 49 with depth and 49 with the map (one world each way, McNemar's exact
+p = 1), the learner 40 and 44 (2 only with depth, 6 only with the map, p = 0.289).
+Timing-invalid flights 2 and 2, 1 and 1. True clearance of the median flight: 1.744 and 1.726 m
+(expert), 1.267 and 1.306 m (learner; sign tests p = 0.48). The shield altered the command in
+0.04 and 0.04 % of ticks (expert) and 1.54 and 1.14 % (learner; p = 0.815), reading 30 and 24.5
+points per frame in the median flight. Per mission depth added 0.16 interrupts and 0.16-0.18
+plans for both policies (blocked-path interrupts 0.10 to 0.16 and 0.16 to 0.18).
+
+The read-only check (`m14_check.py`, 2026-12-24: an operator's script kept on the box beside
+its summary, `logs/m14-check/20261224-135527`; it flies nothing). Its arrival probe encodes each
+run's 100 held-out episodes with both rounds' encoders and takes each milestone segment's own
+arrival frame as the goal, which is what `P_down` is trained to propose; `tau` is certified on
+those distances as the wake calibration certifies it (`gate_threshold`), and frames within 0.2 s
+of the goal frame are left out as near copies of it. Tilt is the pitch and roll a multicopter
+needs for its horizontal acceleration, estimated from the recorded poses (the shards hold no
+attitude). On run 4's frames the probe repeats run 4's own (AUROC 0.90 with the round-1 encoder,
+47 of 47 open worlds, near copies included). What it found is in J24-J26.
+
+| # | Decision | Reason |
+|---|---|---|
+| J22 | **From the next run the shield reads the depth memory by default on Gazebo** (approved 2026-12-24; `--shield-points depth`, J18). The known map stays as `known`, and every depth flight keeps the shadow's comparison with it. The defaults in the code change with that run's settings, so that this release is the code that flew run 5 and D3. | D3 met J20's rule for both policies. Recorded with it, because the rule does not measure them: (1) At 50 worlds the test calls a loss only at margins of 6-0, 8-1, 10-2 or wider. At the learner's observed rates its power is about 0.17 (about 0.78 at 200 worlds), so the learner's 4 worlds are neither shown nor excluded, and blocks D and E0 measured repeatability for the expert only. (2) The depth memory sees less than the map. Where an obstacle was within 4 m it held no point in 8.3 % of the expert's frames and 21.6 % of the learner's, and its nearest point lay more than 1 m beyond the map's clearance, or was missing, in 21.6 % and 36.2 % (the camera spans 1.5 rad and the memory keeps 2 s, while sidesteps and back-offs move beside what was seen); the shield's own 256 points do not expire (J21). (3) The learner flew more than 0.2 m closer with depth in 6 worlds, down to 0.541 m. Of the worlds the A/B lists (an outcome changed, or depth 0.2 m closer), the closest was 1000026, 0.452 m with depth and 0.474 m with the map: 0.1 m inside the nominal margin of 0.55 m. No flight of either arm came within a contact's 0.39 m. Five of the learner's six depth-only failures ended 2.9-4.8 m from the goal; in three of the six the depth memory was empty in 59-66 % of the frames with an obstacle near and the shield altered no command, with the same refusals as the map's flight. Their cause is not identified. |
+| J23 | **The geometric gate stays the primary gate on Gazebo frames; the latent, combined and oracle arms stay measurements** (the rule set after run 4: the latent gate earns its place only if arrival power holds on the oracle route and `P_down` comes close to it). | With `P_down`'s goals the gate has no arrival power in either round (run 4: 0.024, 0.000), and what fires is mostly far away: 14-19 of its 17-22 firings were beyond 1 m. Its arrival decisions lie 17.8-18.4 from the goal at the median and those outside the ball 19.0-19.2, so these goals carry almost no place, as in run 4 (17.4-17.8 and 18.4-18.7). With oracle goals the gate fires seldom and mostly rightly (the expert: 7 firings with none false, 17 with 2), so a detour's milestone can wait for its dwell timeout (the round-1 expert 43 against 49, +1/-7, sign test p = 0.07). On oracle goals the learner flew about 20 worlds fewer than the expert (18 and 20 against 37 and 43; Fisher p < 0.001 in each round), while on `P_down`'s goals the two are 1-4 worlds apart: the selector reads goals it was not trained on (F7), run 4's diagnosis with the expert as its control. |
+| J24 | **G11's revisit condition is met; what to change waits for a direct measurement** of the latent's sensitivity to attitude, to position and to a silhouette's sub-pixel move, on the probe camera with run 5's encoders (one simulator, no flight). Until then depth stays point-sampled and the oracle's view level. | Met twice: the oracle's arrival power in round 0 (0.017 against run 4's 0.415), and Stage 1's `hover_dstale` (0.68 and 0.89 against 0.47 and 0.27, at the 99th percentile between frames of nearly one pose; different worlds lie 0.93 apart at their 5 % quantile, and the packets judged in flight 0.43-0.49 from their snapshot at the median). It is not the encoder's place resolution at large: the rest of its validation is as good as run 4's or better (effective rank 174-184 against 147-157, `stretch_ratio` 67-79 against 105-122), and against a segment's own arrival frame it separates arrival from beyond 1 m with an AUROC of 0.93-0.94 (run 4: 0.84-0.89). But close to arrival the Gazebo latent moves with something other than place. Arrival decisions (the pose test) 0.2 s or more before the goal frame pass the certified `tau` in 0.43 and 0.58 of segments (run 4: 0.71 and 0.69): in 19 and 22 of 47 open worlds against 44 and 45, and in the blocked worlds about as often or more (24 and 35 of 52 against 27 and 24 of 53; run 5 has phase 0's pose milestones). Within 0.15 m of the goal frame's position, 10 degrees of its yaw and 2 degrees of its estimated tilt, the latent is 1.2-1.5 `tau` from it at the median (run 4: 0.5). And the oracle's view is far from what the vehicle sees on arrival: 15-17 at the median of the arrival decisions against 24-25 outside the ball (run 4: 6-7 against 24, with its yaw mismatch). Attitude is the first candidate, supported and not proven. The camera is fixed to a body that pitches to brake (4.2 degrees, estimated, at the median of the arrival decisions) and the probe renders level; the share below `tau` falls 3.5-3.6 times from a tilt difference under 2 degrees to one over 4 (run 4, whose images cannot depend on tilt: 1.2-1.4 times; not controlled for distance); the slope at equal distance is +0.05 and +0.12 `tau` per degree against -0.38 and -0.37. But the tilt is an estimate, run 4's slope is not zero (so the estimate carries something of the approach besides tilt, and the two runs' experts and plants differ), round 0's interval includes zero, and the silhouette flips of G11 act on the same frames. Supersampled depth would not answer attitude, nor a tilted oracle view the flips, so neither is built before the measurement tells them apart. |
+| J25 | **`ell_max` is re-set by J14's rule when the next real-time run is set up**: the worst flight's chunk-age 99th percentile over run 5's evaluation flights plus 5 ms, rounded up to 5 ms, with Eq. (36) and Proposition 4 as there. | The invalid flights' chunk age at the 99th percentile was 46.1 ms at their median and 47.1 at their 90th percentile (valid flights: 38.9 and 42.0). Compute, observation age and camera latency are each a little higher in them (AUROC 0.84, 0.82 and 0.79 between invalid and valid flights), the number of plans and of composed goals is not (0.54, 0.52), and they are spread over each evaluation's order. The four oracle arms had none in 200 flights, against 52 in the other arms' 750 (Fisher p < 1e-5), and the lowest compute (15.9-16.9 ms at the 99th percentile; the others 17.9-21.0), which suggests that the route of `P_down`'s goals costs the flying process about 3 ms at the tail. At 50 ms Eq. (36) still tolerates 12 missed decisions and Proposition 4 gives 2.482 m/s at 3.5 m (2.488 at 45 ms); at 55 ms 11 and 2.475. None of the eight longest setpoint gaps overlapped a collection (J9); 18 flights had a gap of 40 ms or more (the longest 84.0 ms, in the one flight invalid on missed decisions), all under the 100 ms command timeout, and no link fell back. |
+| J26 | **Found for the full-scale run: on this much data more steps do not help `P_down` or Stage 2, and round 1 does not beat round 0.** | `P_down`'s best validation step is 1,000 of 20,000 (it validates every 500) in every round of runs 4 and 5; its relative error is 0.82 on Gazebo frames (1.0 proposes the snapshot itself; run 4: 1.03-1.07). Stage 2's best step is 3,000-5,000 (selector accuracy 0.82; run 4: 0.88-0.89), Stage 1's 13,000-20,000. The round-1 learner flew 44 of 50 after round 0's 47 (run 4: 44 after 45). |
+
 ## Not in this release
 
 C++20 reflex tier, trained weights, measured latency, power and memory on a Jetson, Stage S1
@@ -730,5 +811,6 @@ switches do not). The PX4 adapter has flown PX4 v1.17.0 with SIH and in Gazebo (
 on Gazebo's camera frames in generated worlds (G1-G11), and missions in real time (U1-U10;
 block C on the L4) with the timing measurements of phase D (J1-J8) and the fast loop on the
 GPU (E0, J9-J14), run 5's settings from block E0 (J15-J17) and the depth shield's A/B (D3,
-J18-J21); run 5 on those frames and the A/B follow. The `llama.cpp`, TensorRT-LLM and CLIP adapters and the Jetson sysfs
+J18-J21); run 5 trained and flew on those frames at pilot scale and the A/B ran (J22-J26), and
+their weights are not part of the release. The `llama.cpp`, TensorRT-LLM and CLIP adapters and the Jetson sysfs
 sensor are written and tested against doubles, not against real weights or hardware.

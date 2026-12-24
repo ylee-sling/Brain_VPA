@@ -300,6 +300,25 @@ round-1 expert and learner evaluations with the geometric gate again with the sh
 DEPTH_DIR` pairs each with run 5's on the known map, world by world, refusing a pair that
 differs in anything but the shield.
 
+### Results (Milestone 14)
+
+Run 5 and D3 ran on the NCP L4 on 2026-12-23 and 24 (`docs/DECISIONS.md`, "Run 5 and the depth
+shield's A/B: results", J22-J26):
+
+- **Safety.** No collision, contact or simulator restart in run 5's 2,050 flights or in D3's.
+- **The geometric gate.** The expert flew 50 and 49 of 50 test worlds, the learner 47 and 44
+  (rounds 0 and 1), as on the mock plant in run 4. It stays the primary gate (J23).
+- **The latent gate.** No arrival power with `P_down`'s goals, 0.017 and 0.105 per decision
+  with oracle goals. Near arrival the latent moves with something other than place on Gazebo
+  frames; the vehicle's attitude under a body-fixed camera is the first candidate, and a direct
+  measurement on the probe camera comes before any change (J24).
+- **Timing.** 52 of 950 evaluation flights were timing-invalid, most by 1-2 ms of chunk age
+  above the 45 ms of `ell_max`; it is re-set by J14's rule at the next run's setup (J25).
+- **The shield on depth.** D3 met its rule for both policies (expert 49 and 49 of 50, learner
+  40 against 44, McNemar's exact p = 0.289), so from the next run `--shield-points depth` is the
+  default on Gazebo. The depth memory held no point in 8.3 % (expert) and 21.6 % (learner) of
+  the frames with an obstacle within 4 m (J22).
+
 ## Frames
 
 | | Stack | PX4 |
