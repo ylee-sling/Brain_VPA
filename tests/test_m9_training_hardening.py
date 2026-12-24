@@ -735,4 +735,4 @@ def test_training_code_never_reads_a_device_tensor_into_numpy_without_cpu() -> N
     assert host_reads_without_cpu("y = x.detach().cpu().double().numpy()") == []
     assert scan_device_path() == {}
     report, ready = build_report()
-    assert ready and report["checks"]["training code reads device tensors through .cpu()"]
+    assert ready and report["checks"]["the package reads device tensors through .cpu()"]

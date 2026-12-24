@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import math
 import threading
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
@@ -49,6 +50,11 @@ def _upper(index: int) -> int:
     shift, sub = divmod(index - _EXACT, 1 << _SUB_BITS)
     shift += 1
     return ((sub + (1 << _SUB_BITS) + 1) << shift) - 1
+
+
+def _lower(index: int) -> int:
+    """Smallest value of bin ``index``."""
+    return index if index < _EXACT else _upper(index - 1) + 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,6 +95,115 @@ class HistogramSnapshot:
             if seen >= rank:
                 return min(_upper(index), self.max_us)
         return self.max_us
+
+    def since(self, earlier: HistogramSnapshot) -> HistogramSnapshot:
+        """The samples recorded after ``earlier``, an older snapshot of the same histogram (a
+        window of a run, such as one mission of a session).
+
+        Counts and sums are exact. The window's smallest and largest value are the edges of
+        its lowest and highest occupied bins (within one bin of the true values, so its
+        percentiles keep their bin's accuracy), capped by this snapshot's own extremes; with
+        negative or overflowing samples in the window, the run's extremes are used.
+        """
+        if earlier.name != self.name or len(earlier.counts) != len(self.counts):
+            raise ValueError("since() needs an earlier snapshot of the same histogram")
+        counts = tuple(a - b for a, b in zip(self.counts, earlier.counts, strict=True))
+        if self.count < earlier.count or min(counts, default=0) < 0:
+            raise ValueError("since() needs a snapshot taken earlier")
+        count = self.count - earlier.count
+        negative = self.negative - earlier.negative
+        overflow = self.overflow - earlier.overflow
+        occupied = [i for i, n in enumerate(counts) if n]
+        low: int | None = None
+        high: int | None = None
+        if count:
+            if negative or not occupied:
+                low = self.min_us
+            else:
+                low = _lower(occupied[0])
+                if self.min_us is not None:
+                    low = max(low, self.min_us)
+            if overflow or not occupied:
+                high = self.max_us
+            else:
+                high = _upper(occupied[-1])
+                if self.max_us is not None:
+                    high = min(high, self.max_us)
+        return HistogramSnapshot(
+            name=self.name,
+            counts=counts,
+            count=count,
+            negative=negative,
+            overflow=overflow,
+            total_us=self.total_us - earlier.total_us,
+            min_us=low,
+            max_us=high,
+        )
+
+    @classmethod
+    def empty(cls, name: str) -> HistogramSnapshot:
+        """A snapshot of a histogram before its first sample."""
+        return cls(name, (0,) * _BINS, 0, 0, 0, 0, None, None)
+
+    def sparse(self) -> dict[str, Any]:
+        """The counters with only the occupied bins, ``[[bin, count], ...]`` (JSON-ready): what
+        a flight's record keeps so that several flights can be pooled (:meth:`pooled`)."""
+        return {
+            "bins": [[i, n] for i, n in enumerate(self.counts) if n],
+            "count": self.count,
+            "negative": self.negative,
+            "overflow": self.overflow,
+            "total_us": self.total_us,
+            "min_us": self.min_us,
+            "max_us": self.max_us,
+        }
+
+    @classmethod
+    def from_sparse(cls, name: str, data: dict[str, Any]) -> HistogramSnapshot:
+        """The snapshot that :meth:`sparse` wrote."""
+        counts = [0] * _BINS
+        for index, n in data["bins"]:
+            if not 0 <= int(index) < _BINS or int(n) < 0:
+                raise ValueError(f"{name}: bin {index} with count {n} is not a bin of this layout")
+            counts[int(index)] = int(n)
+        snapshot = cls(
+            name=name,
+            counts=tuple(counts),
+            count=int(data["count"]),
+            negative=int(data["negative"]),
+            overflow=int(data["overflow"]),
+            total_us=int(data["total_us"]),
+            min_us=None if data["min_us"] is None else int(data["min_us"]),
+            max_us=None if data["max_us"] is None else int(data["max_us"]),
+        )
+        if sum(counts) + snapshot.negative + snapshot.overflow != snapshot.count:
+            raise ValueError(f"{name}: the bins do not add up to the count")
+        return snapshot
+
+    @classmethod
+    def pooled(cls, name: str, snapshots: Iterable[HistogramSnapshot]) -> HistogramSnapshot:
+        """One snapshot of the samples of several (flights of a sweep's cell): counts and sums
+        add, the extremes are the extremes of the parts, so its percentiles keep their bin's
+        accuracy over the pooled samples."""
+        counts = [0] * _BINS
+        count = negative = overflow = total = 0
+        low: int | None = None
+        high: int | None = None
+        for snap in snapshots:
+            if len(snap.counts) != _BINS:
+                raise ValueError("pooled() needs snapshots of this bin layout")
+            for i, n in enumerate(snap.counts):
+                if n:
+                    counts[i] += n
+            count += snap.count
+            negative += snap.negative
+            overflow += snap.overflow
+            total += snap.total_us
+            if snap.min_us is not None:
+                low = snap.min_us if low is None else min(low, snap.min_us)
+            if snap.max_us is not None:
+                high = snap.max_us if high is None else max(high, snap.max_us)
+        return cls(name, tuple(counts), count, negative, overflow, total, low, high)
 
     def summary(self) -> dict[str, Any]:
         """Count, mean, median, 95th and 99th percentile and maximum [us]."""
@@ -144,13 +259,18 @@ class DurationHistogram:
         self._counts[index] += 1
 
     def snapshot(self) -> HistogramSnapshot:
-        """A copy for readers in any thread (see the module docstring)."""
+        """A copy for readers in any thread (see the module docstring). Its count is that of
+        the counters it copied (bins, negative and overflowing samples), so a snapshot taken
+        while the writer records is consistent in itself: the sample in flight is in all of
+        them or in none (its sum and extremes may already hold it)."""
+        negative, overflow = self.negative, self.overflow
+        counts = tuple(self._counts)
         return HistogramSnapshot(
             name=self.name,
-            counts=tuple(self._counts),
-            count=self.count,
-            negative=self.negative,
-            overflow=self.overflow,
+            counts=counts,
+            count=sum(counts) + negative + overflow,
+            negative=negative,
+            overflow=overflow,
             total_us=self.total_us,
             min_us=self.min_us,
             max_us=self.max_us,

@@ -8,8 +8,8 @@
 * :func:`cross_region_imports` finds imports from one brain region into another. Regions
   exchange contract payloads and are wired together only by composition modules.
 * :func:`host_reads_without_cpu` finds ``.numpy()`` calls on chains that never pass through
-  ``.cpu()``. The training package runs on CUDA, where such a call raises; the runtime is
-  CPU-only by design and is not scanned.
+  ``.cpu()``; on a CUDA tensor such a call raises. Training runs on CUDA, and since Milestone
+  14 (E0) the flying stack can too, so the whole package is scanned.
 """
 
 from __future__ import annotations
@@ -30,8 +30,10 @@ __all__ = [
     "scan_fast_path",
 ]
 
-#: Packages whose tensors may live on a GPU.
-DEVICE_PATH: tuple[str, ...] = ("training",)
+#: Packages whose tensors may live on a GPU: the whole package since Milestone 14 (E0), when
+#: the fast loop, the goal oracles, the support banks and calibration learned to follow their
+#: models' device (``"."`` is the package root).
+DEVICE_PATH: tuple[str, ...] = (".",)
 
 _BANNED_MODULES = frozenset(
     {

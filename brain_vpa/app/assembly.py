@@ -55,7 +55,12 @@ from ..platform.resources import (
     SimulatedPowerThermal,
     ThermalParams,
 )
-from ..runtime.cortex_link import CortexInvocation, CortexService, InlineCortexLink
+from ..runtime.cortex_link import (
+    CortexInvocation,
+    CortexService,
+    InlineCortexLink,
+    ProcessCortexLink,
+)
 from ..runtime.fast_loop import FastLoop, FastLoopPorts
 from ..runtime.governor_loop import GovernorLoop
 from ..runtime.lockstep import LockstepRunner, ThreadedRunner
@@ -113,7 +118,9 @@ class Stack:
     traces: SpscRing[CorticalTrace]
     sleep_pressure: LatestValue[float]
     governor: GovernorLoop | None = None
-    cortex: InlineCortexLink | None = None
+    #: The lockstep cortex (a background party) or a process cortex (its own thread, started
+    #: and stopped by whoever runs the stack: the real-time missions of Milestone 14).
+    cortex: InlineCortexLink | ProcessCortexLink | None = None
     hippocampus: HippocampusWriter | None = None
     background: list[Callable[[int], None]] = field(default_factory=list)
     shield_monitor: MonitorShield | None = None

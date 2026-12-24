@@ -70,6 +70,7 @@ from ..embodiments.rendering import require_renderer
 from ..models import TINY_MODEL, ModelConfig, SubcorticalModels, checkpoint_routing
 from ..numerics import KnnScore
 from ..runtime.fast_loop import FastLoopConfig
+from ..runtime.placement import InferencePlacement, place_models
 from .common import resolve_goal_features, resolve_spec
 from .data import Episode, EpisodeSet, GoalFeatures, dataset_renderer, synthetic_episodes
 from .shards import cached_episodes
@@ -1148,7 +1149,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--delay-log", type=Path, help=".npz with t_us, command, response")
     parser.add_argument("--profile-latency", type=int, default=0, metavar="N")
     parser.add_argument("--embodiment", default="quadrotor_px4_sitl")
-    parser.add_argument("--device", default="cpu", help="torch device of the models")
+    parser.add_argument(
+        "--device",
+        default="cpu",
+        help="torch device of the models (cpu, cuda, cuda:N; CUDA in strict FP32 with TF32 off, "
+        "as the flying tools run them)",
+    )
     parser.add_argument(
         "--cache-dir",
         type=Path,
@@ -1166,7 +1172,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     models = SubcorticalModels(spec, cfg)
     if payload is not None:
         models.load_checkpoint(payload)
-    models.to(torch.device(args.device)).eval()
+    # On CUDA in strict FP32 (TF32 off), as the flying tools run the models (Milestone 14, E0):
+    # the thresholds are set on the numbers the flights compute.
+    place_models(models, InferencePlacement(device=args.device))
     # The renderer of the held-out frames (shard sidecars) must be the checkpoint's: the
     # thresholds and banks below hold only for the frames the models were trained on.
     renderer = models.renderer

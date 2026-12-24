@@ -19,6 +19,9 @@ brain_vpa/
                             mavlink.py (typed codec), frames.py, ports.py, perception.py,
                             supervisor.py, clock.py (PX4's clock on ours, TIMESYNC),
                             fake.py (fake PX4, lockstep loopback)
+    gazebo/                 textures.py, world.py (worlds from scenarios), camera.py (views,
+                            depth to points, voxel memory, simulation clock), wire.py (the
+                            camera bridge's format; standard library only)
   cortex/               L2  planner.py, prompt.py, backends.py, text.py, worker.py
   basal_ganglia/        L2  selector.py, milestone_fsm.py, escalation.py
   association/          L2  callosum.py, projectors.py, composer.py
@@ -35,8 +38,13 @@ brain_vpa/
   config.py             L3  StackConfig and YAML loading
   analysis.py           L3  Corollary 1
   runtime/              L3  reflex_loop.py, fast_loop.py, governor_loop.py, cortex_link.py,
-                            lockstep.py
-  drivers/              L3  mavlink_udp.py (I/O thread of the PX4 link), fake_px4_udp.py
+                            lockstep.py, interpreter.py (a flying process's garbage
+                            collector, switch interval and CPU affinity; the collector's
+                            pauses), placement.py (the device and precision of the
+                            fast-loop models: CPU or CUDA in strict FP32, FP16)
+  drivers/              L3  mavlink_udp.py (I/O thread of the PX4 link), fake_px4_udp.py,
+                            gz_camera.py (I/O thread of Gazebo's camera, depth in shadow),
+                            fake_gz_bridge.py (a fake camera bridge and PX4 in one process)
   training/             L3  vicreg.py, losses.py, data.py, shards.py (memory-mapped episode
                             cache), loader.py (split, step-indexed batches, prefetching
                             loader), common.py (configs, resume, fit loop),
@@ -44,18 +52,30 @@ brain_vpa/
                             train_stage2_flow.py, calibrate.py
   app/                  L4  assembly.py (composition root), calibration.py (one meaning of
                             --calibration), run_brain_vpa.py, run_px4_sitl.py,
-                            consolidate.py, collect_dagger.py, run_eval.py, calibrate_wake.py
+                            consolidate.py, collect_dagger.py, run_eval.py, calibrate_wake.py,
+                            gz_world.py (brain-vpa-gz-world), gazebo_plant.py (--plant
+                            px4_gazebo of the mission tools)
   eval/                 L4  stats.py, scenarios.py, registry.py (Table 6), missions.py,
                             runner.py (paired runner, worker processes), report.py,
                             recorder.py, dagger.py, baselines.py, wake.py (theta_0 of
                             Eq. 27, tau of Lemma 1 and kappa_stale of Eq. 37 from held-out
-                            flights); probe.py and expert.py run inside the brainstem tick
+                            flights), imagery.py (F3's aliasing and sensitivity checks),
+                            realtime.py (missions in real time on PX4 SITL in Gazebo: a
+                            session per simulator, the hold writer, the outcome from the true
+                            pose, timing validity), timing_sweep.py (phase D's and E0's sweep
+                            summary), inference_check.py (the models on each device and
+                            precision beside the CPU in FP32), shield_ab.py (D3's A/B: the
+                            shield on depth against the known map, world by world);
+                            probe.py and expert.py run inside the brainstem tick
   verification/         L4  source_scan.py, suites.py, report.py
 configs/                    quadrotor_px4_sitl.yaml, sitl_px4.yaml, train_stage1.yaml,
                             train_pdown.yaml, train_stage2.yaml, consolidation.yaml,
                             dagger.yaml, eval_ablations.yaml
 scripts/                    run_px4_sitl.py, sitl_sim.sh (one PX4 simulator: Gazebo or SIH),
-                            pilot.sh (the one-day GPU pilot)
+                            gz_bridge.py (Gazebo's camera to a Unix socket; its own process,
+                            under Gazebo's Python), pilot.sh (the one-day GPU pilot),
+                            pilot_sitl.sh (run 5: the pilot on PX4 SITL in Gazebo, one
+                            simulator, the fast loop on CUDA in FP32)
 tests/                      one file per milestone, test_px4_adapter.py
 ```
 
@@ -92,7 +112,11 @@ party.
 | Cortex worker | own process | `cortex/worker.py` | the planner and the text encoder |
 | Consolidation | offline, docked | `hippocampus/swr/daemon.py` | registry versions |
 | Slow thread (threaded runs) | `T_d`, governor every `T_g` | `runtime/lockstep.py` (`ThreadedRunner`) | the governor's outputs above; plant supervisor (`supervisor_fallback`) |
-| PX4 link (I/O thread) | 1 ms poll and every datagram | `drivers/mavlink_udp.py`, `embodiments/px4/link.py` | the MAVLink socket; PX4 telemetry and link status mailboxes; the clock map of PX4's time and the link's timing histograms |
+| PX4 link (I/O thread) | 1 ms poll and every datagram | `drivers/mavlink_udp.py`, `embodiments/px4/link.py` | the MAVLink socket; PX4 telemetry, telemetry history and link status mailboxes; the clock map of PX4's time and the link's timing histograms |
+| Gazebo camera (I/O thread) | every packet of the bridge | `drivers/gz_camera.py` | the camera socket; the frames and depth-points mailboxes of `GazeboPerception`; the simulation clock track; the voxel memory; the `camera.*` histograms |
+| Camera bridge | own process | `scripts/gz_bridge.py` | Gazebo's subscriptions; the socket's send queue |
+| Hold writer (between real-time missions) | `delta_b` | `eval/realtime.py` (`HoldWriter`) | the adapter's command mailbox while no stack runs (it is handed over with `release_writer`) |
+| Mission monitor (real-time missions) | 20 ms | `eval/realtime.py` (`RealtimeSession.fly`) | the mission's outcome from Gazebo's true pose; the hand-over measurements |
 | Operator | main thread | `app/run_px4_sitl.py` | `engage` and the operator's fallback request |
 
 Every cross-tier value travels through a `LatestValue` mailbox or a bounded `SpscRing`; neither
@@ -127,6 +151,20 @@ comes back as the mock's state layout. The link owns the bring-up (prestream, OF
 climb), the fallbacks (hover on stale commands or telemetry, land after longer losses or on
 request) and the hand-over to PX4 when PX4 or the operator takes control. For lockstep runs
 `LoopbackPx4Plant` couples adapter, link and a fake PX4 in virtual time. See `PX4_SITL.md`.
+
+Gazebo's camera (Milestone 14) is a *timed* perception source: `GazeboPerception` holds the
+newest frame and its capture time, which the camera thread derives from Gazebo's clock, and
+`observe()` pairs it with the pose and state of that time from the link's telemetry history,
+while the shield keeps the newest pose. The fast loop decides only on a new frame. The bridge
+is a separate process because Gazebo's Python bindings belong to the system's Python; it and
+the camera thread share `embodiments/gazebo/wire.py`, which therefore imports the standard
+library only. Real-time missions (`eval/realtime.py`) keep one adapter, link and camera thread
+per simulator across missions and build a new stack per mission on them; between two stacks a
+hold writer is the command mailbox's writer, so the link always has a fresh command. The
+process's interpreter settings (`runtime/interpreter.py`) apply from a session's first opening
+to its close: the threads that write commands (reflex, hold writer, MAVLink I/O) start on a
+reserved CPU when one is set, every other thread and child process on the rest, and the garbage
+collector can be frozen after the warm-up and kept off while a stack flies.
 
 ## Buses
 

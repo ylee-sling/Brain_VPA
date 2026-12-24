@@ -131,14 +131,18 @@ class GoalComposer:
                 ]
             )
         else:
-            z_snap = torch.from_numpy(request.z_snap.astype(np.float32))
-            instruction = torch.from_numpy(np.asarray(c_text, dtype=np.float32))
-            goal = torch.from_numpy(self.goal_features(response, request))
+            # P_down runs where its weights are (the CPU unless moved); the result is read back
+            # through .cpu() (Milestone 14, E0).
+            weight = next(self._projector.parameters())
+            device, dtype = weight.device, weight.dtype
+            z_snap = torch.from_numpy(request.z_snap.astype(np.float32)).to(device, dtype)
+            instruction = torch.from_numpy(np.asarray(c_text, dtype=np.float32)).to(device, dtype)
+            goal = torch.from_numpy(self.goal_features(response, request)).to(device, dtype)
             with torch.no_grad():
                 projected = self._projector(
                     instruction[None].expand(m, -1), z_snap[None].expand(m, -1), goal
                 )
-            z_goals = projected.numpy().astype(np.float64)
+            z_goals = projected.float().cpu().numpy().astype(np.float64)
         if self._support is not None and self._oracle is None:
             for index in range(m):
                 if self._support.score(z_goals[index]) > 1.0:

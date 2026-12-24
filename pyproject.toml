@@ -44,6 +44,7 @@ brain-vpa-consolidate = "brain_vpa.app.consolidate:main"
 brain-vpa-sitl = "brain_vpa.app.run_px4_sitl:main"
 brain-vpa-collect = "brain_vpa.app.collect_dagger:main"
 brain-vpa-eval = "brain_vpa.app.run_eval:main"
+brain-vpa-gz-world = "brain_vpa.app.gz_world:main"
 
 [tool.setuptools.packages.find]
 include = ["brain_vpa*"]
@@ -84,3 +85,6 @@ ignore = [
 
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["RUF015"]
+# The camera bridge runs under the system Python of Gazebo's bindings (3.8 and later), where
+# socket.timeout is not yet TimeoutError.
+"scripts/gz_bridge.py" = ["UP041"]

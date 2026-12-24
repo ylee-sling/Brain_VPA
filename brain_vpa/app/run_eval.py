@@ -28,6 +28,13 @@ Missions fly in parallel with ``--workers N`` (spawned processes; ``N x threads`
 the CPUs, ``--threads`` sets the torch threads per worker) and come back in seed order, with
 the episodes one process flies at the same thread count. ``--settle-us T`` turns on the
 stop-then-snapshot at L3 (``ladder.t_settle_us``) for an A/B comparison.
+
+``--plant px4_gazebo`` (Milestone 14) flies the missions in real time against PX4 SITL in
+Gazebo on its camera's frames, one simulator per worker (``brain_vpa.app.gazebo_plant``); the
+report adds each arm's timing-invalid flights and real-time numbers::
+
+    brain-vpa-eval --out runs/eval-gz --tiny --policy expert --gate geometric \\
+        --episodes 50 --plant px4_gazebo --workers 3
 """
 
 from __future__ import annotations
@@ -43,11 +50,13 @@ from typing import Any
 from ..config import StackConfig, from_mapping, load_yaml
 from ..embodiments.rendering import LEGACY_RENDERER, RENDERER_VERSION, RENDERERS
 from ..eval.dagger import BOOTSTRAP_RUNTIME, BOOTSTRAP_STACK
-from ..eval.registry import ARMS, FAMILIES, POSE_YAW_RAD
+from ..eval.registry import ARMS, FAMILIES, GAZEBO_POSE_YAW_RAD, POSE_YAW_RAD
 from ..eval.report import write_report
 from ..eval.runner import EvalConfig, run_paired
 from ..models import TINY_MODEL, ModelConfig
 from .calibration import calibrated_uncertainty_sustain
+from .gazebo_plant import add_plant_arguments, apply_plant_options
+from .realtime_options import add_inference_arguments, inference_placement
 
 __all__ = [
     "GATES",
@@ -90,6 +99,13 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--list", action="store_true", help="print the ablation registry")
     parser.add_argument("--arms", help="comma-separated arm ids (override)")
     parser.add_argument("--episodes", type=int, help="override episodes (paired missions)")
+    parser.add_argument(
+        "--split",
+        choices=("dev", "test"),
+        help="override the seed split: test worlds (the default) or development worlds (checks "
+        "outside the evaluation, such as phase C's expert on PX4 in Gazebo)",
+    )
+    parser.add_argument("--seed-base", type=int, help="override the first seed within the split")
     parser.add_argument("--policy", choices=("learner", "expert"), help="override policy")
     parser.add_argument("--checkpoint", type=Path, help="models.pt for every arm without one")
     parser.add_argument(
@@ -117,6 +133,7 @@ def _parser() -> argparse.ArgumentParser:
     add_uncertainty_sustain_argument(parser)
     add_renderer_argument(parser)
     add_goal_arguments(parser)
+    add_plant_arguments(parser, plants=("mock", "px4_gazebo"))
     return parser
 
 
@@ -148,7 +165,8 @@ def add_goal_arguments(parser: argparse.ArgumentParser) -> None:
         help="yaw tolerance of the pose test (Milestone 14): the waypoint's yaw within DEG of "
         "the vehicle's in the geometric and combined gates' precondition, in tau's arrival set "
         "and in the reports' arrivals (default "
-        f"{math.degrees(POSE_YAW_RAD):g}); 'off' tests position only, as before",
+        f"{math.degrees(POSE_YAW_RAD):g} on the mock, {math.degrees(GAZEBO_POSE_YAW_RAD):g} "
+        "on px4_gazebo); 'off' tests position only, as before",
     )
     parser.add_argument(
         "--goal",
@@ -221,7 +239,8 @@ def uncertainty_sustain(value: str, calibration: Path | None) -> int:
 
 
 def add_parallel_arguments(parser: argparse.ArgumentParser) -> None:
-    """``--workers`` and ``--threads`` (shared by the commands that fly missions)."""
+    """``--workers``, ``--threads``, ``--device`` and ``--precision`` (shared by the commands
+    that fly missions)."""
     parser.add_argument(
         "--workers",
         type=int,
@@ -234,13 +253,17 @@ def add_parallel_arguments(parser: argparse.ArgumentParser) -> None:
         help="torch threads per worker (default: the CPUs divided between the workers); "
         "workers x threads never exceeds the CPUs",
     )
+    add_inference_arguments(parser)
 
 
 def apply_shared_options(cfg: EvalConfig, args: argparse.Namespace) -> EvalConfig:
     """The options that ``brain-vpa-eval`` and ``brain-vpa-calibrate-wake`` share: policy,
     checkpoint, calibration, the bootstrap gate, the stop-then-snapshot, the UNCERTAINTY
-    sustain and the renderer."""
+    sustain, the renderer, the plant and where the models run."""
     changes: dict[str, Any] = {}
+    placement = inference_placement(args, cfg.inference)
+    if placement is not None:
+        changes["inference"] = placement
     if args.policy is not None:
         changes["policy"] = args.policy
     if args.checkpoint is not None:
@@ -283,8 +306,11 @@ def apply_shared_options(cfg: EvalConfig, args: argparse.Namespace) -> EvalConfi
         overrides["fast.sustain"] = uncertainty_sustain(
             args.uncertainty_sustain, None if calibration is None else Path(calibration)
         )
-    if args.renderer is not None:
-        changes["scenario"] = dataclasses.replace(cfg.scenario, renderer=args.renderer)
+    plant = apply_plant_options(args, cfg.plant, cfg.gazebo, cfg.scenario.renderer)
+    renderer = plant.pop("renderer", args.renderer)
+    changes.update(plant)
+    if renderer is not None:
+        changes["scenario"] = dataclasses.replace(cfg.scenario, renderer=renderer)
     return dataclasses.replace(cfg, stack_overrides=overrides, runtime=runtime, **changes)
 
 
@@ -309,6 +335,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         changes["arms"] = tuple(a.strip() for a in args.arms.split(",") if a.strip())
     if args.episodes is not None:
         changes["episodes"] = args.episodes
+    if args.split is not None:
+        changes["split"] = args.split
+    if args.seed_base is not None:
+        changes["seed_base"] = args.seed_base
     cfg = apply_shared_options(dataclasses.replace(cfg, **changes), args)
     stack_cfg = stack_config_from_args(args)
     result = run_paired(cfg, stack_cfg, progress=print, workers=args.workers, threads=args.threads)

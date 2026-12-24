@@ -10,9 +10,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from ..rendering import RENDERER_VERSION, RENDERERS
+from ..rendering import GAZEBO_RENDERER, RECORDED_RENDERERS, RENDERER_VERSION, RENDERERS
 
-__all__ = ["PerceptionConfig", "Px4LinkConfig", "Px4SitlConfig", "SafetyEnvelope"]
+__all__ = ["SHIELD_POINTS", "PerceptionConfig", "Px4LinkConfig", "Px4SitlConfig", "SafetyEnvelope"]
+
+#: What the shield can read on Gazebo (Milestone 14, D3): the known map's points, or the depth
+#: camera's.
+SHIELD_POINTS: tuple[str, ...] = ("known", "depth")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -164,12 +168,18 @@ class PerceptionConfig:
     Attributes:
         source: ``"known_map"`` renders RGB-D views and senses obstacle points from a list of
             cylinders and the PX4 pose (the obstacles must match the simulator world);
-            ``"external"`` takes frames and points that a bridge (Gazebo or ROS 2) publishes.
+            ``"gazebo"`` takes Gazebo's camera frames from the camera bridge (renderer 3) and
+            the obstacle points of the listed cylinders (Milestone 14, D3);
+            ``"external"`` takes frames and points that another bridge publishes.
         obstacles_xy: cylinder centres in the ENU world frame [m].
         obstacle_radius_m, fov_rad, depth_range_m: cylinder radius, camera field of view and
             depth range, as in the mock plant.
         renderer, texture_seed: renderer version and the world's texture seed, as in the mock
-            plant (renderer 1 for checkpoints trained before Milestone 13).
+            plant (renderer 1 for checkpoints trained before Milestone 13); ``"gazebo"`` frames
+            are renderer 3.
+        shield_points: with ``"gazebo"``, what the shield reads: ``"known"`` (the listed
+            cylinders' nearest surface points) or ``"depth"`` (the camera's depth memory, for
+            D3's A/B); the other sources have no choice (``"known"``).
     """
 
     source: str = "known_map"
@@ -179,12 +189,26 @@ class PerceptionConfig:
     depth_range_m: float = 8.0
     renderer: int = RENDERER_VERSION
     texture_seed: int = 0
+    shield_points: str = "known"
 
     def __post_init__(self) -> None:
-        if self.source not in ("known_map", "external"):
-            raise ValueError("perception source must be 'known_map' or 'external'")
-        if self.renderer not in RENDERERS:
-            raise ValueError(f"perception renderer must be one of {RENDERERS}")
+        if self.source not in ("known_map", "gazebo", "external"):
+            raise ValueError("perception source must be 'known_map', 'gazebo' or 'external'")
+        if self.shield_points not in SHIELD_POINTS:
+            raise ValueError(f"shield_points must be one of {SHIELD_POINTS}")
+        if self.shield_points == "depth" and self.source != "gazebo":
+            raise ValueError("the shield reads depth only from Gazebo's camera (source 'gazebo')")
+        if self.source == "gazebo" and self.renderer != GAZEBO_RENDERER:
+            raise ValueError(
+                f"Gazebo's frames are renderer {GAZEBO_RENDERER}; set perception.renderer: "
+                f"{GAZEBO_RENDERER} with source 'gazebo'"
+            )
+        if self.source == "known_map" and self.renderer not in RENDERERS:
+            raise ValueError(
+                f"the known-map perception draws renderers {RENDERERS}, not {self.renderer}"
+            )
+        if self.renderer not in RECORDED_RENDERERS:
+            raise ValueError(f"perception renderer must be one of {RECORDED_RENDERERS}")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

@@ -44,14 +44,19 @@ import numpy.typing as npt
 from ..contracts.packets import InterfaceSpec
 
 __all__ = [
+    "GAZEBO_RENDERER",
     "LEGACY_RENDERER",
+    "RECORDED_RENDERERS",
     "RENDERERS",
     "RENDERER_VERSION",
     "SceneRenderer",
+    "WorldLook",
+    "cylinder_looks",
     "depth_columns",
     "render_views",
     "require_renderer",
     "surface_points",
+    "world_look",
 ]
 
 F64 = npt.NDArray[np.float64]
@@ -62,7 +67,14 @@ I64 = npt.NDArray[np.int64]
 RENDERER_VERSION = 2
 #: The column renderer of Milestones 1-12; checkpoints and calibrations without a record used it.
 LEGACY_RENDERER = 1
+#: The renderers this module draws (the mock plant and the PX4 known-map perception).
 RENDERERS: tuple[int, ...] = (LEGACY_RENDERER, RENDERER_VERSION)
+#: Gazebo's camera in a generated world (Milestone 14, :mod:`brain_vpa.embodiments.gazebo`):
+#: a body-fixed pinhole RGB-D sensor. This module does not draw it; frames, checkpoints,
+#: calibrations and training data record it like the others.
+GAZEBO_RENDERER = 3
+#: Every renderer a checkpoint, a calibration or a shard may record.
+RECORDED_RENDERERS: tuple[int, ...] = (*RENDERERS, GAZEBO_RENDERER)
 
 #: Sub-pixels per pixel along each image axis.
 SUPERSAMPLE = 2
@@ -216,8 +228,9 @@ def _mip_pyramid(tile: F64) -> tuple[F32, ...]:
 
 
 @dataclass(frozen=True, slots=True, eq=False)
-class _WorldLook:
-    """Textures and colours of one texture seed (read-only, shared between renderers)."""
+class WorldLook:
+    """Textures and colours of one texture seed (read-only, shared between renderers, and
+    the source of the Gazebo world's textures, :mod:`brain_vpa.embodiments.gazebo.textures`)."""
 
     ground: tuple[F32, ...]  # mip levels, planar and flat (3, n * n), n = GROUND_TILE >> level
     cylinder: F32  # flat (CYLINDER_TILE[0] * CYLINDER_TILE[1],) luminance pattern in [0, 1]
@@ -254,7 +267,8 @@ _CYLINDER_BASES = np.array(
 
 
 @functools.lru_cache(maxsize=16)
-def _world_look(texture_seed: int) -> _WorldLook:
+def world_look(texture_seed: int) -> WorldLook:
+    """The look of a world: a pure function of its texture seed (cached)."""
     rng = np.random.default_rng([int(texture_seed), 20261219])
     n = GROUND_TILE
     lum = _octaves(rng, (n, n), tuple((c, c) for c in (4, 8, 16, 32, 64, 128, 256)))
@@ -286,7 +300,7 @@ def _world_look(texture_seed: int) -> _WorldLook:
         array.setflags(write=False)
     sun = np.array([math.cos(sun_azimuth), math.sin(sun_azimuth)])
     sun.setflags(write=False)
-    return _WorldLook(
+    return WorldLook(
         ground=_mip_pyramid(tile),
         cylinder=cylinder,
         horizon=horizon,
@@ -298,6 +312,16 @@ def _world_look(texture_seed: int) -> _WorldLook:
         mountain=mountain,
         hue_seed=int(rng.integers(2**31)),
     )
+
+
+def cylinder_looks(look: WorldLook, n: int) -> tuple[F64, F64]:
+    """Base colour ``(n, 3)`` and texture offset ``(n, 2)`` [texels around the axis, along it]
+    of the ``n`` cylinders of a world, in the order of its obstacle list."""
+    hues = np.random.default_rng([look.hue_seed, n])
+    pick = hues.integers(len(_CYLINDER_BASES), size=n)
+    colour: F64 = np.clip(_CYLINDER_BASES[pick] * hues.uniform(0.85, 1.15, size=(n, 3)), 0.0, 1.0)
+    offset: F64 = hues.uniform(0.0, 1.0, size=(n, 2)) * np.array(CYLINDER_TILE)
+    return colour, offset
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -451,6 +475,11 @@ class SceneRenderer:
         renderer: int = RENDERER_VERSION,
         texture_seed: int = 0,
     ) -> None:
+        if renderer == GAZEBO_RENDERER:
+            raise ValueError(
+                f"renderer {GAZEBO_RENDERER} is Gazebo's camera: its frames come from a Gazebo "
+                f"world (perception source 'gazebo'); this renderer draws {RENDERERS}"
+            )
         if renderer not in RENDERERS:
             raise ValueError(f"renderer must be one of {RENDERERS}, got {renderer}")
         if radius_m <= 0.0 or fov_rad <= 0.0 or fov_rad >= math.pi or depth_range_m <= 0.0:
@@ -466,15 +495,8 @@ class SceneRenderer:
             return
         _, height_px, width_px = spec.obs_shape
         self._camera = _camera(height_px, width_px, self._fov)
-        self._look = _world_look(self.texture_seed)
-        # Per cylinder: base colour, texture offset around the axis and along it.
-        n = self._obstacles.shape[0]
-        hues = np.random.default_rng([self._look.hue_seed, n])
-        pick = hues.integers(len(_CYLINDER_BASES), size=n)
-        self._cyl_colour = np.clip(
-            _CYLINDER_BASES[pick] * hues.uniform(0.85, 1.15, size=(n, 3)), 0.0, 1.0
-        )
-        self._cyl_offset = hues.uniform(0.0, 1.0, size=(n, 2)) * np.array(CYLINDER_TILE)
+        self._look = world_look(self.texture_seed)
+        self._cyl_colour, self._cyl_offset = cylinder_looks(self._look, self._obstacles.shape[0])
         cam, look = self._camera, self._look
         g = cam.sky_gradient.astype(np.float64)
         self._sky_base: F32 = np.ascontiguousarray(

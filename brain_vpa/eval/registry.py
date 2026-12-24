@@ -40,6 +40,8 @@ __all__ = [
     "ARMS",
     "ARRIVAL_M",
     "FAMILIES",
+    "GAZEBO_POSE_YAW_RAD",
+    "GOVERNOR_T_AGES",
     "KINDS",
     "POSE_YAW_RAD",
     "Arm",
@@ -49,6 +51,8 @@ __all__ = [
     "arm",
     "arms_of",
     "flatten",
+    "plant_runtime",
+    "pose_yaw_rad",
 ]
 
 T = TypeVar("T")
@@ -64,6 +68,32 @@ T = TypeVar("T")
 #: (``docs/DECISIONS.md``, Y3 and Y6).
 ARRIVAL_M = 0.5
 POSE_YAW_RAD = math.radians(13.0)
+#: The same rule on PX4 SITL in Gazebo (Milestone 14, phase C, block C on the NCP L4): the x500
+#: entered the arrival box within 5.3 degrees at the 95th percentile over 50 development worlds
+#: (seeds 700,000 to 700,049), so the rule gives its floor, 10 degrees. The mock plant keeps 13,
+#: so that run 4's comparisons stay as they were (``docs/DECISIONS.md``, J1).
+GAZEBO_POSE_YAW_RAD = math.radians(10.0)
+
+
+def pose_yaw_rad(plant: str) -> float:
+    """The pose test's yaw tolerance on ``plant`` [rad]: ``GAZEBO_POSE_YAW_RAD`` on
+    ``px4_gazebo``, ``POSE_YAW_RAD`` on the others."""
+    return GAZEBO_POSE_YAW_RAD if plant == "px4_gazebo" else POSE_YAW_RAD
+
+
+#: Where the governor's profiles take their decision age ``T_age`` (:class:`RuntimeOptions`).
+GOVERNOR_T_AGES = ("planning", "ell_max")
+
+
+def plant_runtime(plant: str) -> dict[str, Any]:
+    """The runtime options a configuration defaults per plant (its own ``runtime`` wins): the
+    pose test's yaw tolerance (:func:`pose_yaw_rad`) and, on ``px4_gazebo``, the governor's
+    ``T_age`` at least ``ell_max`` (Milestone 14, E0); the mock keeps the planning profiles."""
+    return {
+        "precondition_yaw_rad": pose_yaw_rad(plant),
+        "governor_t_age": "ell_max" if plant == "px4_gazebo" else "planning",
+    }
+
 
 KINDS = ("runtime", "training", "calibration", "consolidation", "hardware", "missing")
 _RUNNABLE = ("runtime", "training", "calibration")
@@ -86,7 +116,9 @@ class RuntimeOptions:
             the waypoint lies within ``precondition_radius_m`` in the body frame (A5) and, with
             ``precondition_yaw_rad``, its yaw within that of the vehicle's.
         precondition_yaw_rad: yaw tolerance of the precondition and of the reports' arrivals
-            [rad] (Milestone 14, the pose test); ``None`` tests position only, as before.
+            [rad] (Milestone 14, the pose test); ``None`` tests position only, as before. The
+            evaluation and collection configurations default it per plant
+            (:func:`pose_yaw_rad`).
         goal_support: ``"none"`` or ``"retrieval"``: goals outside the latent support are
             replaced by the nearest admissible stored latent (A10).
         admissibility: the D-bus refuses goals outside the latent support (G1, A10).
@@ -94,6 +126,12 @@ class RuntimeOptions:
             ``"oracle"``, the encoded view at each milestone's waypoint pose, rendered by the
             simulator (a diagnostic of the latent gate without the projection's error;
             Milestone 13, mock plant only).
+        governor_t_age: the decision age ``T_age`` the governor's profiles assume in
+            Proposition 4's safe speed: ``"planning"``, the roofline model's (the Orin Nano
+            Super's, 17-42 ms), or ``"ell_max"``, every profile's raised to at least the stack's
+            ``chunk.ell_max_us``, the age the chunks are held to (Milestone 14, E0: real-time
+            flights, where the measured age sets ``ell_max``). The evaluation and collection
+            configurations default it per plant (:func:`plant_runtime`).
     """
 
     cortex: str = "surprise"
@@ -109,10 +147,13 @@ class RuntimeOptions:
     goal_support: str = "none"
     admissibility: bool = False
     goal: str = "projected"
+    governor_t_age: str = "planning"
 
     def __post_init__(self) -> None:
         if self.goal not in ("projected", "oracle"):
             raise ValueError(f"unknown goal source {self.goal!r}")
+        if self.governor_t_age not in GOVERNOR_T_AGES:
+            raise ValueError(f"unknown governor T_age {self.governor_t_age!r}")
         if self.cortex not in ("surprise", "clocked", "fixed"):
             raise ValueError(f"unknown cortex mode {self.cortex!r}")
         if self.governor not in ("allostatic", "reactive", "fixed", "none"):

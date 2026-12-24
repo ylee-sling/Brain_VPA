@@ -23,7 +23,7 @@ import numpy as np
 import numpy.typing as npt
 
 from ..contracts.world import leg_bearing
-from ..embodiments.rendering import RENDERER_VERSION, RENDERERS
+from ..embodiments.rendering import RECORDED_RENDERERS, RENDERER_VERSION
 
 __all__ = ["Scenario", "ScenarioConfig", "episode_seed", "make_scenario", "scenario_seeds"]
 
@@ -52,8 +52,10 @@ class ScenarioConfig:
         altitude_m: flight altitude of the waypoints [m] (must match the plant).
         instruction: the task instruction given to the cortex.
         renderer: how the world looks to the camera: 2, the textured renderer (since
-            Milestone 13; each world's seed is its texture seed), or 1, the column renderer of
-            Milestones 1-12 (for checkpoints trained on its frames).
+            Milestone 13; each world's seed is its texture seed), 1, the column renderer of
+            Milestones 1-12 (for checkpoints trained on its frames), or 3, Gazebo's camera in
+            the world's generated Gazebo world (Milestone 14; only the PX4 Gazebo plant draws
+            it).
     """
 
     goal_distance_m: float = 4.0
@@ -71,8 +73,8 @@ class ScenarioConfig:
     renderer: int = RENDERER_VERSION
 
     def __post_init__(self) -> None:
-        if self.renderer not in RENDERERS:
-            raise ValueError(f"renderer must be one of {RENDERERS}, got {self.renderer}")
+        if self.renderer not in RECORDED_RENDERERS:
+            raise ValueError(f"renderer must be one of {RECORDED_RENDERERS}, got {self.renderer}")
         if self.goal_distance_m <= 0.0 or self.n_waypoints < 1 or self.n_scatter < 0:
             raise ValueError("need a positive goal distance, waypoints >= 1, n_scatter >= 0")
         if not 0.0 <= self.p_blocker <= 1.0:
@@ -114,6 +116,23 @@ class Scenario:
     def goal(self) -> F64:
         """The final waypoint, shape ``(4,)``."""
         return np.asarray(self.waypoints[-1], dtype=np.float64)
+
+    @classmethod
+    def from_json(cls, data: dict[str, Any]) -> Scenario:
+        """The scenario of :meth:`to_json` (a generated Gazebo world keeps it as its mission)."""
+        return cls(
+            seed=int(data["seed"]),
+            obstacles_xy=np.asarray(data["obstacles_xy"], dtype=np.float64).reshape(-1, 2),
+            obstacle_radius_m=float(data["obstacle_radius_m"]),
+            waypoints=tuple(
+                (float(w[0]), float(w[1]), float(w[2]), float(w[3])) for w in data["waypoints"]
+            ),
+            start_xy=(float(data["start_xy"][0]), float(data["start_xy"][1])),
+            start_yaw_rad=float(data["start_yaw_rad"]),
+            blocked=bool(data["blocked"]),
+            instruction=str(data["instruction"]),
+            renderer=int(data["renderer"]),
+        )
 
     def to_json(self) -> dict[str, Any]:
         return {

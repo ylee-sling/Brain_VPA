@@ -58,6 +58,8 @@ class MavlinkUdpDriver:
         connection: ``udpin:HOST:PORT`` or ``udpout:HOST:PORT``.
         clock_us: the stack's monotonic clock [us].
         poll_period_us: longest wait for a datagram before the link is polled [us].
+        on_start: called by the I/O thread before its loop (Milestone 14, phase D: to place the
+            thread on a CPU); an exception there ends the thread like a failed link.
     """
 
     def __init__(
@@ -68,6 +70,7 @@ class MavlinkUdpDriver:
         *,
         poll_period_us: int = 1_000,
         name: str = "px4-mavlink",
+        on_start: Callable[[], None] | None = None,
     ) -> None:
         if poll_period_us <= 0:
             raise ValueError("poll_period_us must be positive")
@@ -75,6 +78,7 @@ class MavlinkUdpDriver:
         self._endpoint = parse_connection(connection)
         self._clock = clock_us
         self._timeout_s = poll_period_us / 1e6
+        self._on_start = on_start
         self._socket: socket.socket | None = None
         self._peer: tuple[str, int] | None = None
         if self._endpoint.mode == "udpout":
@@ -157,6 +161,8 @@ class MavlinkUdpDriver:
         link, clock = self._link, self._clock
         last: int | None = None
         try:
+            if self._on_start is not None:
+                self._on_start()
             while not self._stop.is_set():
                 readable, _, _ = select.select([sock], [], [], self._timeout_s)
                 start = clock()

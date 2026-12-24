@@ -76,6 +76,7 @@ from ..config import StackConfig
 from ..embodiments.rendering import RENDERER_VERSION
 from ..training.calibrate import conformal_minimum
 from .registry import ARRIVAL_M
+from .report import inference_tally
 from .runner import EvalConfig, run_paired
 
 __all__ = [
@@ -633,6 +634,15 @@ def calibrate_wake(
     for e in episodes:
         outcomes[e.outcome] = outcomes.get(e.outcome, 0) + 1
     flat = result.stack[SHADOW_ARM]
+    execution = dict(result.execution)
+    flights = [e for e in episodes if e.plant == "px4_gazebo"]
+    if flights:  # where the flights' models ran (Milestone 14, E0), as in the evaluations
+        execution["flights_inference"] = inference_tally(
+            [
+                ((e.real_time.get("timing") or {}).get("process") or {}).get("inference")
+                for e in flights
+            ]
+        )
     gate = None
     if tau_eps is not None:
         # Segment numbers are per flight: offset them so that no two flights share one.
@@ -674,7 +684,7 @@ def calibrate_wake(
         flights_waking=int((statistics >= theta0).sum()),
         triggers=dict(sorted(triggers.items())),
         outcomes=dict(sorted(outcomes.items())),
-        execution=dict(result.execution),
+        execution=execution,
         warnings=tuple(warnings),
         renderer=cfg.scenario.renderer,
         gate=gate,

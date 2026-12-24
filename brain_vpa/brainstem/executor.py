@@ -138,6 +138,12 @@ class Executor:
         )
         self._probe: ExecutorProbe | None = None
 
+    def release_actuator(self) -> None:
+        """Give the actuator port up once this executor's thread has stopped for good, so that
+        the next stack on the same port (the next mission of a real-time session, Milestone 14)
+        may claim it: one writer at a time (rule A1)."""
+        _CLAIMED_PORTS.discard(self._actuator)
+
     def attach_probe(self, probe: ExecutorProbe) -> None:
         """Attach a collection probe; call before the first tick. One probe per executor."""
         if self._probe is not None:

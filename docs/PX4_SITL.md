@@ -117,7 +117,8 @@ that are settings, not noise (measured on a scripted flight of 54 s at up to 1 m
   falls from 0.15 m to 0.05-0.09 m (here and on the NCP L4 server).
 * Its yaw is 5-6 degrees off in hover, and 0-4 while the vehicle moves, when GPS corrects it
   in part. At the default world's coordinates Gazebo's magnetometer simulates a declination of
-  -2.5 degrees and PX4 corrects for +3.4. A yaw tolerance has to leave room for it.
+  -2.5 degrees and PX4 corrects for +3.4. The x500 of a generated world (below) mounts its
+  magnetometer turned by the difference, and its yaw at rest is within 0.2 degrees.
 
 Bring-up tests of the launcher:
 
@@ -142,8 +143,181 @@ Waypoints and obstacle centres are in the stack's world frame: ENU metres relati
 EKF origin (x east, y north, z up). With `perception.source: known_map` the views and the
 shield's obstacle points are rendered from the cylinders in `perception.obstacles_xy` (or
 `--obstacles "x,y;x,y"`); they must match the simulator world, and PX4's default world has
-none. Camera frames from Gazebo need a bridge that publishes into `ExternalPerception`; that
-bridge is not part of this release.
+none. Gazebo's own camera frames come with a generated world (next section).
+
+### Gazebo's camera in a generated world (Milestone 14, phase B)
+
+`brain-vpa-gz-world` writes the Gazebo world of a scenario: PX4's default world with the
+scenario's cylinders, a textured ground and a skyline (the look of renderer 2 for the same
+seed), the x500 at the scenario's start with Brain-VPA's RGB-D sensor (160 x 128, 1.5 rad, 50 Hz,
+depth to 8 m, fixed to `base_link`) and its compass mount, and a probe camera for oracle views
+(`docs/DECISIONS.md`, G1-G4). `sitl_sim.sh` sees the world's `world.env` and binds PX4 to that
+x500 by name, and starts the camera bridge (`scripts/gz_bridge.py`, run by `GZ_PYTHON`, a Python
+with Gazebo's bindings), which serves the camera, Gazebo's clock and the vehicle's true pose on
+the Unix socket `SIM_DIR/I/camera.sock`. `brain-vpa-sitl --gazebo-world` flies the world on
+those frames (renderer 3): the camera receiver maps each frame's simulation time onto the
+stack's clock, the adapter pairs it with the pose and state of that time, the fast loop decides
+only on a new frame, the shield reads the world's cylinders, and the points from depth run in
+shadow (G5-G10).
+
+```bash
+brain-vpa-gz-world --seed 7 --out ~/brain-vpa-pilot/worlds/7            # --no-cylinders: open
+GZ_PYTHON=/usr/bin/python3 scripts/sitl_sim.sh start -i 0 -w ~/brain-vpa-pilot/worlds/7/world.sdf
+eval "$(scripts/sitl_sim.sh env -i 0)"                                    # GZ_PARTITION, BVGZ_SOCKET
+brain-vpa-sitl --gazebo-world ~/brain-vpa-pilot/worlds/7 --engage --duration 30 --checkpoint ...
+scripts/sitl_sim.sh stop -i 0
+```
+
+The summary's `camera` block counts the frames (published, dropped before the clock, corrupt),
+gives Gazebo's real-time factor, how frames were paired with poses and the decisions missed for
+want of a new frame, and the shadow's comparison of the depth points' clearance with the known
+map's. The timing report adds the frames' latency from capture, the bridge-to-stack transport,
+their period and the conversion. A checkpoint or calibration of another renderer is refused.
+
+### Missions in real time (Milestone 14, phase C)
+
+The mission tools fly PX4 SITL in Gazebo in real time with `--plant px4_gazebo`: each worker
+starts its own simulator (`sitl_sim.sh` instance `--sim-instance + k`, so UDP `14540 + I`),
+keeps it for all its missions, and stops it at the end (`brain_vpa/eval/realtime.py`,
+`docs/DECISIONS.md` U1-U10). Per mission the vehicle is ferried back to the start in an empty
+world by a hold writer that keeps the link fed (no HOVER or LAND between missions), the
+mission's world is swapped in, a new stack is built on the session's link with its own cortex
+worker, and the outcome comes from Gazebo's true pose (a contact is the x500's reach, 0.39 m,
+from a cylinder; a contact restarts the simulator). Every flight carries a timing record and a
+validity verdict (real-time factor, setpoint gap, decision compute, chunk age, missed decisions,
+link fallbacks, the hand-overs), which shard sidecars and reports keep.
+
+```bash
+COMMON=(--plant px4_gazebo --px4 ~/PX4-Autopilot --gz-python /usr/bin/python3 --worlds ~/brain-vpa-pilot/worlds)
+brain-vpa-collect --out data/dagger --episodes 100 --tiny "${COMMON[@]}" --sim-instance 0
+brain-vpa-eval --policy expert --gate geometric --tiny --split dev --seed-base 700000 \
+  --episodes 50 --workers 2 --threads 1 "${COMMON[@]}" --out runs/expert-gazebo
+brain-vpa-calibrate-wake --checkpoint runs/it0/stage2/best.pt --calibration runs/it0/calibration \
+  --flights 50 --workers 2 --threads 1 "${COMMON[@]}"
+```
+
+`--simulator fake` replaces PX4 and Gazebo by the fake PX4 and a fake camera bridge (a dry run
+of the plumbing; its frames are renderer 2's look). On a world started by hand,
+`brain-vpa-sitl --gazebo-world DIR --engage --record OUT` flies that world's mission once and
+writes its DAgger shard. `scripts/pilot_sitl.sh` is run 5: run 4's protocol (`pilot.sh`) with
+every flight on `SIMS` simulators (run 5's settings below).
+
+### Real-time behaviour (Milestone 14, phase D)
+
+A flying process runs its threads under one interpreter lock, and its record says how they
+fared (`docs/DECISIONS.md` J1-J8): the reflex thread's period and skipped ticks (its lateness is
+measured from the newest tick due, so a stall never shows there), the I/O loop's period, the
+depth shadow's time per frame, the garbage collector's pauses, every command gap of two ticks
+or more with the part of it a collection covers, the box's CPU load, the process's CPU and
+memory, where each thread ran, and the bins of the main histograms. The interpreter is a setting
+of the plant, on every tool that flies it:
+
+```bash
+--gc flight                 # default | freeze (freeze the start-up state) | flight (also no automatic collection in flight)
+--switch-interval-us 1000   # the interpreter's switch interval (default 5000)
+--affinity-reserve 1        # the last CPU for the command writers; the simulators (SIM_CPUS) and the rest on the others
+--shadow-every 5            # the depth shadow on every fifth frame; 0: off
+```
+
+A chunk arrives on the X-bus when the fast thread publishes it, so its age includes the
+decision's compute (J7). A flight is timing-invalid when its timing could have changed its
+outcome (the real-time factor, chunk age against `ell_max`, missed decisions against Eq. (36),
+a link fallback, a stale
+hand-over, recorder drops); Hypothesis 1's setpoint gap, decision compute and decision age are
+reported against their targets. `scripts/timing_sweep.sh OUT_DIR` is block D: the expert on 20
+development worlds per cell, one factor at a time, then 1 to 4 simulators (about 1.5 h on the
+L4, resumable; `SIMULATOR=fake TINY=1 EPISODES=2` dry-runs it), and
+`python -m brain_vpa.eval.timing_sweep OUT_DIR` its summary: per cell the outcomes, the
+verdicts, the pooled percentiles, the collector, the CPU load, and `ell_max` re-set from the
+pooled chunk age with Eq. (36)'s tolerance and Proposition 4's speed at that age.
+`scripts/pilot_sitl.sh` passes `REALTIME_ARGS` to every flying tool.
+
+### The fast loop on the GPU (Milestone 14, E0)
+
+Block D showed the full-size fast loop on the CPU taking 50-320 ms per decision at the 99th
+percentile beside the simulators, so every chunk was late (`docs/DECISIONS.md` J9-J14). The
+tools that fly take where the models run:
+
+```bash
+--device cuda       # cpu (default) | cuda | cuda:N: CUDA in strict FP32 (TF32 off, cuDNN deterministic)
+--precision fp16    # fp32 (default) | fp16 (the latent scale stays FP32); run 5 flies fp32
+```
+
+The fast loop moves each decision's inputs to its models' device and reads every result back
+through `.cpu()`; on the CPU in FP32 it computes exactly as before. A flight's record names the
+device and the GPU memory its process held, and any thread found on a reserved CPU besides the
+command writers. `brain-vpa-calibrate --device cuda` runs in the same strict FP32, so that the
+thresholds come from the numbers the flights compute. On Gazebo the governor's profiles assume a
+decision age of at least `ell_max` (Proposition 4's speed; J13).
+
+`python -m brain_vpa.eval.inference_check --data RECORD_DIR` sets CUDA FP32 and FP16 beside the
+CPU in FP32 on recorded frames: latent, gate distance against `tau`, class token (and `o_t` with
+`--calibration`), dispersion against `sigma_crit`, the primitive and its margin, the chunk, and
+each path's time per decision. Block E0 (`m14_phaseE0.sh` on the box) runs it, then
+`SWEEP=e0 scripts/timing_sweep.sh OUT_DIR`: CUDA on 1 to 4 simulators, the recorder and FP16 on
+3, the CPU on 2 and the 3-simulator cell again, each cell with the locked settings
+(`LOCKED="--gc flight --affinity-reserve 1 --shadow-every 1"`) and the GPU's use sampled
+(`E0_DEVICE=cpu` dry-runs it without a GPU). Its summary ends with the reading: the most
+simulators that hold, and `ell_max` kept at 45 ms or re-set.
+
+### Run 5 (Milestone 14, phase E)
+
+Block E0 found one simulator holding on the L4 with the models on CUDA in FP32 (chunk age 39.9
+ms at the 99th percentile in its worst flight, compute 16.4 ms) and two not, so run 5 flies one
+with `ell_max` at 45 ms (`docs/DECISIONS.md` J15-J17). These are `scripts/pilot_sitl.sh`'s
+defaults:
+
+```bash
+SIMS=1                     # simulators flying at once
+FLY_DEVICE=cuda            # --device of every tool that flies (cpu | cuda | cuda:N)
+FLY_PRECISION=fp32         # --precision: strict FP32 (TF32 off)
+REALTIME_ARGS="--gc flight --affinity-reserve 1 --shadow-every 1"
+FLIGHT_THREADS=1           # torch threads per flying process
+MIN_FREE_GB=100            # free disk, counting what a resumed run holds
+COLLECT_CHUNK=50           # flights per collection process: a resume flies again one chunk at most
+```
+
+The smoke flights stop the run unless the models ran on `FLY_DEVICE` in `FLY_PRECISION`, with
+TF32 off on CUDA. Reports (`real_time.inference`), collection manifests and the wake
+calibration's block say where each flight's models ran, and the summary prints it per
+evaluation, collection and calibration. A resumed run stays on the commit it started on
+(`NEW_COMMIT=1` takes the branch's head). On the NCP box `m14_phaseE.sh` starts, resumes and
+stops run 5 in a tmux server of its own, with the first start's settings; about 15 hours.
+
+### The depth shield's A/B (Milestone 14, D3)
+
+```bash
+--shield-points depth   # known (default, run 5's) | depth: the shield reads the depth camera's memory
+```
+
+With `depth` the camera thread hands the shield, after each frame, the depth memory's points
+within 1 m of the vehicle's height: of each 0.1 m column the nearest, the 256 nearest of
+those (`docs/DECISIONS.md` J18-J21). It needs the depth shadow (`--shadow-every` at least 1).
+Flights record what their shield read and the shadow's comparison with the known map, and
+reports tally both per arm. `m14_phaseD3.sh` on the box, once run 5 has completed, flies run 5's
+round-1 expert and learner evaluations with the geometric gate again with the shield on depth
+(about 100 flights, 35 minutes), and `python -m brain_vpa.eval.shield_ab --pair NAME KNOWN_DIR
+DEPTH_DIR` pairs each with run 5's on the known map, world by world, refusing a pair that
+differs in anything but the shield.
+
+### Results (Milestone 14)
+
+Run 5 and D3 ran on the NCP L4 on 2026-12-23 and 24 (`docs/DECISIONS.md`, "Run 5 and the depth
+shield's A/B: results", J22-J26):
+
+- **Safety.** No collision, contact or simulator restart in run 5's 2,050 flights or in D3's.
+- **The geometric gate.** The expert flew 50 and 49 of 50 test worlds, the learner 47 and 44
+  (rounds 0 and 1), as on the mock plant in run 4. It stays the primary gate (J23).
+- **The latent gate.** No arrival power with `P_down`'s goals, 0.017 and 0.105 per decision
+  with oracle goals. Near arrival the latent moves with something other than place on Gazebo
+  frames; the vehicle's attitude under a body-fixed camera is the first candidate, and a direct
+  measurement on the probe camera comes before any change (J24).
+- **Timing.** 52 of 950 evaluation flights were timing-invalid, most by 1-2 ms of chunk age
+  above the 45 ms of `ell_max`; it is re-set by J14's rule at the next run's setup (J25).
+- **The shield on depth.** D3 met its rule for both policies (expert 49 and 49 of 50, learner
+  40 against 44, McNemar's exact p = 0.289), so from the next run `--shield-points depth` is the
+  default on Gazebo. The depth memory held no point in 8.3 % (expert) and 21.6 % (learner) of
+  the frames with an obstacle within 4 m (J22).
 
 ## Frames
 
@@ -229,7 +403,11 @@ line reached 76 ms at its 99th percentile, and the map check went down to -61 ms
   L4 server), and tested against the fake PX4 (virtual time and loopback UDP). The offboard
   descent after a refused land mode and a hard refusal (`DENIED`, `FAILED`) have run on the
   fake only: PX4 gave neither.
-* No camera bridge: `known_map` perception only.
+* Gazebo's camera runs in generated worlds, and the mission tools fly them in real time. Here
+  the cameras rendered in software (real-time factor 0.35-0.42 with one camera, 0.13 during
+  missions), so the timing of the camera path and the missions' outcomes are the NCP L4's to
+  measure (block C: the expert flew 50 of 50). On the L4 one simulator holds the timing with the
+  fast loop on the GPU (block E0); more need the decision launched with less from Python (J17).
 * The SITL launcher runs the mock planner in a worker process; the token budget of an LLM
   planner is not yet forwarded to the worker.
 * The fake PX4 is a protocol and frame model, not a flight model: no thrust, drag, wind or

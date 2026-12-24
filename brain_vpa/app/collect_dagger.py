@@ -14,7 +14,14 @@ Later iterations with a trained checkpoint, the learner drives (``beta = 0``), t
 The shards land next to the earlier ones, so the training set aggregates across iterations.
 Pass the directory to ``brain-vpa-train-stage1`` and ``brain-vpa-train-stage2`` as ``--data``.
 ``--plant px4_loopback`` flies the PX4 adapter and link against the built-in fake PX4
-(lockstep), with the scenario's cylinders as the known map.
+(lockstep), with the scenario's cylinders as the known map. ``--plant px4_gazebo`` (Milestone
+14) flies PX4 SITL in Gazebo in real time on its camera's frames (renderer 3), on simulator
+instance ``--sim-instance`` (``scripts/sitl_sim.sh``, started and stopped here); each shard's
+sidecar adds the flight's timing record (``real_time``). Parallel collections use one instance
+each::
+
+    brain-vpa-collect --out data/dagger --episodes 50 --tag it0-0 --plant px4_gazebo \\
+        --sim-instance 0 --tiny
 """
 
 from __future__ import annotations
@@ -28,7 +35,11 @@ from typing import Any
 
 from ..config import StackConfig, from_mapping, load_yaml
 from ..eval.dagger import BOOTSTRAP_RUNTIME, BOOTSTRAP_STACK, DaggerConfig, collect
+from ..eval.realtime import PLANTS
 from ..models import TINY_MODEL, ModelConfig
+from ..threads import configure_process
+from .gazebo_plant import add_plant_arguments, apply_plant_options
+from .realtime_options import add_inference_arguments, inference_placement
 from .run_eval import add_renderer_argument
 
 __all__ = ["load_dagger_config", "main"]
@@ -51,7 +62,6 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--tag", help="override tag (name of the iteration)")
     parser.add_argument("--split", choices=("dev", "test"), help="override the seed split")
     parser.add_argument("--seed-base", type=int, help="override the first scenario seed")
-    parser.add_argument("--plant", choices=("mock", "px4_loopback"), help="override plant")
     parser.add_argument("--checkpoint", type=Path, help="fast-loop models.pt")
     parser.add_argument(
         "--calibration",
@@ -60,7 +70,15 @@ def _parser() -> argparse.ArgumentParser:
         "brain-vpa-run",
     )
     parser.add_argument("--tiny", action="store_true", help="tiny random models (smoke runs)")
+    parser.add_argument(
+        "--threads",
+        type=int,
+        help="torch threads of this process, with one BLAS thread (default: torch's own, which "
+        "follows OMP_NUM_THREADS)",
+    )
+    add_inference_arguments(parser)
     add_renderer_argument(parser)
+    add_plant_arguments(parser, plants=PLANTS)
     parser.add_argument(
         "--bootstrap",
         action=argparse.BooleanOptionalAction,
@@ -72,9 +90,13 @@ def _parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
+    if args.threads is not None:
+        if args.threads < 1:
+            raise SystemExit("--threads must be at least 1")
+        configure_process(args.threads)
     cfg = load_dagger_config(args.config)
     changes: dict[str, Any] = {}
-    for name in ("episodes", "tag", "split", "plant"):
+    for name in ("episodes", "tag", "split"):
         if getattr(args, name) is not None:
             changes[name] = getattr(args, name)
     if args.seed_base is not None:
@@ -83,8 +105,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         changes["mixing"] = dataclasses.replace(cfg.mixing, beta=args.beta)
     if args.calibration is not None:
         changes["calibration"] = str(args.calibration)
-    if args.renderer is not None:
-        changes["scenario"] = dataclasses.replace(cfg.scenario, renderer=args.renderer)
+    placement = inference_placement(args, cfg.inference)
+    if placement is not None:
+        changes["inference"] = placement
+    plant = apply_plant_options(args, cfg.plant, cfg.gazebo, cfg.scenario.renderer)
+    renderer = plant.pop("renderer", args.renderer)
+    changes.update(plant)
+    if renderer is not None:
+        changes["scenario"] = dataclasses.replace(cfg.scenario, renderer=renderer)
     if args.bootstrap is True:
         changes["stack_overrides"] = {**cfg.stack_overrides, **BOOTSTRAP_STACK}
         changes["runtime"] = {**cfg.runtime, **BOOTSTRAP_RUNTIME}

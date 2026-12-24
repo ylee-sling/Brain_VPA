@@ -94,7 +94,7 @@ from .mavlink import (
     SysStatus,
     Timesync,
 )
-from .ports import Fallback, LinkPorts, LinkState, LinkStatus, Px4Telemetry
+from .ports import HISTORY_SAMPLES, Fallback, LinkPorts, LinkState, LinkStatus, Px4Telemetry
 
 __all__ = ["Px4Link", "Setpoint", "apply_envelope"]
 
@@ -223,6 +223,7 @@ class Px4Link:
         self._odometry_rx_us: int | None = None
         self._attitude: tuple[AttitudeQuaternion, int] | None = None
         self._telemetry: Px4Telemetry | None = None
+        self._history: deque[Px4Telemetry] = deque(maxlen=HISTORY_SAMPLES)
         self._requests: dict[Command, _Request] = {}
         self._interval_done = cfg.link.odometry_interval_us == 0
         self.interval_outcome = "not requested" if self._interval_done else "pending"
@@ -267,6 +268,15 @@ class Px4Link:
         self._odometry_missing_before = 0
         #: Time between two setpoints sent to PX4: what PX4 sees of the command stream.
         self.setpoint_gap = DurationHistogram("link.setpoint_gap_us")
+        #: Time between two new runtime commands forwarded in ACTIVE (Milestone 14, phase C): the
+        #: gaps a stalled writer, or a hand-over between writers, leaves in what PX4 is sent.
+        self.command_gap = DurationHistogram("link.command_gap_us")
+        self._last_command_us: int | None = None
+        #: The gaps of at least ``long_gap_us`` as ``(previous command, this command)`` poll
+        #: times [us] (Milestone 14, phase D: when they happened, to set beside the pauses of
+        #: the interpreter); the newest 4096. Written by the I/O thread only.
+        self.long_gap_us = 15_000
+        self.long_gaps: deque[tuple[int, int]] = deque(maxlen=4096)
         # Counters.
         self.setpoints_sent = 0
         self.commands_forwarded = 0
@@ -318,12 +328,15 @@ class Px4Link:
             self.clock.excess,
             self.timesync.rtt,
             self.setpoint_gap,
+            self.command_gap,
         )
         return {h.name: h.snapshot() for h in histograms}
 
     def release_writers(self) -> None:
-        """Hand the telemetry and status mailboxes to the thread that runs the link next."""
+        """Hand the telemetry, history and status mailboxes to the thread that runs the link
+        next."""
         self._ports.telemetry.release_writer()
+        self._ports.history.release_writer()
         self._ports.status.release_writer()
 
     def receive(self, data: bytes, now_us: int) -> None:
@@ -577,6 +590,8 @@ class Px4Link:
             px4_time_us=int(px4_time_us),
         )
         self._telemetry = sample
+        self._history.append(sample)
+        self._ports.history.publish(tuple(self._history))
         self._ports.telemetry.publish(sample)
 
     # -- states --------------------------------------------------------------------------------
@@ -696,6 +711,12 @@ class Px4Link:
             self._forwarded_seq = command.seq
             self.commands_forwarded += 1
             self.envelope_interventions += int(changed)
+            if self._last_command_us is not None:
+                gap = now_us - self._last_command_us
+                self.command_gap.record(gap)
+                if gap >= self.long_gap_us:
+                    self.long_gaps.append((self._last_command_us, now_us))
+            self._last_command_us = now_us
         self._stream(now_us, out, "runtime", target, fresh=fresh)
 
     def _landing(self, now_us: int, out: list[bytes]) -> None:

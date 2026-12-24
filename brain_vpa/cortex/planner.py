@@ -22,6 +22,7 @@ yaw test and ``P_down``'s target agree.
 
 from __future__ import annotations
 
+import dataclasses
 import math
 from collections.abc import Sequence
 from typing import Protocol
@@ -32,7 +33,14 @@ from ..contracts.packets import AllostaticEnvelope, InterruptCause, SymbolicPrec
 from ..contracts.rules import Guard, MilestoneSpec, PlanRequest, PlanResponse, RuleDraft
 from ..contracts.world import Pose, leg_bearing
 
-__all__ = ["SIDESTEP", "MockCortex", "PlanError", "Planner"]
+__all__ = [
+    "SIDESTEP",
+    "MockCortex",
+    "PlanError",
+    "Planner",
+    "PreconditionPlanner",
+    "mission_planner",
+]
 
 Waypoint = tuple[float, float, float, float]
 
@@ -266,3 +274,36 @@ class MockCortex:
             rule=rule,
             tokens=base + each * len(milestones),
         )
+
+
+class PreconditionPlanner:
+    """Planner wrapper that attaches a symbolic precondition to every milestone (A5); with the
+    pose test of ``brain_vpa.eval.missions.goal_precondition`` it is the geometric gate."""
+
+    def __init__(self, inner: Planner, precondition: SymbolicPrecondition) -> None:
+        self._inner = inner
+        self._precondition = precondition
+
+    def plan(self, request: PlanRequest) -> PlanResponse:
+        response = self._inner.plan(request)
+        milestones = tuple(
+            dataclasses.replace(ms, precondition=self._precondition) for ms in response.milestones
+        )
+        return dataclasses.replace(response, milestones=milestones)
+
+
+def mission_planner(
+    waypoints: Sequence[Sequence[float]],
+    *,
+    min_free_range_m: float = 1.0,
+    precondition: SymbolicPrecondition | None = None,
+) -> Planner:
+    """The cortex of one evaluation or collection mission: :class:`MockCortex` over the
+    scenario's waypoints, as the lockstep missions build it, and with ``precondition`` on every
+    milestone when it is given. A process cortex builds it in its worker
+    (``planner_path="brain_vpa.cortex.planner:mission_planner"``), which never imports torch."""
+    planner: Planner = MockCortex(
+        [(float(w[0]), float(w[1]), float(w[2]), float(w[3])) for w in waypoints],
+        min_free_range_m=min_free_range_m,
+    )
+    return planner if precondition is None else PreconditionPlanner(planner, precondition)

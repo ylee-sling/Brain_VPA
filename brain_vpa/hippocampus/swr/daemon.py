@@ -219,7 +219,7 @@ def consolidate(
     threshold = float(np.quantile(forward_surprise(models, routine), cfg.surprise_quantile))
     baselines = routine_baselines(models, routine, n_mc=cfg.n_mc, generator=generator)
     latent_scale = float(models.latent_scale.item())
-    action_scale = models.codec.scale.double().numpy()
+    action_scale = models.codec.scale.double().cpu().numpy()
     windows: dict[int, Window] = {}
     segments: list[Segment] = []
     for episode in drawn:

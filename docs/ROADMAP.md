@@ -39,14 +39,35 @@ Gate labels (P1-P10, L1, C1, V1-V5) follow the paper and its verification script
 | M11 Pilot run 2: DAgger round 1 | `eval/dagger.py`, `training/calibrate.py`, `app/calibration.py`, `diencephalon/thalamus/ood.py`, `contracts/buses.py`, `runtime/fast_loop.py`, `cortex/planner.py`, `training/common.py`, `eval/registry.py` | decisions held for a cortical reply keep the expert's label, and a round-1 retrain on them reaches every goal with alignment above 0.9 (pilot labels, negative control: it stops in mid-course); NOVEL's split-conformal scale bounds false alarms on new in-distribution worlds and fires on shifted latents (leave-one-out scale, control: fires on nearly all), with its `k` and sustain carried to the runtime monitor and the certified level reported; a first plan refused for a blocked sector is replanned around it (control: the mission never starts); sidesteps only where `b_t` blocks the way; K5 off by default and stated by every A7 arm | 8 |
 | M12 Run-time and evaluation reliability | `threads.py`, `numerics.py`, `runtime/fast_loop.py`, `basal_ganglia/escalation.py`, `brainstem/lc_ne.py`, `embodiments/quadrotor.py`, `eval/runner.py`, `eval/recorder.py`, `eval/report.py`, `eval/wake.py`, `training/calibrate.py`, `app/run_eval.py`, `app/calibrate_wake.py`, `scripts/pilot.sh` | k-NN queries on one BLAS thread with bitwise-equal values; workers and threads never oversubscribe the CPUs, and one and two worker processes fly identical episodes; raise origins separate gate wakes from refusal re-raises (control: the wire causes cannot) and hard triggers, with alarm rates per trigger in reports; the calibration reads every held-out episode (control: a cap, reported); split-conformal `theta_0` from flights with the gate recording only, whose statistic decides exactly which flights wake, written to and loaded from the calibration; stop-then-snapshot at rest within its bound (control: in mid-flight without it) with `T_esc` unchanged; the pilot script | 17 |
 | M13 Imagery and goal latents | `embodiments/rendering.py`, `embodiments/quadrotor.py`, `association/projectors.py`, `association/composer.py`, `models.py`, `training/data.py`, `training/loader.py`, `training/shards.py`, `training/train_pdown.py`, `training/train_stage1_jepa.py`, `training/train_stage2_flow.py`, `training/calibrate.py`, `eval/wake.py`, `eval/missions.py`, `eval/runner.py`, `eval/report.py`, `app/run_eval.py`, `app/calibrate_wake.py`, `scripts/pilot.sh` | stop-then-snapshot by default with every wait reported; the per-flight UNCERTAINTY sustain as a split-conformal order statistic, applied only on request; renderer-2 frames that depend on the place alone, move continuously with the pose and are bitwise equal across processes and plants, with renderers recorded and mismatches refused; Eq. (30) on same-episode pairs outside the VICReg batch, with the M3 stretch; the training goal route equals the composer's, milestones planned from an earlier snapshot included (control: the goal slots of `S` point elsewhere); `P_down` on later-milestone triples, only where the milestone was reached, resumed and carried bit-identically into Stage 2 (control: `goal_source: pdown` without one is refused); a split-conformal support scale and the fallback rate in reports (controls: a support that admits nothing and one that admits everything); `tau` per decision (Lemma 1, marginal over calibration sets) and per debounced milestone segment (control: the per-decision `tau` fires falsely in most segments); `kappa_stale` bounds refusals, admits its order statistic, and is not written when it admits unrelated places (controls: well below, forced); the oracle goal is the encoded arrival view | 44 |
+| M14 Gazebo and PX4 SITL in the loop | `embodiments/px4/`, `embodiments/gazebo/`, `drivers/`, `runtime/interpreter.py`, `runtime/placement.py`, `runtime/fast_loop.py`, `amygdala/shield.py`, `eval/realtime.py`, `eval/imagery.py`, `eval/timing_sweep.py`, `eval/inference_check.py`, `eval/shield_ab.py`, `eval/report.py`, `eval/wake.py`, `app/`, `scripts/sitl_sim.sh`, `scripts/gz_bridge.py`, `scripts/pilot_sitl.sh`, `scripts/timing_sweep.sh` | milestones as poses and the clamped per-flight sustain (control: a waypoint yaw 90 degrees off never passes); arming readiness, PX4's status texts, the clock map and `TIMESYNC` against a fake PX4 (controls: a denied arming fails at once, delayed packets do not move the map); worlds bitwise equal across processes, the wire format with corrupt packets dropped, frames paired with the pose of their capture time (control: the newest pose is off by speed times latency), a decision per new frame, depth points against the known map; missions in real time with hand-overs inside the command timeout (control: without the hold writer the link hovers, then lands) and timing validity per flight (control: an injected stall); the interpreter's settings and the records that tell a late tick from a stopped process; the fast loop on its models' device with every host read through `.cpu()` (controls: CPU noise on a device raises, a planted host read is found), strict FP32, the `T_age` floor; where each flight's models ran; the depth shield's points (height band, one point per column), the shield's memory walk against the walk as it was (control: skipping a repeated observation differs), and the A/B's pairing (control: a mismatched pair is refused) | 131 |
 
-Total: 448 tests (four of them check that the YAML files state the defaults), strict `mypy` on 121 source files, `ruff` clean, readiness report 12/12.
+Total: 579 tests (four of them check that the YAML files state the defaults), strict `mypy` on 140 source files, `ruff` clean, readiness report 12/12.
 
-In progress, M14 Gazebo and PX4 SITL in the loop: phase 0 (milestones as poses, the
-per-flight UNCERTAINTY sustain by default; `docs/DECISIONS.md` Y1-Y6, 14 tests) and phase A
+M14, Gazebo and PX4 SITL in the loop, by phase: phase 0 (milestones as poses, the
+per-flight UNCERTAINTY sustain by default; `docs/DECISIONS.md` Y1-Y6, 14 tests), phase A
 (PX4 bring-up, PX4's clock and run-time timing, flown against PX4 v1.17.0 with SIH and in
-Gazebo, here and on the NCP L4 server; Z1-Z10, 19 tests). With them: 481 tests, strict `mypy`
-on 123 source files.
+Gazebo, here and on the NCP L4 server; Z1-Z10, 19 tests), phase B (worlds generated from
+scenarios, Gazebo's camera through a bridge process, frames paired with the pose of their
+capture time, a decision per new frame, depth points in shadow, renderer 3, the compass
+aligned; G1-G11, 30 tests; on the L4 2026-12-22) and phase C (missions in real time: a session
+per simulator, a hold writer between missions, worlds swapped in, the outcome from Gazebo's
+true pose, timing validity per flight, `--plant px4_gazebo` for the mission tools,
+`brain-vpa-sitl --record`, `scripts/pilot_sitl.sh`; U1-U10; block C on the L4 2026-12-22: the
+expert 50 of 50, the exit not met on timing alone) and phase D (the flying process's interpreter
+as a setting: the garbage collector, the switch interval, CPU affinity, the depth shadow's rate;
+records that tell a late tick from a stopped process; validity by outcome, H1 as targets; the
+pose test at 10 degrees on Gazebo; the depth shadow in arrays; a chunk's arrival at its
+publication in real time; the timing sweep; J1-J8). Block D (the L4, 2026-12-22): the expert 379
+of 380 with no collision and every flight timing-invalid, because the full-size fast loop on
+the CPU takes 50-320 ms per decision beside the simulators; E0 runs it on the GPU (the device
+seam the Jetson needs too; `--device`, `--precision`; strict FP32; the governor's `T_age` at
+least `ell_max` on Gazebo; the inference check; J9-J14), and block E0 set run 5's settings
+(J15-J17). Run 5 (the L4, 2026-12-23 and 24) trained, calibrated and evaluated on Gazebo frames
+in real time: no collision or contact in 2,050 flights; with the geometric gate the expert flew
+50 and 49 of 50 test worlds and the learner 47 and 44; the latent gate has no arrival power on
+`P_down`'s goals and little on the oracle's; 5.5 % of evaluation flights were timing-invalid,
+most by 1-2 ms of chunk age. D3's A/B met its rule for both policies, so the shield reads the
+depth memory by default from the next run (J22-J26).
 
 ## Next: from pre-training to Stage S1
 
@@ -70,12 +91,24 @@ on 123 source files.
      (`eval-*-geometric-sustain5`).
    - The clocked cortex arm (A1.clocked) can fall behind when a replan takes longer than its
      period; its M8 test flies a world without a blocker.
-1. **Gazebo camera bridge** (Milestone 14): the same pipeline on rendered sensor frames.
+1. **After run 5** (Milestone 14's results, `docs/DECISIONS.md` J22-J26). Decided: the
+   geometric gate stays primary on Gazebo frames (J23), the shield reads the depth memory by
+   default from the next run (J22), and `ell_max` is re-set by J14's rule at that run's setup
+   (J25). Open, in this order:
+   - *The latent near arrival on Gazebo frames* (J24): a direct measurement on the probe camera
+     of how far the latent moves per degree of pitch and roll, per centimetre, and across a
+     silhouette's sub-pixel move, with run 5's encoders (one simulator, no flight). It tells
+     attitude (a goal view at the arrival attitude, or frames levelled before the encoder) from
+     G11's silhouette flips (supersampled depth).
+   - *`P_down`* (J23, J26): its goals carry almost no place, and its validation is best at
+     step 1,000 of 20,000; the lever is data or the model, not more steps.
+   - *The learner on depth* (J22): its evaluation flown twice on the known map gives the
+     repeatability D3 lacked, and the records of a flight that times out far from the goal
+     should say what held it.
+   - *Round 1 against round 0*: no gain in runs 4 and 5 (J26).
 2. **Data.** Collect expert and on-policy episodes with `brain-vpa-collect` (M8): iteration 0
-   with the expert driving, then DAgger iterations with trained checkpoints. In PX4 SITL this
-   needs the collector attached to the threaded `brain-vpa-sitl` run (the recorder already
-   drains on the slow thread; the launcher has no `--record` option yet) and a world whose
-   obstacles the expert knows.
+   with the expert driving, then DAgger iterations with trained checkpoints; on PX4 SITL in
+   Gazebo with `--plant px4_gazebo` (or `brain-vpa-sitl --record` on a running world).
 3. **Stage 1 and Stage 2 training** with the commands in the README. Validation reports
    representation health on `40 x 64 = 2560 >= 10 d` held-out latents (effective rank,
    per-dimension scale) in `train.jsonl`. Before full-scale runs, smoke-test both stages on
@@ -86,8 +119,9 @@ on 123 source files.
 5. **Calibration** on held-out data of the target domain: conformal `tau`, dispersion
    thresholds, k-NN banks, plant delays, latency profile per power mode.
 6. **PX4 SITL in the loop** (Milestone 14): the adapter has flown PX4 v1.17.0 with SIH and in
-   Gazebo, here and on the NCP L4 server (`docs/PX4_SITL.md`, Z1-Z10); next a Gazebo camera
-   bridge for `perception.source: external`, and a `MissionSuite` on it for the promotion gate.
+   Gazebo, here and on the NCP L4 server (`docs/PX4_SITL.md`, Z1-Z10), on Gazebo's camera
+   (G1-G11), through missions in real time (U1-U10) and through run 5 (J15-J26); next a
+   `MissionSuite` on it for the promotion gate.
 7. **Measurements on the boards**: sustained DRAM bandwidth per power mode, resident memory
    with the quantised planner loaded, decision latency and age, power and junction temperature.
    These replace the planning values in `platform/jetson.py` and `hypothalamus/profiles.py`.

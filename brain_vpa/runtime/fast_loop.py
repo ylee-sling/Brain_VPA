@@ -27,6 +27,11 @@ replan while the subcortex holds waits, for at most that long, until the vehicle
 that the snapshot the cortex plans on is the state its plan will be installed in
 (stop-then-snapshot); the report of the decision that raises it gives the wait and whether it
 ended at the bound.
+
+The loop runs its models where they are (Milestone 14, E0): it reads the device and the
+floating-point type of their parameters once, moves each decision's inputs there and reads every
+result back through ``.cpu()`` (:mod:`brain_vpa.runtime.placement`). Models on the CPU in FP32
+compute exactly as before.
 """
 
 from __future__ import annotations
@@ -35,6 +40,7 @@ import enum
 import math
 import time
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -290,7 +296,9 @@ class FastLoop:
         self._rules = rules
         self._log = log
         self._trace: SpscRing[DecisionTrace] | None = None
-        self._dtype = next(models.parameters()).dtype
+        self._arrival_clock: Callable[[], int] | None = None
+        first = next(models.parameters())
+        self._dtype, self._device = first.dtype, first.device
         self._scale = float(models.latent_scale.item())
         unit = float(np.sqrt(2.0 * spec.d_latent)) * self._scale
         self._tau = (
@@ -312,7 +320,7 @@ class FastLoop:
         self._resume: MilestoneFSM | None = None
         self._forced: tuple[int, ...] | None = None
         self._rule_cause: InterruptCause | None = None
-        self._c_text = torch.zeros(1, spec.d_text, dtype=self._dtype)
+        self._c_text = torch.zeros(1, spec.d_text, dtype=self._dtype, device=self._device)
         self._complete = False
         self._terminal = False
         self._waiting = False
@@ -368,7 +376,20 @@ class FastLoop:
         ``histogram`` (a histogram of the thread that runs :meth:`decide`)."""
         self._buses.x.record_ages(histogram)
 
+    def stamp_arrivals(self, clock_us: Callable[[], int] | None) -> None:
+        """Stamp each chunk's arrival on the X-bus with ``clock_us()`` read as it is published,
+        instead of the decision's time (Milestone 14, phase D). A wall-clock runner needs it: its
+        chunk becomes available to the brainstem when the decision has computed it, which is the
+        switching time ``tau_s`` of Eq. (35)'s cross-fade and the end of the age that ``ell_max``
+        bounds (Eq. 36). A lockstep runner calls :meth:`decide` at the tick its emulated latency
+        ends, so the decision's time is the arrival there (None, the default)."""
+        self._arrival_clock = clock_us
+
     # -- helpers --------------------------------------------------------------------
+    def _tensor(self, array: npt.NDArray[Any]) -> torch.Tensor:
+        """``array`` on the models' device, in their floating-point type."""
+        return torch.from_numpy(array).to(device=self._device, dtype=self._dtype)
+
     def _new_fsm(self, goal: GoalPacket, now_us: int) -> MilestoneFSM:
         return MilestoneFSM(goal, self._tau, n_dw=self._cfg.n_dw, t_start_us=now_us)
 
@@ -376,7 +397,7 @@ class FastLoop:
         idle = self._fsm is None or self._complete
         self._fsm = self._new_fsm(goal, now_us)  # Algorithm 1, line 25: m <- 1
         self._resume, self._forced, self._rule_cause = None, None, None
-        self._c_text = torch.from_numpy(goal.c_text.astype(np.float32)).to(self._dtype)[None]
+        self._c_text = self._tensor(goal.c_text.astype(np.float32))[None]
         self._progress.reset()
         self._complete = False
         self._waiting = False
@@ -487,10 +508,10 @@ class FastLoop:
         settings = ports.settings.read()
         flags = StepFlags.NONE
         with torch.no_grad():
-            z_t, cls_t = self._models.encode(torch.from_numpy(obs.views[None]).to(self._dtype))
-        z16 = z_t[0].float().numpy().astype(spec.latent_dtype)
+            z_t, cls_t = self._models.encode(self._tensor(obs.views[None]))
+        z16 = z_t[0].float().cpu().numpy().astype(spec.latent_dtype)
         z64 = z16.astype(np.float64)
-        ood = self._ood.update(cls_t[0].float().numpy())
+        ood = self._ood.update(cls_t[0].float().cpu().numpy())
         summary = ports.shield_summary.read() or self._empty_summary
         ports.pose.publish(obs.pose)
         ports.latent.publish((obs.t_cap_us, z16))
@@ -586,15 +607,18 @@ class FastLoop:
             goal_feature = None
             if spec.d_goal_feature:
                 feature = self._embodiment.goal_feature(obs.pose, waypoint)
-                goal_feature = torch.from_numpy(feature).to(self._dtype)[None]
+                goal_feature = self._tensor(feature)[None]
             out = self._models.act(
                 z_t,
-                torch.from_numpy(fsm.goal.z_goals[index].astype(np.float32)).to(self._dtype)[None],
+                self._tensor(fsm.goal.z_goals[index].astype(np.float32))[None],
                 self._c_text,
-                torch.from_numpy(state).to(self._dtype)[None],
-                torch.from_numpy(a_bar.astype(np.float32)).to(self._dtype)[None],
-                self._noise.sample(tonic=tonic, gain=gain).to(self._dtype),
-                enabled=enabled,
+                self._tensor(state)[None],
+                self._tensor(a_bar.astype(np.float32))[None],
+                # Drawn on the CPU from its seeded stream, so every device sees the same noise.
+                self._noise.sample(tonic=tonic, gain=gain).to(
+                    device=self._device, dtype=self._dtype
+                ),
+                enabled=enabled.to(self._device),
                 goal_feature=goal_feature,
                 euler_steps=settings.chi.euler_steps,
                 n_active=min(settings.chi.ensemble_heads, spec.n_ensemble),
@@ -602,18 +626,17 @@ class FastLoop:
             )
             u = out.u
             self._sigma_bar = filter_step(self._sigma_bar, out.sigma, cfg.alpha_sigma)
-            chunk = np.clip(np.nan_to_num(out.chunk.double().numpy()), -1.0e4, 1.0e4)
+            chunk = np.clip(np.nan_to_num(out.chunk.double().cpu().numpy()), -1.0e4, 1.0e4)
         self._sigma_hist.append(self._sigma_bar)
-        self._buses.x.publish(
-            ExecutionChunk(
-                t_cap_us=obs.t_cap_us,
-                u=u,
-                actions=chunk.astype(spec.action_dtype),
-                sigma_bar=self._sigma_bar,
-                horizon_knots=spec.horizon_knots,
-            ),
-            now_us,
+        executable = ExecutionChunk(
+            t_cap_us=obs.t_cap_us,
+            u=u,
+            actions=chunk.astype(spec.action_dtype),
+            sigma_bar=self._sigma_bar,
+            horizon_knots=spec.horizon_knots,
         )
+        arrival = now_us if self._arrival_clock is None else max(now_us, self._arrival_clock())
+        self._buses.x.publish(executable, arrival)
 
         # Lines 15-18: surprise, causes, escalation, interrupts.
         self._sigma_run = self._sigma_run + 1 if self._sigma_bar >= cfg.sigma_crit else 0
