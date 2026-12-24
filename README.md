@@ -26,7 +26,7 @@ every equation and bound; the code cites them by number.
 
 ## Status
 
-The repository is **pre-training ready**. Milestones M1-M12 are implemented, typed and tested.
+The repository is **pre-training ready**. Milestones M1-M14 are implemented, typed and tested.
 `brain-vpa-collect` writes DAgger episodes in the training format, and the training commands
 below launch as written on them, resume after an interruption, validate on held-out episodes
 and read data sets larger than host RAM. `brain-vpa-eval` runs the paired ablations of Table 6.
@@ -34,10 +34,10 @@ and read data sets larger than host RAM. `brain-vpa-eval` runs the paired ablati
 | | State |
 |---|---|
 | Code for all eight parts, three buses, training, calibration, consolidation, runtime | complete, no stubs |
-| Tests | 404 passing (`pytest`), strict `mypy`, `ruff` |
-| Trained weights | **none**: nothing has been trained beyond one-step smoke runs on synthetic data |
+| Tests | 579 passing (`pytest`), strict `mypy`, `ruff` |
+| Trained weights | **none in this repository**: five pilot runs trained Stage 1 and Stage 2 at pilot scale on one GPU, runs 4 and 5 also `P_down` (`docs/DECISIONS.md`); their weights are not published |
 | Closed-loop results, latency, power, memory on a Jetson | **not measured**: budget figures below are analytic or planning values |
-| Plant | kinematic mock quadrotor (Stage S0); PX4 SITL adapter (MAVLink offboard), tested against a built-in fake PX4 and flown against PX4 v1.17.0, with its SIH simulator and in Gazebo Harmonic, on Gazebo's camera in generated worlds; the C++ reflex tier is Stage S1 work |
+| Plant | kinematic mock quadrotor (Stage S0); PX4 SITL adapter (MAVLink offboard), tested against a built-in fake PX4 and flown against PX4 v1.17.0, with its SIH simulator and in Gazebo Harmonic, on Gazebo's camera in generated worlds, through pilot run 5 in real time (`docs/DECISIONS.md`, J22-J26); the C++ reflex tier is Stage S1 work |
 | `llama.cpp`, TensorRT-LLM and CLIP adapters, Jetson sysfs sensor | written; exercised against test doubles only, not against real weights or a board |
 
 ## Architecture
@@ -131,7 +131,7 @@ python -m pip install -e ".[px4]"          # optional: PX4 SITL adapter (pymavli
 ## Verification
 
 ```bash
-pytest                                     # 404 tests: gates P1-P10, L1, C1, V1-V5, PX4 adapter, eval and DAgger, training infrastructure, closed loop, smoke runs
+pytest                                     # 579 tests: gates P1-P10, L1, C1, V1-V5, PX4 adapter, eval and DAgger, training infrastructure, closed loop, smoke runs
 mypy                                       # strict typing of brain_vpa/
 ruff check brain_vpa tests && ruff format --check brain_vpa tests
 python -m brain_vpa.verification.report    # parameter counts, traffic, memory plans, source scans, harness checks
@@ -153,6 +153,14 @@ What the tests cover, by milestone:
 | `tests/test_m10_pilot_closed_loop.py` | 13 | Closed loop from collected expert demonstrations (and K2 as a negative control, swap test of H4); routing switches recorded and checked at every load path; dispersion thresholds on the replayed Eq. 5 statistic; non-positive `tau` left out; once-per-episode escalation; Eq. 30 in M3 units; goal alignment |
 | `tests/test_m11_dagger_novel_calibration.py` | 8 | DAgger labels on decisions held for a cortical reply, and a round-1 retrain on them that flies (pilot labels: it stops in mid-course); NOVEL's split-conformal scale on held-out episodes against out-of-distribution latents and the leave-one-out control, and its trigger in the calibration file; a first plan refused by A3 replanned around the obstacle (control: the mission never starts); conditional sidesteps; K5 off by default with every A7 arm explicit |
 | `tests/test_m12_runtime_eval_reliability.py` | 17 | k-NN queries on one BLAS thread with bitwise-equal values; workers and threads never oversubscribe the CPUs; one and two worker processes fly identical episodes; raise origins separate gate wakes from refusal re-raises (control: the wire causes cannot) and hard triggers; alarm rates per trigger in reports; calibration reads every held-out episode (control: a cap, reported); split-conformal `theta_0`, the recording gate and its statistic deciding exactly which flights wake, written and loaded through the calibration; stop-then-snapshot at rest within its bound (control: in mid-flight without it), `T_esc` unchanged; the pilot script |
+| `tests/test_m13_imagery_goal_latents.py`, `tests/test_m13_goal_latents_phase2.py` | 23, 21 | Stop-then-snapshot by default; the per-flight UNCERTAINTY sustain; renderer 2 (place-dependent, continuous, bitwise equal across processes) and renderer records; Eq. 30 on same-episode pairs; `P_down` on the run-time goal route with its split-conformal support scale; `tau` per decision and per segment; `kappa_stale`; the oracle goal |
+| `tests/test_m14_housekeeping.py` | 15 | Milestones as poses (a waypoint yaw 90 degrees off never passes), the clamped per-flight sustain, the yaw tolerance per plant |
+| `tests/test_m14_px4_bringup.py`, `tests/test_m14_sitl_sim.py` | 17, 7 | Arming readiness, PX4's status texts, the clock map and `TIMESYNC`, the timing recorder, a stalled runtime hovering then landing; the simulator script |
+| `tests/test_m14_gazebo_world.py`, `tests/test_m14_gazebo_camera.py` | 13, 14 | Worlds generated from scenarios, the camera's wire format, frames paired with the pose of their capture time, a decision per new frame, depth points in shadow, renderer 3 |
+| `tests/test_m14_missions.py`, `tests/test_m14_timing.py` | 20, 13 | Missions in real time against the fake PX4 and a fake camera bridge (hand-overs, outcomes, recorded shards that train); the interpreter's settings, timing records and validity per flight |
+| `tests/test_m14_inference.py` | 22 | The fast loop on its models' device and type, every host read through `.cpu()`, strict FP32, the governor's `T_age` floor, the inference check, where each flight's models ran |
+| `tests/test_m14_depth_shield.py`, `tests/test_m14_shield_memory.py` | 9, 1 | The shield on the depth memory (height band, one point per column), the A/B's pairing and its refusals, the shield's memory walk against the walk as it was |
+| `tests/test_configs.py` | 4 | The YAML files state the defaults |
 
 The source scan asserts that the reflex and fast paths contain no lock, wait or sleep, that no
 brain region imports another, and that the package (training and, since Milestone 14, the flying stack) reads device tensors only through `.cpu()`. The paper's own script can be run next to the test suite:
