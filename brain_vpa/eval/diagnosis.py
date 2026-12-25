@@ -198,7 +198,10 @@ def flight_diagnosis(
     t0 = int(d.t_us[0])
     t_s = (d.t_us.astype(np.int64) - t0) / 1e6
     distance, yaw_error = _waypoint_errors(d.pose, d.waypoint)
-    has_waypoint = np.isfinite(d.waypoint).all(axis=1)
+    # An array by construction; numpy 2.4's stubs type .all(axis=...) as scalar-or-array.
+    has_waypoint: npt.NDArray[np.bool_] = np.asarray(
+        np.isfinite(d.waypoint).all(axis=1), dtype=np.bool_
+    )
     speed = np.hypot(d.state[:, _VELOCITY][:, 0], d.state[:, _VELOCITY][:, 1]).astype(np.float64)
     box = pose_test(d.pose, d.waypoint, radius_m=ARRIVAL_M, yaw_rad=None)
     posed = pose_test(d.pose, d.waypoint, radius_m=ARRIVAL_M, yaw_rad=yaw_rad)
