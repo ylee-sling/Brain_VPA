@@ -51,6 +51,7 @@ from ..embodiments.rendering import GAZEBO_RENDERER
 from ..models import SubcorticalModels
 from ..runtime.placement import InferencePlacement, place_models
 from ..threads import configure_process, execution_info, plan_parallelism, torch_threads
+from .diagnosis import flight_diagnosis, milestone_segments
 from .expert import ExpertConfig, PrivilegedExpert
 from .missions import (
     MissionConfig,
@@ -268,6 +269,11 @@ class EpisodeMetrics:
     [deg], NaN if the vehicle never entered it: the statistic of ``POSE_YAW_RAD``'s rule (Y3),
     re-measured on PX4 in Gazebo (phase C).
 
+    What held the flight (Milestone 15): ``diagnosis`` is the post-flight record of
+    :func:`~brain_vpa.eval.diagnosis.flight_diagnosis` (where the flight ended, its last
+    seconds, its milestone segments, the D-bus's verdicts and the interrupts), computed from
+    the recording after the flight.
+
     The arrays at the end feed pooled metrics (AUROC, effective rank) and are not exported.
     """
 
@@ -342,6 +348,7 @@ class EpisodeMetrics:
     timing_valid: bool = True
     timing_reasons: tuple[str, ...] = ()
     real_time: dict[str, Any] = field(default_factory=dict)
+    diagnosis: dict[str, Any] = field(default_factory=dict)
 
     def export(self) -> dict[str, Any]:
         """JSON-ready scalars and small mappings (the arrays are left out)."""
@@ -456,18 +463,8 @@ def episode_metrics(
     # at every decision with a milestone; D_stale of every packet the D-bus judged.
     with_goal = np.isfinite(d.goal_distance) & ~np.isnan(d.waypoint).any(axis=1)
     offsets = np.hypot(*(d.pose[with_goal, :2] - d.waypoint[with_goal, :2]).T)
-    # A segment ends where the packet or the gate's milestone changes, or decisions skip. The
-    # report's pointer has already moved at an advance, so the gate's milestone is m - advanced
-    # (the firing decision belongs to the milestone that fired).
-    gate_m = d.m.astype(np.int64) - d.advanced.astype(np.int64)
-    rows = np.flatnonzero(with_goal)
-    fresh = np.ones(rows.shape[0], dtype=np.bool_)
-    fresh[1:] = (
-        (np.diff(rows) != 1)
-        | (d.goal_t_snap_us[rows][1:] != d.goal_t_snap_us[rows][:-1])
-        | (gate_m[rows][1:] != gate_m[rows][:-1])
-    )
-    segments = np.cumsum(fresh) - 1
+    # Milestone segments (the packet's and the gate's milestone; diagnosis.milestone_segments).
+    rows, segments = milestone_segments(d)
     # Milestones as poses (Milestone 14): the pose test, and the position part alone.
     yaw_tolerance = cfg.base_runtime().precondition_yaw_rad
     arrived = pose_test(d.pose[rows], d.waypoint[rows], radius_m=ARRIVAL_M, yaw_rad=yaw_tolerance)
@@ -544,6 +541,16 @@ def episode_metrics(
         for fb in (service.feedback if service is not None else ())
         if fb.d_stale is not None
     ]
+    diagnosis = flight_diagnosis(
+        d,
+        t,
+        goal=scenario.goal,
+        feedback=tuple(service.feedback) if service is not None else (),
+        yaw_rad=yaw_tolerance,
+        n_dw=n_dw,
+        min_free_range_m=stack.cfg.bus.min_free_range_m,
+        n_sectors=stack.spec.n_sectors,
+    )
     return EpisodeMetrics(
         arm=arm_id,
         seed=scenario.seed,
@@ -608,6 +615,7 @@ def episode_metrics(
         goal_entry_yaw_deg=goal_entry_yaw_deg,
         goal_yaw_errors=yaw_errors.astype(np.float64),
         goal_arrived=arrived,
+        diagnosis=diagnosis,
     )
 
 
