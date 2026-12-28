@@ -24,7 +24,7 @@ import torch
 import yaml
 from conftest import rng_for
 
-from brain_vpa.association.projectors import GoalProjector
+from brain_vpa.association.projectors import GoalProjector, on_the_bus
 from brain_vpa.config import from_mapping, load_yaml
 from brain_vpa.contracts import InterfaceSpec
 from brain_vpa.eval import camera_study as cs
@@ -286,6 +286,64 @@ def _layout(root: Path, spec: InterfaceSpec, cfg: PdownConfig, *, carried: bool 
         side = {"plant": "px4_gazebo", "scenario": scenario.to_json()}
         path.with_suffix(".json").write_text(json.dumps(side), encoding="utf-8")
     return run5
+
+
+def test_the_probe_feeds_p_down_on_its_own_device_and_dtype(
+    tmp_path: Path, spec: InterfaceSpec
+) -> None:
+    """``P_down`` travels with the models but is no submodule, so placing the models on a GPU
+    leaves it where it was loaded (on the L4, the CPU). The probe's inputs follow the projector's
+    own device and dtype, as the runtime's goal composer feeds it. A projector in float64 beside
+    float32 models stands in for one on another device here: the probe's goals are its outputs on
+    the same inputs, from either snapshot; fed the models' float32 inputs, as before the fix, it
+    refuses (control)."""
+    cfg = _cfg()
+    run5 = _layout(tmp_path, spec, cfg)
+    episodes = [
+        cs.load_episode(i, p) for i, p in enumerate(sorted((run5 / "data" / "cal").glob("*.npz")))
+    ]
+    sets, _ = cs.build_segments(episodes, None)
+    assert len(sets.goal) >= 1
+    torch.manual_seed(1537)
+    models = SubcorticalModels(spec, cfg.model).eval()
+    projector = GoalProjector(spec.d_text, spec.d_latent, cfg.hidden, d_goal=spec.d_goal_feature)
+    with torch.no_grad():  # off the snapshot it proposes at initialisation
+        for parameter in projector.parameters():
+            parameter.add_(0.1 * torch.randn(parameter.shape))
+    projector = projector.double()
+    latents = {e.index: cs.encode_views(models, e.views()) for e in episodes}
+    c_text: dict[int, np.ndarray] = {}
+    for e in episodes:
+        with np.load(e.path) as z:
+            c_text[e.index] = np.asarray(z["c_text"], dtype=np.float32)
+    features = resolve_goal_features("quadrotor_px4_sitl")
+    for snapshot in ("episode", "segment"):
+        goals = pd._goals(models, projector, episodes, sets, latents, c_text, snapshot)
+        assert sorted(goals) == list(range(len(sets.goal)))
+        for k, (ei, g) in enumerate(sets.goal):
+            e = episodes[ei]
+            rows = np.flatnonzero(sets.segment == k)
+            s0 = 0 if snapshot == "episode" else int(sets.index[rows].min())
+            feature = features(
+                np.asarray(e.pose[s0][None], dtype=np.float32),
+                np.asarray(e.waypoint[g][None], dtype=np.float32),
+            )
+            z_s = on_the_bus(torch.from_numpy(latents[ei][s0][None]), spec)
+            with torch.no_grad():
+                expected = projector(
+                    torch.from_numpy(c_text[ei][None]).double(),
+                    z_s.double(),
+                    torch.from_numpy(np.asarray(feature, dtype=np.float32)).double(),
+                )
+            np.testing.assert_allclose(goals[k], expected[0].numpy(), rtol=1e-12, atol=1e-12)
+            assert np.abs(goals[k] - latents[ei][s0]).max() > 1e-3  # not the snapshot itself
+    ei, g = sets.goal[0]
+    with pytest.raises(RuntimeError):  # the models' float32 inputs, as before the fix
+        projector(
+            torch.from_numpy(c_text[ei][None]),
+            on_the_bus(torch.from_numpy(latents[ei][0][None]), spec),
+            torch.from_numpy(np.zeros((1, spec.d_goal_feature), dtype=np.float32)),
+        )
 
 
 def _config_file(root: Path) -> Path:

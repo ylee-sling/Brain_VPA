@@ -814,10 +814,16 @@ def _goals(
 ) -> dict[int, F64]:
     """``P_down``'s goal per kept segment, from the episode's first frame or the segment's: the
     goal feature the segment's waypoint has at the snapshot pose (the trainer's,
-    :meth:`~brain_vpa.training.data.Episode.later_goals`)."""
+    :meth:`~brain_vpa.training.data.Episode.later_goals`).
+
+    The inputs follow the projector's own device and dtype, as the runtime's goal composer feeds
+    it (:class:`~brain_vpa.association.composer.GoalComposer`): ``P_down`` travels with the models
+    but is no submodule, so placing the models on a GPU leaves it where it was loaded."""
     features = resolve_goal_features("quadrotor_px4_sitl")
     by_index = {e.index: e for e in episodes}
-    device = next(models.parameters()).device
+    weight = next(projector.parameters())
+    device, dtype = weight.device, weight.dtype
+    projector.eval()
     out: dict[int, F64] = {}
     for k, (ei, g) in enumerate(sets.goal):
         e = by_index[ei]
@@ -827,12 +833,13 @@ def _goals(
             np.asarray(e.pose[s][None], dtype=np.float32),
             np.asarray(e.waypoint[g][None], dtype=np.float32),
         )
-        z_s = torch.from_numpy(latents[ei][s][None]).to(device)
-        goal = projector(
-            torch.from_numpy(c_text[ei][None]).to(device),
-            on_the_bus(z_s, models.spec),
-            torch.from_numpy(np.asarray(feature, dtype=np.float32)).to(device),
-        )
+        z_s = on_the_bus(torch.from_numpy(latents[ei][s][None]), models.spec)
+        with torch.no_grad():
+            goal = projector(
+                torch.from_numpy(c_text[ei][None]).to(device, dtype),
+                z_s.to(device, dtype),
+                torch.from_numpy(np.asarray(feature, dtype=np.float32)).to(device, dtype),
+            )
         out[k] = goal[0].double().cpu().numpy()
     return out
 
