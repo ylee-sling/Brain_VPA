@@ -94,7 +94,8 @@ depth memory by default from the next run (J22-J26).
 1. **After run 5** (Milestone 14's results, `docs/DECISIONS.md` J22-J26). Decided: the
    geometric gate stays primary on Gazebo frames (J23), the shield reads the depth memory by
    default from the next run (J22), and `ell_max` is re-set by J14's rule at that run's setup
-   (J25). Open, in this order:
+   (J25): both are the code's defaults since Milestone 15's phase B (60 ms; J33, with the
+   chunk-tail record of D9). Open, in this order:
    - *The latent near arrival on Gazebo frames* (J24): a direct measurement on the probe camera
      of how far the latent moves per degree of pitch and roll, per centimetre, and across a
      silhouette's sub-pixel move, with run 5's encoders (one simulator, no flight). It tells
