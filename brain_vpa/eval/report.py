@@ -847,6 +847,8 @@ def to_markdown(report: dict[str, Any]) -> str:
             f"torch thread(s) on {execution.get('cpus')} CPUs ({execution.get('start_method')}), "
             f"BLAS at 1 thread in k-NN queries, {_num(execution.get('wall_s'), 4)} s.",
         ]
+        for arm_id, note in (execution.get("chunk_tail") or {}).items():
+            lines += ["", f"Chunk tail, {arm_id}: {note}."]
     lines += [
         "",
         "## Paired comparisons (primary family, Holm-corrected)",

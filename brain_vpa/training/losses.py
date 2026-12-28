@@ -19,6 +19,7 @@ import torch
 from torch import Tensor
 
 from ..cerebellum.forward import ensemble_mean
+from ..contracts.clock import tail_start_knot as contract_tail_start
 from ..models import SubcorticalModels
 
 __all__ = [
@@ -219,11 +220,15 @@ def tail_start_knot(fade_us: int, knot_spacing_us: int, ell_max_us: int = 0) -> 
     """First knot of ``T_tail``, the part of a chunk beyond the cross-fade window.
 
     Knot ``j`` lies ``(j + 1) Delta`` after capture and the fade of a chunk of age ``ell`` ends
-    ``ell + w`` after capture, so the tail starts at knot ``floor((ell_max + w) / Delta)``.
+    ``ell + w`` after capture, so the tail starts at knot ``floor((ell_max + w) / Delta)``
+    (:func:`brain_vpa.contracts.clock.tail_start_knot`, which the stack compares a checkpoint's
+    record with).
     """
     if fade_us < 0 or ell_max_us < 0 or knot_spacing_us <= 0:
         raise ValueError("times must be non-negative and the knot spacing positive")
-    return (ell_max_us + fade_us) // knot_spacing_us
+    return contract_tail_start(
+        ell_max_us=ell_max_us, fade_us=fade_us, knot_spacing_us=knot_spacing_us
+    )
 
 
 def _conditioning(

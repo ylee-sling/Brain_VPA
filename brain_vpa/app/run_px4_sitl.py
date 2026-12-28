@@ -355,6 +355,7 @@ def build_sitl_runtime(args: argparse.Namespace) -> SitlRuntime:
     sitl = dataclasses.replace(sitl, link=link_cfg, perception=perception_cfg)
     if perception_cfg.source in ("known_map", "gazebo"):  # an external bridge records none
         inputs.require_renderer(perception_cfg.renderer)
+    inputs.require_chunk_tail()
     spec = cfg.spec()
     device = device_profile(args.device_profile)
     report = models.parameter_report()
@@ -640,6 +641,7 @@ def record_mission(args: argparse.Namespace) -> int:
         dagger = dataclasses.replace(dagger, inference=placement)
     place_models(inputs.models, dagger.inference)
     cfg = apply_overrides(inputs.cfg, dagger.stack_overrides)
+    inputs.require_chunk_tail(cfg)
     spec = cfg.spec()
     camera_json = {k: v for k, v in manifest["scene"]["camera"].items() if k != "focal_px"}
     simulator: Simulator

@@ -57,6 +57,7 @@ from .missions import (
     MissionConfig,
     MissionResult,
     Outcome,
+    check_chunk_tails,
     check_renderers,
     corridor_support,
     fly,
@@ -685,6 +686,9 @@ class _PairedFlights:
             calibration_renderer=None if self.calibration is None else self.calibration.renderer,
             calibration=cfg.calibration,
         )
+        # Every arm's checkpoint must have been held to K3 on its stack's tail (D9); a stricter
+        # tail flies, with a note.
+        self.tail_notes: dict[str, str] = check_chunk_tails(self.configs)
         self.spec: InterfaceSpec = stack_cfg.spec()
         self.text = HashTextEncoder(self.spec.d_text)
         self.base_runtime = cfg.base_runtime()
@@ -904,6 +908,9 @@ def run_paired(
     """
     started = time.perf_counter()
     flights = _PairedFlights(cfg, stack_cfg)
+    if progress is not None:
+        for arm_id, note in flights.tail_notes.items():
+            progress(f"{arm_id}: {note}")
     seeds = scenario_seeds(cfg.episodes, split=cfg.split, base=cfg.seed_base)
     plan = plan_parallelism(workers, threads, tasks=len(seeds))
     episodes: dict[str, list[EpisodeMetrics]] = {item.arm_id: [] for item in flights.arms}
@@ -941,6 +948,8 @@ def run_paired(
     execution = execution_info(plan, start_method=start_method)
     execution["wall_s"] = round(time.perf_counter() - started, 3)
     execution["inference"] = cfg.inference.describe()
+    if flights.tail_notes:
+        execution["chunk_tail"] = dict(flights.tail_notes)
     calibration = flights.calibration
     return EvalResult(
         config=cfg,

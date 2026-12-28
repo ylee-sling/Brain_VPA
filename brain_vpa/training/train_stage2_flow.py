@@ -52,7 +52,7 @@ from torch import Tensor, nn
 
 from ..association.projectors import on_the_bus
 from ..contracts.packets import InterfaceSpec
-from ..models import SubcorticalModels
+from ..models import ChunkTail, SubcorticalModels
 from .common import (
     Stage2Config,
     TrainerCore,
@@ -127,6 +127,9 @@ class Stage2Trainer(TrainerCore):
         self.tail_start = tail_start_knot(cfg.fade_us, spec.knot_spacing_us, cfg.ell_max_us)
         if not 0 <= self.tail_start < spec.horizon_knots:
             raise ValueError("the cross-fade window covers the whole chunk: no tail to penalise")
+        # The checkpoints record the tail L_swap penalises, which a flying stack checks against
+        # its own ell_max (Milestone 15, D9).
+        self.models.chunk_tail = self.trained_tail()
         self.stage1_source = None if stage1 is None else str(stage1)
         self._goal_idx = list(spec.goal_state_idx)
         self.goal_route = False
@@ -277,6 +280,17 @@ class Stage2Trainer(TrainerCore):
 
     def _load_extra_state(self, state: dict[str, Any]) -> None:
         self.stage1_source = state.get("stage1_source")
+        # A continuation trains this configuration's tail, whatever its models carried.
+        self.models.chunk_tail = self.trained_tail()
+
+    def trained_tail(self) -> ChunkTail:
+        """The tail ``L_swap`` penalises under this configuration (the models' record)."""
+        return ChunkTail(
+            ell_max_us=self.cfg.ell_max_us,
+            fade_us=self.cfg.fade_us,
+            knot_spacing_us=self.spec.knot_spacing_us,
+            lambda_swap=self.cfg.lambda_swap,
+        )
 
 
 def main(argv: Sequence[str] | None = None) -> int:

@@ -69,7 +69,7 @@ from ..cortex.text import HashTextEncoder, TextEncoder
 from ..diencephalon.thalamus.ood import OodMonitor
 from ..embodiments.quadrotor import Plant
 from ..embodiments.rendering import GAZEBO_RENDERER
-from ..models import SubcorticalModels
+from ..models import SubcorticalModels, require_chunk_tail
 from ..runtime.placement import InferencePlacement, inference_record, place_models
 from ..training.data import OPTIONAL, REQUIRED, Episode
 from .expert import ExpertConfig, PrimitiveLabelConfig, PrivilegedExpert, label_primitive
@@ -533,6 +533,13 @@ def collect(
         calibration=cfg.calibration,
         models=fast_models,
     )
+    # The learner's solver must have been held to K3 on this stack's tail (Milestone 15, D9);
+    # the expert's untrained weights have none.
+    tail_note = require_chunk_tail(
+        fast_models.chunk_tail, stack_config.chunk.build(spec), source="the collecting models"
+    )
+    if tail_note is not None and progress is not None:
+        progress(tail_note)
     encoder = text if text is not None else HashTextEncoder(spec.d_text)
     options = cfg.runtime_options()
     support = None
@@ -645,6 +652,7 @@ def collect(
                 "outcomes": outcomes,
                 "timing_invalid": timing_invalid,
                 "inference": inference_record(fast_models),
+                "chunk_tail": tail_note,
                 "dagger": to_mapping(cfg),
                 "stack": to_mapping(stack_config),
                 "calibration": None if calibration is None else calibration.summary(),

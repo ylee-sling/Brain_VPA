@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -46,7 +47,7 @@ from ..embodiments.rendering import (
     require_renderer,
 )
 from ..hippocampus.swr.registry import Registry
-from ..models import TINY_MODEL, SubcorticalModels
+from ..models import TINY_MODEL, SubcorticalModels, require_chunk_tail
 from ..platform.jetson import CortexFootprint, device_profile, online_memory_plan
 from ..platform.traffic import GB
 from .assembly import (
@@ -154,6 +155,20 @@ class StackInputs:
         except ValueError as exc:
             raise SystemExit(str(exc)) from None
 
+    def require_chunk_tail(self, cfg: StackConfig | None = None) -> str | None:
+        """Refuse models whose ``L_swap`` tail starts after the stack's (``cfg``, default the
+        inputs' own; Milestone 15, D9); print and return the note of one that starts before."""
+        stack = cfg if cfg is not None else self.cfg
+        try:
+            note = require_chunk_tail(
+                self.models.chunk_tail, stack.chunk.build(stack.spec()), source="the checkpoint"
+            )
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from None
+        if note is not None:
+            print(f"note: {note}", file=sys.stderr, flush=True)
+        return note
+
 
 def load_stack_inputs(args: argparse.Namespace) -> StackInputs:
     """Read ``--config``, ``--calibration``, ``--registry``, ``--checkpoint``, ``--tiny`` and
@@ -207,6 +222,7 @@ def build_runtime(args: argparse.Namespace) -> tuple[Stack, dict[str, Any]]:
         [[float(v) for v in item.split(",")] for item in args.obstacles.split(";") if item]
     ).reshape(-1, 2)
     inputs.require_renderer(args.renderer)
+    inputs.require_chunk_tail()
     plant = MockQuadrotor(
         spec, obstacles, MockQuadConfig(renderer=args.renderer, texture_seed=args.texture_seed)
     )

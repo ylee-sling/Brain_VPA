@@ -57,6 +57,7 @@ __all__ = [
     "chunk_validity_holds",
     "missed_decision_tolerance",
     "period_us_from_hz",
+    "tail_start_knot",
     "us_from_ms",
     "us_to_seconds",
 ]
@@ -495,6 +496,20 @@ def missed_decision_tolerance(
     return slack // period - 1
 
 
+def tail_start_knot(*, ell_max_us: int, fade_us: int, knot_spacing_us: int) -> int:
+    """First knot of ``T_tail``, the part of a chunk beyond the cross-fade window for every age
+    up to ``ell_max`` (``L_swap``, Eq. 33, remedy K3, penalises the tail only).
+
+    Knot ``j`` lies ``(j + 1) Delta`` after capture and the fade of a chunk of age ``ell`` ends
+    ``ell + w`` after capture, so the tail starts at knot ``floor((ell_max + w) / Delta)``, in
+    integer microseconds.
+    """
+    ell_max = as_duration_us(ell_max_us, "ell_max_us", allow_zero=True)
+    fade = as_duration_us(fade_us, "fade_us", allow_zero=True)
+    spacing = as_duration_us(knot_spacing_us, "knot_spacing_us")
+    return (ell_max + fade) // spacing
+
+
 @dataclass(frozen=True, slots=True)
 class ChunkTiming:
     """Timing of time-indexed action chunks on the X-bus (Section 3.4.1).
@@ -535,6 +550,14 @@ class ChunkTiming:
         """Chunk horizon ``H * Delta`` [us]: a chunk captured at ``t`` is defined on
         ``[t, t + H * Delta]``."""
         return self.horizon_knots * self.knot_spacing_us
+
+    @property
+    def tail_start_knot(self) -> int:
+        """First knot of ``T_tail`` for this timing (:func:`tail_start_knot`): every knot from
+        it on lies beyond the cross-fade window for every chunk age up to ``ell_max``."""
+        return tail_start_knot(
+            ell_max_us=self.ell_max_us, fade_us=self.fade_us, knot_spacing_us=self.knot_spacing_us
+        )
 
     def tolerates(self, period_us: int, n_miss: int) -> bool:
         """Eq. (36) for this chunk timing at decision period ``period_us``."""
