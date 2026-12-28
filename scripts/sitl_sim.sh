@@ -15,7 +15,10 @@
 # Gazebo finds the world's models first on its resource path, PX4 binds by name to the x500 the
 # world places (PX4_GZ_MODEL_NAME; -p does not apply), and the camera bridge
 # (scripts/gz_bridge.py, run by GZ_PYTHON, a Python with Gazebo's bindings) serves the camera on
-# the Unix socket SIM_DIR/I/camera.sock.
+# the Unix socket SIM_DIR/I/camera.sock. The bridge runs without the user's site-packages
+# (PYTHONNOUSERSITE=1): Gazebo's bindings are generated for the system's protobuf, and a newer one
+# in ~/.local shadows it ("Descriptors cannot be created directly"). Before Gazebo starts, a world
+# with a camera is refused when GZ_PYTHON cannot import the bindings that way.
 #
 #   scripts/sitl_sim.sh start  [-i I] [-s gz|sih] [-w WORLD.sdf] [-p "x,y,z,r,p,y"] [-a AIRFRAME]
 #   scripts/sitl_sim.sh stop   [-i I]
@@ -151,6 +154,13 @@ start() {
     read_world_env "$world_dir/world.env"
     [ "$pose" = "0,0,0,0,0,0" ] || echo "sitl_sim: $world places the vehicle itself; -p does not apply" >&2
   fi
+  if [ "$camera" = 1 ]; then  # the bridge's Python, as the bridge runs, before anything starts
+    local failed
+    if ! failed=$(PYTHONNOUSERSITE=1 "$GZ_PYTHON" -c 'import gz.transport13, gz.msgs10' 2>&1); then
+      printf '%s\n' "$failed" | tail -n 3 >&2
+      die "GZ_PYTHON ($GZ_PYTHON) cannot import gz.transport13 and gz.msgs10 without the user's site-packages (PYTHONNOUSERSITE=1), as the camera bridge runs"
+    fi
+  fi
   local gps_delay=${PX4_PARAM_EKF2_GPS_DELAY:-0}
   [[ "$gps_delay" =~ ^[0-9]+([.][0-9]+)?$ ]] || die "PX4_PARAM_EKF2_GPS_DELAY must be a number of ms"
   printf 'instance=%s\nsimulator=gz\nworld=%s\nworld_name=%s\npartition=%s\nmavlink_api=udp:%s\npose=%s\nairframe=%s\nekf2_gps_delay_ms=%s\nmodel=%s\ncamera_socket=%s\ncpus=%s\n' \
@@ -168,7 +178,7 @@ start() {
   if [ "$camera" = 1 ]; then  # the camera bridge, before PX4, so that it sees the first frames
     rm -f "$dir/camera.sock"
     tm new-window -t "$session" -n bridge \
-      "bash -c 'export GZ_PARTITION=$partition; echo \$\$ > \"$dir/bridge.pid\"; exec ${pin}\"$GZ_PYTHON\" \"$REPO/scripts/gz_bridge.py\" --world \"$name\" --model \"$model\" --socket \"$dir/camera.sock\"' > \"$dir/bridge.log\" 2>&1"
+      "bash -c 'export GZ_PARTITION=$partition PYTHONNOUSERSITE=1; echo \$\$ > \"$dir/bridge.pid\"; exec ${pin}\"$GZ_PYTHON\" \"$REPO/scripts/gz_bridge.py\" --world \"$name\" --model \"$model\" --socket \"$dir/camera.sock\"' > \"$dir/bridge.log\" 2>&1"
   fi
   # PX4: standalone (it does not start Gazebo), no shell. In a generated world it binds to the
   # world's x500; otherwise it spawns x500 as x500_<instance>.

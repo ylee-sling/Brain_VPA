@@ -167,8 +167,8 @@ if [ "$SIMULATOR" = "script" ]; then
   command -v gz >/dev/null 2>&1 || { echo "gz not found: install Gazebo Harmonic (milestone 14, block A1)"; exit 1; }
   command -v tmux >/dev/null 2>&1 || { echo "tmux not found (sitl_sim.sh runs each simulator in its own tmux server)"; exit 1; }
   gz sim --versions | head -n 1 | sed 's/^/gz sim /'
-  "$GZ_PYTHON" -c 'import gz.transport13, gz.msgs10' \
-    || { echo "$GZ_PYTHON cannot import gz.transport13 and gz.msgs10 (set GZ_PYTHON)"; exit 1; }
+  PYTHONNOUSERSITE=1 "$GZ_PYTHON" -c 'import gz.transport13, gz.msgs10' \
+    || { echo "$GZ_PYTHON cannot import gz.transport13 and gz.msgs10 without the user's site-packages, as the camera bridge runs (set GZ_PYTHON)"; exit 1; }
   if getent group render >/dev/null && [ "$(id -u)" -ne 0 ] && ! grep -qw render <<< "$(id -nG)"; then
     echo "this shell is not in the render group: Gazebo's cameras would not render (log in again: sudo -i -u $(id -un))"
     exit 1
