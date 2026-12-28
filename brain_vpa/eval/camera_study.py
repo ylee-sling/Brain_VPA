@@ -783,6 +783,7 @@ class ProbeSession:
                 obstacles_xy=(),
                 fov_rad=cam.hfov_rad,
                 depth_range_m=cam.depth_far_m,
+                shield_points="known",  # nothing flies: no shadow, no shield
             )
             self._perception = GazeboPerception(self.spec, cfg)
             _, height, width = self.spec.obs_shape

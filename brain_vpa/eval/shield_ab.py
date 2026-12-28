@@ -84,11 +84,27 @@ def _process(flight: dict[str, Any]) -> tuple[Any, ...]:
     return (*(process.get(k) for k in _PROCESS_KEYS), where)
 
 
+def _ell_max(flight: dict[str, Any]) -> Any:
+    return ((flight.get("real_time") or {}).get("timing") or {}).get("ell_max_us")
+
+
+def _one(values: set[Any]) -> Any:
+    """One value, ``"mixed: ..."``, or ``None`` with none."""
+    if len(values) == 1:
+        return next(iter(values))
+    return f"mixed: {sorted(map(str, values))}" if values else None
+
+
 def evaluation_settings(report: dict[str, Any], arm: str = ARM) -> dict[str, Any]:
     """What must agree between the two arms of a pair: the report's own settings and, over its
-    flights, the flying processes' (one value, or ``"mixed: ..."``)."""
+    flights, the flying processes' and the stack's ``ell_max`` (one value, or ``"mixed: ..."``).
+
+    A report records its ``stack_overrides`` but not the stack's defaults, so ``ell_max`` is
+    read from each flight's timing record (Milestone 15): a flight at another default would
+    otherwise pair unnoticed. Flights without a record (the mock plant) give ``None``."""
     calibration = report.get("calibration") or {}
-    processes = {_process(f) for f in _flights(report, arm).values()}
+    flights = _flights(report, arm).values()
+    processes = {_process(f) for f in flights}
     process: Any = None
     if len(processes) == 1:
         process = dict(zip((*_PROCESS_KEYS, "models"), next(iter(processes)), strict=True))
@@ -105,6 +121,7 @@ def evaluation_settings(report: dict[str, Any], arm: str = ARM) -> dict[str, Any
         },
         "inference": (report.get("execution") or {}).get("inference"),
         "process": process,
+        "ell_max_us": _one({_ell_max(f) for f in flights}),
     }
 
 

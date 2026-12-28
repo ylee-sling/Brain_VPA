@@ -220,8 +220,10 @@ period, the garbage collector's pauses and the command gaps they cover, and
 loop on the GPU (E0): `--device cuda` (strict FP32) and `--precision fp16` say where the models
 run, and `python -m brain_vpa.eval.inference_check` sets CUDA beside the CPU on recorded frames.
 Run 5 (phase E) flew one simulator with the models on CUDA in FP32, and its reports say where
-each flight's models ran. `--shield-points depth` has the shield read the depth camera's
-memory instead of the known map (D3's A/B, `python -m brain_vpa.eval.shield_ab`). Results
+each flight's models ran. From Milestone 15 the shield reads the depth camera's memory by
+default on Gazebo (`--shield-points depth`, J22; `known`, run 5's known map, must be said by a
+run without the depth shadow), `ell_max` is 60 ms (J25), and a stack refuses a checkpoint whose
+`L_swap` tail starts after its own (D9; run 5's checkpoints fly, with a note). Results
 (`docs/DECISIONS.md`, J22-J26): no collision or contact in 2,050 real-time flights; with the
 geometric milestone gate the pilot-scale learner flew 47 and 44 of 50 test worlds (the expert 50
 and 49); the latent gate is not usable yet; the shield on depth met its A/B's rule.

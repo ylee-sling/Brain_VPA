@@ -272,7 +272,10 @@ class Stage2Config:
             K5 is an A7 ablation arm, off by default (``0``): Eq. (34) regresses the
             executed command, which on aggregated DAgger data is the collecting policy's
             (docs/DECISIONS.md D5). The arms that keep K5 set ``0.05`` (T5).
-        fade_us, ell_max_us: cross-fade window and largest chunk age, which place ``T_tail``.
+        fade_us, ell_max_us: cross-fade window and largest chunk age, which place ``T_tail``:
+            the stack's (``ChunkConfig``; 60 ms from Milestone 15, J25, so the tail starts at
+            knot 3; runs 1-5 trained at 45 ms, knot 2). Checkpoints record the tail, and a
+            stack refuses one whose tail starts after its own (D9).
         scale_batches: batches used to estimate the innovation scale ``s_Delta`` (K2).
         goal_source: the goal latent the selector is trained on. ``"pdown"``: the goal the
             runtime composes, ``P_down(c_text, goal feature at the snapshot, z_snap)``, with
@@ -293,7 +296,7 @@ class Stage2Config:
     lambda_fel: float = 0.0
     fel_knots: int = 3
     fade_us: int = 10_000
-    ell_max_us: int = 45_000
+    ell_max_us: int = 60_000
     scale_batches: int = 8
     goal_source: str = "auto"
 

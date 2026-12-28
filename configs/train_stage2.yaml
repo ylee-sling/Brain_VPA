@@ -33,8 +33,8 @@ lambda_swap: 0.1            # L_swap, Eq. (33)
 lambda_fel: 0.0             # L_FEL, Eq. (34): K5 is an A7 ablation arm, off by default
                             # (docs/DECISIONS.md D5); the K5 arms use 0.05
 fel_knots: 3
-fade_us: 10000
-ell_max_us: 45000
+fade_us: 10000              # the stack's chunk.fade_us
+ell_max_us: 60000           # the stack's chunk.ell_max_us (J25): T_tail from knot 3
 scale_batches: 8            # batches used to estimate the K2 innovation scale
 goal_source: auto           # selector goal: pdown (the run-time P_down goal; M13), milestone
                             # (hindsight frame), auto (pdown when --stage1 carries a P_down)

@@ -37,7 +37,7 @@ import torch
 
 from brain_vpa.app import collect_dagger, run_eval, run_px4_sitl
 from brain_vpa.app.realtime_options import add_inference_arguments, inference_placement
-from brain_vpa.config import StackConfig
+from brain_vpa.config import ChunkConfig, StackConfig
 from brain_vpa.contracts import InterfaceSpec
 from brain_vpa.diencephalon.hypothalamus.speed import reaction_time_s
 from brain_vpa.eval import inference_check, realtime
@@ -660,7 +660,10 @@ def test_the_e0_reading_picks_the_most_simulators_that_hold(tmp_path: Path) -> N
     _e0_cell(tmp_path, "cpu-2", [80.0, 90.0, 85.0, 88.0], sims=2, device="cpu")
     order = "cuda-2\ncuda-1\ncuda-3\ncuda-4\ncpu-2\n"
     (tmp_path / "cells.txt").write_text(order)
-    tiny = StackConfig(model=ModelConfig(encoder_width=48, encoder_heads=4, encoder_depth=1))
+    tiny = StackConfig(
+        model=ModelConfig(encoder_width=48, encoder_heads=4, encoder_depth=1),
+        chunk=ChunkConfig(ell_max_us=45_000),  # E0 read at Milestone 14's 45 ms
+    )
     e0 = summarize(tmp_path, stack=tiny)["e0"]
     holds = {
         c["cell"]: (c["holds"], [k for k, ok in c["checks"].items() if not ok]) for c in e0["cells"]

@@ -13,7 +13,8 @@
 #                             repeatability check, at most 2 of 20 worlds may differ)
 #   gc-freeze, gc-flight      the garbage collector frozen after the warm-up; and off in flight
 #   switch-1ms, switch-200us  the interpreter's switch interval
-#   shadow-5, shadow-off      the depth shadow on every fifth frame; not at all
+#   shadow-5, shadow-off      the depth shadow on every fifth frame; not at all (the shield
+#                             then reads the known map: --shield-points known, J22)
 #   threads-2, threads-4      torch threads per flying process
 #   affinity-1                one CPU reserved for every process's command writers (the reflex
 #                             thread, the hold writer, the MAVLink I/O thread); the simulators
@@ -76,7 +77,7 @@ D_CELLS=(
   "switch-1ms|2|eval|--switch-interval-us 1000"
   "switch-200us|2|eval|--switch-interval-us 200"
   "shadow-5|2|eval|--shadow-every 5"
-  "shadow-off|2|eval|--shadow-every 0"
+  "shadow-off|2|eval|--shadow-every 0 --shield-points known"
   "threads-2|2|eval|--threads 2"
   "threads-4|2|eval|--threads 4"
   "affinity-1|2|eval|--affinity-reserve 1"

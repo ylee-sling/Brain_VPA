@@ -603,7 +603,7 @@ def test_stage2_trainer_freezes_the_first_stage_and_trains_the_rest(
     assert (
         torch.equal(trainer.models.codec.scale, scale)
         and float(scale.min()) > 0
-        and trainer.tail_start == 2
+        and trainer.tail_start == 3  # (60 + 10) // 20 at J25's 60 ms (2 at run 5's 45 ms)
     )
     before = {k: v.clone() for k, v in trainer.models.state_dict().items()}
     stream = data.batches(8, trainer.rng)
