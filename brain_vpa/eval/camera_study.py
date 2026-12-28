@@ -28,6 +28,14 @@ module measures, with run 5's two encoders and no flight, which of these moves t
   ``tau`` is worth in degrees and centimetres.
 * **A4, channels.** At 1 mm, 0.05 degrees and 1 degree: the colour of one render with the range
   of the other, both ways. G11's silhouette flips are in depth.
+* **A5, supersampled depth** (the step A4's rule names when flips matter; its own stage, not run
+  by default). At A4's poses and perturbations, each view also with its range channel
+  supersampled: the mean of ``SUPERSAMPLE`` x ``SUPERSAMPLE`` renders whose orientations move the
+  image by sub-pixel offsets (:func:`subpixel_offsets`, :func:`jittered`), taken before 8-bit
+  quantisation and quantised once, as a camera pipeline that supersampled depth would record it;
+  the colour stays as rendered. The point-sampled half repeats A4's numbers on the same poses. The
+  encoders were trained on point-sampled depth, so A5 measures their response, not that of
+  encoders trained on supersampled depth.
 
 **Units.** Latent distances are in units of ``tau``: per encoder, the threshold certified on
 run 5's held-out episodes with each segment's own arrival frame as the goal (frames within
@@ -50,10 +58,14 @@ renders quantised to the same 8-bit levels (:func:`encode_views`).
 * A4: silhouette flips matter if, at a 1 mm move or a 0.05 degree turn, the 95th percentile over
   poses of the latent change is ``FLIP_TAU`` ``tau`` or more and the range-swapped frame's change
   is more than ``FLIP_SHARE`` of it (95th percentiles), for either encoder.
+* A5 (M15's D7, approved 2026-12-25): supersampled depth is a candidate for run 6 if, with it,
+  the full change at every 1 mm move and 0.05 degree turn stays below ``SUPERSAMPLE_TAU`` ``tau``
+  at the 95th percentile over poses for both encoders; otherwise G11 stands.
 
 ``python -m brain_vpa.eval.camera_study --out DIR --run5 RUN5 [--stages ...]`` runs the stages
-``encode fidelity replay sensitivity channels summary`` in order (each resumes: finished units
-are kept), with its own simulator (``--simulator script|fake``), and prints the summary.
+``encode fidelity replay sensitivity channels summary`` in order by default, ``supersample``
+(A5) when asked (each resumes: finished units are kept), with its own simulator
+(``--simulator script|fake``), and prints the summary.
 """
 
 from __future__ import annotations
@@ -111,6 +123,7 @@ __all__ = [
     "fidelity_verdict",
     "flips_verdict",
     "hybrid",
+    "jittered",
     "level_quat",
     "main",
     "mirror_quat",
@@ -121,7 +134,10 @@ __all__ = [
     "quantize",
     "quat_from_euler",
     "sign_verdict",
+    "subpixel_offsets",
     "sun_relative_deg",
+    "supersample_range",
+    "supersample_verdict",
 ]
 
 F32 = npt.NDArray[np.float32]
@@ -129,7 +145,9 @@ F64 = npt.NDArray[np.float64]
 I64 = npt.NDArray[np.int64]
 U8 = npt.NDArray[np.uint8]
 
-STAGES = ("encode", "fidelity", "replay", "sensitivity", "channels", "summary")
+#: Every stage, in the order they run; phase A's are the default (A5 runs when asked for).
+STAGES = ("encode", "fidelity", "replay", "sensitivity", "channels", "supersample", "summary")
+DEFAULT_STAGES = ("encode", "fidelity", "replay", "sensitivity", "channels", "summary")
 #: Frames this close in time before their goal frame (and every frame after it) are left out of
 #: the arrival statistics: near copies of the goal frame [s] (phase 0's rule).
 AWAY_S = 0.2
@@ -147,6 +165,11 @@ ATTITUDE_REFUTE = 0.15
 FLIP_TAU = 0.25
 FLIP_QUANTILE = 0.95
 FLIP_SHARE = 0.5
+#: A5 (D7): the grid of sub-pixel orientations per view, and the bar of the full change.
+SUPERSAMPLE = 4
+#: A5's as-rendered half against A4's numbers: relative tolerance (GPU rounding between runs).
+REPEAT_TOLERANCE = 1e-4
+SUPERSAMPLE_TAU = 0.25
 #: The sign check: share of tilted frames where the recorded attitude must be closer.
 SIGN_SHARE = 0.8
 SIGN_MIN_FRAMES = 4
@@ -260,6 +283,27 @@ def perturbed(
     return position + body_axes(q)[:, axis] * magnitude, _unit(q)
 
 
+def subpixel_offsets(n: int) -> F64:
+    """A5's stratified grid: the ``n x n`` sample centres of one pixel, as image offsets
+    ``(columns, rows)`` from its centre [px], rows outer; e.g. ``n = 4``: -3/8, -1/8, 1/8, 3/8."""
+    if n < 1:
+        raise ValueError("the grid needs at least one sample per axis")
+    centres = (np.arange(n, dtype=np.float64) + 0.5) / n - 0.5
+    out: F64 = np.array([(du, dv) for dv in centres for du in centres], dtype=np.float64)
+    return out
+
+
+def jittered(
+    position_m: npt.ArrayLike, q: npt.ArrayLike, du_px: float, dv_px: float, focal_px: float
+) -> tuple[F64, F64]:
+    """The pose turned so that the image moves by ``du_px`` columns to the right and ``dv_px``
+    rows down: a turn to the left (yaw) by ``atan(du / f)`` and nose up by ``atan(dv / f)``. A
+    sub-pixel turn moves the whole image by the same offset to first order, so the mean over a
+    pixel's sample grid is a box filter over that pixel."""
+    position, turned = perturbed(position_m, q, "yaw", math.degrees(math.atan(du_px / focal_px)))
+    return perturbed(position, turned, "nose_up", math.degrees(math.atan(dv_px / focal_px)))
+
+
 def body_axes(q: npt.ArrayLike) -> F64:
     """The body's FLU axes in the world (columns) of an attitude quaternion ``(w, x, y, z)``."""
     w, x, y, z = (float(v) for v in _unit(q))
@@ -305,6 +349,31 @@ def hybrid(colour_from: npt.ArrayLike, range_from: npt.ArrayLike) -> F32:
     out = np.array(colour_from, dtype=np.float32, copy=True)
     out[..., 3, :, :] = np.asarray(range_from, dtype=np.float32)[..., 3, :, :]
     return out
+
+
+def supersample_range(
+    render: Callable[..., npt.NDArray[Any]],
+    position_m: npt.ArrayLike,
+    q: npt.ArrayLike,
+    offsets: npt.ArrayLike,
+    focal_px: float,
+) -> tuple[F32, F32]:
+    """A5: a view as rendered (8-bit levels) and the same view with its range channel
+    supersampled. ``render(position, q, quantized=...)`` renders views ``(..., 4, H, W)`` in
+    ``[0, 1]``; the range channel (3) is the mean of the unquantised renders at ``offsets``
+    (:func:`subpixel_offsets`, :func:`jittered`), quantised once; the colour channels are the
+    view's as rendered."""
+    point = quantize(render(position_m, q, quantized=True))
+    grid = np.asarray(offsets, dtype=np.float64).reshape(-1, 2)
+    total: npt.NDArray[np.float64] | None = None
+    for du, dv in grid:
+        p, qq = jittered(position_m, q, float(du), float(dv), focal_px)
+        sample = np.asarray(render(p, qq, quantized=False), dtype=np.float64)[..., 3, :, :]
+        total = sample if total is None else total + sample
+    assert total is not None
+    smooth = point.copy()
+    smooth[..., 3, :, :] = quantize(total / grid.shape[0])
+    return point, smooth
 
 
 def pixel_difference(a: npt.ArrayLike, b: npt.ArrayLike) -> dict[str, float]:
@@ -562,6 +631,30 @@ def flips_verdict(channels: dict[str, dict[str, dict[str, float | None]]]) -> st
     return "silhouette flips do not matter at these perturbations: G11 stands"
 
 
+def supersample_verdict(supersampled: dict[str, dict[str, dict[str, float | None]]]) -> str:
+    """A5's rule (D7): per encoder and small perturbation, the 95th percentile over poses of the
+    full change with supersampled depth, in ``tau``; every one must stay below the bar."""
+    above, missing = [], []
+    for name, by_label in sorted(supersampled.items()):
+        for label in SMALL_CHANNEL:
+            full = (by_label.get(label) or {}).get("full_p95")
+            if full is None or not math.isfinite(float(full)):
+                missing.append(f"{name} at {label}")
+            elif not float(full) < SUPERSAMPLE_TAU:
+                above.append(f"{name} at {label} ({float(full):.3f} tau)")
+    if not supersampled or missing:
+        return "undecided: no supersampled change for " + (", ".join(missing) or "any encoder")
+    if above:
+        return (
+            f"G11 stands: with supersampled depth the change stays at {SUPERSAMPLE_TAU:g} tau or "
+            "more for " + "; ".join(above)
+        )
+    return (
+        f"supersampled depth keeps every 1 mm and 0.05 deg change below {SUPERSAMPLE_TAU:g} tau "
+        "for both encoders: a candidate for run 6 (phase E)"
+    )
+
+
 def sign_verdict(recorded: Sequence[float], mirrored: Sequence[float]) -> str:
     """The sign check of one channel: ``recorded[i]`` and ``mirrored[i]`` are the differences of
     tilted frame ``i`` from the render with its recorded attitude and with pitch and roll
@@ -739,8 +832,16 @@ class ProbeSession:
         self._shown = scenario.seed
         self.swaps += 1
 
-    def render(self, position_m: npt.ArrayLike, q: npt.ArrayLike, *, attempts: int = 2) -> F32:
-        """The probe's views at a pose of the stack's frame, quantised to 8-bit levels."""
+    def render(
+        self,
+        position_m: npt.ArrayLike,
+        q: npt.ArrayLike,
+        *,
+        attempts: int = 2,
+        quantized: bool = True,
+    ) -> F32:
+        """The probe's views at a pose of the stack's frame, quantised to 8-bit levels (with
+        ``quantized=False`` as the camera client delivers them, for A5's averages)."""
         fields = probe_fields(position_m, q)
         error: dict[str, Any] = {}
         for _ in range(attempts):
@@ -748,6 +849,9 @@ class ProbeSession:
             frame = reply.get("frame")
             if reply.get("ok") and frame is not None:
                 self.renders += 1
+                if not quantized:
+                    raw: F32 = np.asarray(frame.views, dtype=np.float32)
+                    return raw
                 return quantize(frame.views)
             error = reply
         raise RuntimeError(f"render_probe failed: {error.get('error', error)}")
@@ -1509,6 +1613,59 @@ def stage_channels(study: Study) -> None:
         study.say(f"channels: pose {k} (episode {ei}, frame {g}): {stack.shape[0]} frames")
 
 
+def _channel_stack(base: F32, moved: Sequence[F32]) -> npt.NDArray[np.float32]:
+    """A4's frames of one pose: the base, then per perturbation the moved view and its two
+    hybrids (the moved colour on the base's range, the base's colour on the moved range)."""
+    frames = [base]
+    for m in moved:
+        frames += [m, hybrid(m, base), hybrid(base, m)]
+    return np.stack(frames)
+
+
+def stage_supersample(study: Study) -> None:
+    """A5: A4's poses and perturbations, each view as rendered and with its range channel
+    supersampled (:func:`supersample_range`), with A4's swaps for both."""
+    target = study.out / "supersample"
+    episodes = {e.index: e for e in study.episodes()}
+    offsets = subpixel_offsets(int(study.args.supersample))
+    for k, (ei, g) in enumerate(choose_poses(study)):
+        path = target / f"pose-{k}.npz"
+        if path.is_file():
+            continue
+        e = episodes[ei]
+        session = study.session()
+        session.show(e.scenario)
+        focal = session.camera.focal_px
+        position, q = e.pose[g, :3], e.attitude(g)
+        point, smooth = supersample_range(session.render, position, q, offsets, focal)
+        moved_point, moved_smooth = [], []
+        for _, family, value in CHANNEL_PERTURBATIONS:
+            p, qq = perturbed(position, q, family, value)
+            mp, ms = supersample_range(session.render, p, qq, offsets, focal)
+            moved_point.append(mp)
+            moved_smooth.append(ms)
+        arrays: dict[str, npt.NDArray[Any]] = {
+            "pose": np.asarray([ei, g], dtype=np.int64),
+            "labels": np.asarray([label for label, _, _ in CHANNEL_PERTURBATIONS]),
+            "grid": np.asarray([offsets.shape[0]], dtype=np.int64),
+        }
+        for kind, base, moved in (("point", point, moved_point), ("smooth", smooth, moved_smooth)):
+            pix = [pixel_difference(base, m) for m in moved]
+            for key in ("range_mean", "range_p99", "colour_p99"):
+                arrays[f"pixel_{kind}_{key}"] = np.asarray([p[key] for p in pix], dtype=np.float64)
+            stack = _channel_stack(base, moved)
+            for name, z in study.encode(stack).items():
+                d = _distance(z[1:], z[0][None, :]).reshape(len(CHANNEL_PERTURBATIONS), 3)
+                arrays[f"{name}/{kind}_full"] = d[:, 0]
+                arrays[f"{name}/{kind}_colour"] = d[:, 1]
+                arrays[f"{name}/{kind}_range"] = d[:, 2]
+        _write_npz(path, **arrays)
+        study.say(
+            f"supersample: pose {k} (episode {ei}, frame {g}): "
+            f"{(1 + len(CHANNEL_PERTURBATIONS)) * (1 + offsets.shape[0])} renders"
+        )
+
+
 # -- stage: summary ------------------------------------------------------------------------------
 def _quantiles(values: npt.ArrayLike, q: float) -> float | None:
     a = np.asarray(values, dtype=np.float64)
@@ -1656,6 +1813,66 @@ def summarize(study: Study) -> dict[str, Any]:
         out["channels_poses"] = len(loaded)
     out["channels"] = channels
     out["channels_verdict"] = flips_verdict(channels) if channels else "no channels: no verdict"
+    # A5.
+    super_files = sorted((study.out / "supersample").glob("pose-*.npz"))
+    supersample: dict[str, dict[str, Any]] = {}
+    if super_files:
+        loaded = [np.load(p) for p in super_files]
+        labels = list(loaded[0]["labels"])
+        pixels: dict[str, Any] = {}
+        for j, label in enumerate(labels):
+            pixels[str(label)] = {
+                f"{kind}_{key}": _quantiles(
+                    [f[f"pixel_{kind}_{key}"][j] for f in loaded],
+                    0.5 if key == "range_mean" else 0.95,
+                )
+                for kind in ("point", "smooth")
+                for key in ("range_mean", "range_p99")
+            }
+        for name in names:
+            per = {}
+            for kind in ("point", "smooth"):
+                by_label: dict[str, Any] = {}
+                for j, label in enumerate(labels):
+                    values = {
+                        part: np.asarray([f[f"{name}/{kind}_{part}"][j] for f in loaded])
+                        / tau[name]
+                        for part in ("full", "colour", "range")
+                    }
+                    by_label[str(label)] = {
+                        "full_p95": _quantiles(values["full"], FLIP_QUANTILE),
+                        "colour_p95": _quantiles(values["colour"], FLIP_QUANTILE),
+                        "range_p95": _quantiles(values["range"], FLIP_QUANTILE),
+                        "full_median": _quantiles(values["full"], 0.5),
+                    }
+                per[kind] = by_label
+            supersample[name] = per
+        out["supersample_poses"] = len(loaded)
+        out["supersample_grid"] = int(loaded[0]["grid"][0])
+        out["supersample_pixels"] = pixels
+        # The point-sampled half repeats A4 on the same poses (when A4's pose files are here: run
+        # in this directory, or copied from phase A's). The tolerance allows the GPU's run-to-run
+        # rounding, not another pose or render.
+        if channels:
+            out["supersample_repeats_a4"] = all(
+                supersample[name]["point"].keys() == channels[name].keys() for name in names
+            ) and all(
+                math.isclose(
+                    float(supersample[name]["point"][label][part] or 0.0),
+                    float(channels[name][label][part] or 0.0),
+                    rel_tol=REPEAT_TOLERANCE,
+                    abs_tol=1e-6,
+                )
+                for name in names
+                for label in channels[name]
+                for part in ("full_p95", "colour_p95", "range_p95")
+            )
+    out["supersample"] = supersample
+    out["supersample_verdict"] = (
+        supersample_verdict({name: per["smooth"] for name, per in supersample.items()})
+        if supersample
+        else "no supersampled views: no verdict"
+    )
     return out
 
 
@@ -1673,6 +1890,20 @@ def render_summary(summary: dict[str, Any]) -> str:
         f"  view (iii)'s nominal attitude: nose up {nominal['nose_up_deg']:+.2f} deg, roll "
         f"{nominal['roll_deg']:+.2f} deg ({nominal['goal_frames']} goal frames of {nominal['episodes']} training episodes)"
     )
+    if summary["fidelity"]["worlds"]:
+        _render_fidelity(summary, lines)
+    if summary["replay"]["rungs"] or summary["sign_check"] is not None:
+        _render_replay(summary, lines)
+    if summary["sensitivity"]:
+        _render_sensitivity(summary, lines)
+    if summary["channels"]:
+        _render_channels(summary, lines)
+    if summary.get("supersample"):
+        _render_supersample(summary, lines)
+    return "\n".join(lines)
+
+
+def _render_fidelity(summary: dict[str, Any], lines: list[str]) -> None:
     lines.append("")
     lines.append("A1, fidelity (vehicle on the ground, never armed; probe at Gazebo's true pose)")
     for w in summary["fidelity"]["worlds"]:
@@ -1688,6 +1919,9 @@ def render_summary(summary: dict[str, Any]) -> str:
         f"  READING A1: {summary['fidelity']['verdict']}"
         + (f"; failed: {summary['fidelity']['failed']}" if summary["fidelity"]["failed"] else "")
     )
+
+
+def _render_replay(summary: dict[str, Any], lines: list[str]) -> None:
     lines.append("")
     lines.append(
         f"A2, replay ({summary['replay']['segments']} segments); sign check {summary['sign_check']}"
@@ -1713,6 +1947,9 @@ def render_summary(summary: dict[str, Any]) -> str:
             )
         )
     lines.append(f"  READING A2: {summary['replay']['verdict']}")
+
+
+def _render_sensitivity(summary: dict[str, Any], lines: list[str]) -> None:
     lines.append("")
     lines.append(
         f"A3, sensitivity ({summary.get('sensitivity_poses', 0)} poses): median latent change in tau; what one tau is worth"
@@ -1731,6 +1968,9 @@ def render_summary(summary: dict[str, Any]) -> str:
                 )
                 + f"  -> one tau at {_f(worth * (100.0 if unit == 'm' else 1.0) if worth is not None else None, '.3g')} {'cm' if unit == 'm' else 'deg'}"
             )
+
+
+def _render_channels(summary: dict[str, Any], lines: list[str]) -> None:
     lines.append("")
     lines.append(
         f"A4, channels ({summary.get('channels_poses', 0)} poses): 95th percentile over poses, in tau: full change, colour alone, range alone"
@@ -1744,7 +1984,41 @@ def render_summary(summary: dict[str, Any]) -> str:
             )
         )
     lines.append(f"  READING A4: {summary['channels_verdict']}")
-    return "\n".join(lines)
+
+
+def _render_supersample(summary: dict[str, Any], lines: list[str]) -> None:
+    grid = int(summary.get("supersample_grid") or 0)
+    side = round(math.sqrt(grid)) if grid else 0
+    lines.append("")
+    lines.append(
+        f"A5, supersampled depth ({summary.get('supersample_poses', 0)} poses, {side}x{side} "
+        "sub-pixel orientations per view; rule D7): 95th percentile over poses, in tau: full change, "
+        "range alone; as rendered -> range supersampled"
+    )
+    for name, per in sorted(summary["supersample"].items()):
+        lines.append(
+            f"  encoder {name}: "
+            + "; ".join(
+                f"{label} {_f(v['full_p95'], '.3f')}, {_f(v['range_p95'], '.3f')} -> "
+                f"{_f(per['smooth'][label]['full_p95'], '.3f')}, {_f(per['smooth'][label]['range_p95'], '.3f')}"
+                for label, v in per["point"].items()
+            )
+        )
+    lines.append(
+        "  range channel per pixel (median over poses of the mean change; 95th percentile of the 99th"
+        " percentile): as rendered -> supersampled: "
+        + "; ".join(
+            f"{label} {_f(v['point_range_mean'], '.5f')}, {_f(v['point_range_p99'], '.4f')} -> "
+            f"{_f(v['smooth_range_mean'], '.5f')}, {_f(v['smooth_range_p99'], '.4f')}"
+            for label, v in summary["supersample_pixels"].items()
+        )
+    )
+    repeats = summary.get("supersample_repeats_a4")
+    lines.append(
+        "  the as-rendered half repeats A4 on these poses: "
+        + ("(A4 not run in this directory)" if repeats is None else ("yes" if repeats else "NO"))
+    )
+    lines.append(f"  READING A5 (D7): {summary['supersample_verdict']}")
 
 
 def stage_summary(study: Study) -> None:
@@ -1761,6 +2035,7 @@ STAGE_FUNCTIONS: dict[str, Callable[[Study], None]] = {
     "replay": stage_replay,
     "sensitivity": stage_sensitivity,
     "channels": stage_channels,
+    "supersample": stage_supersample,
     "summary": stage_summary,
 }
 
@@ -1772,7 +2047,11 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--out", type=Path, required=True, help="the study's directory")
     parser.add_argument("--run5", type=Path, required=True, help="run 5's directory (data, runs)")
-    parser.add_argument("--stages", default=",".join(STAGES), help=f"comma-separated, of {STAGES}")
+    parser.add_argument(
+        "--stages",
+        default=",".join(DEFAULT_STAGES),
+        help=f"comma-separated, of {STAGES} (default: phase A's, without supersample)",
+    )
     parser.add_argument("--simulator", choices=("script", "fake"), default="script")
     parser.add_argument("--sim-instance", type=int, default=0)
     parser.add_argument("--px4", help="PX4-Autopilot checkout (default $PX4, else ~/PX4-Autopilot)")
@@ -1801,6 +2080,12 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--poses", type=int, default=40, help="A3, A4: goal frames")
     parser.add_argument("--examples", type=int, default=6, help="A2: contact sheets of segments")
+    parser.add_argument(
+        "--supersample",
+        type=int,
+        default=SUPERSAMPLE,
+        help="A5: sub-pixel orientations per axis of a view's range channel",
+    )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument(
         "--allow-level-colour",

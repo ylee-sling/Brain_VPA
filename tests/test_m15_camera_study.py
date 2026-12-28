@@ -12,8 +12,10 @@ the replay (the negative control)."""
 
 from __future__ import annotations
 
+import itertools
 import json
 import math
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -477,3 +479,141 @@ def test_the_study_log_keeps_the_lines_of_a_stopped_start(tmp_path: Path) -> Non
     resumed.say("encode: done")
     log = (tmp_path / "study" / "study.log").read_text(encoding="utf-8").splitlines()
     assert log == ["encode: 3 held-out episodes, 2 kept segments", "encode: done"]
+
+
+# -- A5, supersampled depth -------------------------------------------------------------------------
+def test_subpixel_grid_and_jitter_turn_the_camera_by_the_offsets() -> None:
+    """The 4 x 4 grid holds the sample centres of one pixel, and a jitter turns the camera so
+    that the image moves by the offset: yaw by atan(du / f), nose up by atan(dv / f)."""
+    grid = cs.subpixel_offsets(4)
+    assert grid.shape == (16, 2)
+    assert sorted(set(grid[:, 0].tolist())) == [-0.375, -0.125, 0.125, 0.375]
+    assert np.allclose(grid.mean(axis=0), 0.0)
+    assert np.array_equal(cs.subpixel_offsets(1), np.zeros((1, 2)))
+    with pytest.raises(ValueError):
+        cs.subpixel_offsets(0)
+    focal = GazeboCamera().focal_px
+    q = cs.quat_from_euler(0.3, 2.0, 0.5)
+    position = np.array([1.0, 2.0, 1.5])
+    p, qq = cs.jittered(position, q, 0.375, -0.125, focal)
+    yaw0, nose0, roll0 = cs.euler_from_quat(q)
+    yaw1, nose1, roll1 = cs.euler_from_quat(qq)
+    assert np.array_equal(p, position)
+    assert yaw1 - yaw0 == pytest.approx(math.atan(0.375 / focal), abs=1e-12)
+    assert nose1 - nose0 == pytest.approx(math.degrees(math.atan(-0.125 / focal)), abs=1e-9)
+    assert roll1 == pytest.approx(roll0, abs=1e-9)
+
+
+def test_supersampled_range_follows_a_silhouette_that_point_sampling_flips() -> None:
+    """A synthetic camera sees a depth edge at a column set by its yaw. Point-sampled, the edge's
+    pixel flips between near and far as the edge crosses the pixel's centre; supersampled, it
+    follows the edge's coverage of the pixel (within one grid step), and the colour channels stay
+    as rendered. Control: where the range does not depend on the pose, supersampling changes
+    nothing."""
+    focal = GazeboCamera().focal_px
+    near, far = 0.2, 0.8
+    columns = np.arange(16, dtype=np.float64) + 0.5  # pixel centres
+
+    def edge_camera(position: np.ndarray, q: np.ndarray, *, quantized: bool) -> np.ndarray:
+        yaw, _, _ = cs.euler_from_quat(q)
+        edge = 8.0 + focal * math.tan(yaw)  # the scene moves right as the camera turns left
+        views = np.zeros((1, 4, 4, 16), dtype=np.float32)
+        views[0, :3] = 0.25 + 0.03 * np.arange(16, dtype=np.float32)  # colour: a fixed ramp
+        views[0, 3] = np.where(columns < edge, near, far)[None, :]
+        return cs.quantize(views) if quantized else views
+
+    grid = cs.subpixel_offsets(4)
+    point_values, smooth_values = [], []
+    for shift in np.linspace(0.05, 0.95, 10):  # the edge at 8 + shift: inside pixel 8
+        q = cs.quat_from_euler(math.atan(shift / focal), 0.0, 0.0)
+        point, smooth = cs.supersample_range(edge_camera, np.zeros(3), q, grid, focal)
+        assert np.array_equal(smooth[:, :3], point[:, :3])  # the colour as rendered
+        point_values.append(float(point[0, 3, 0, 8]))
+        smooth_values.append(float(smooth[0, 3, 0, 8]))
+        coverage = shift  # the share of pixel 8 left of the edge (near)
+        expected = near * coverage + far * (1.0 - coverage)
+        assert smooth_values[-1] == pytest.approx(expected, abs=(far - near) / 4 + 1 / 255)
+    assert set(np.round(point_values, 3)) <= {round(near, 3), round(far, 3)}
+    assert len(set(np.round(point_values, 3))) == 2  # the point-sampled pixel flips once
+    assert all(b <= a + 1e-6 for a, b in itertools.pairwise(smooth_values))  # monotonic
+    assert smooth_values[0] - smooth_values[-1] > 0.5 * (far - near)
+
+    def flat_camera(position: np.ndarray, q: np.ndarray, *, quantized: bool) -> np.ndarray:
+        views = np.full((1, 4, 4, 16), 0.4, dtype=np.float32)
+        return cs.quantize(views) if quantized else views
+
+    point, smooth = cs.supersample_range(
+        flat_camera, np.zeros(3), np.array([1.0, 0, 0, 0]), grid, focal
+    )
+    assert np.array_equal(point, smooth)
+
+
+def test_supersample_rule_at_its_boundary() -> None:
+    """D7: every small perturbation below 0.25 tau for every encoder; 1 degree is not small."""
+    small = [label for label in cs.SMALL_CHANNEL]
+
+    def table(
+        value: float, override: dict[str, float] | None = None
+    ) -> dict[str, dict[str, dict[str, float | None]]]:
+        per: dict[str, dict[str, float | None]] = {
+            label: {"full_p95": (override or {}).get(label, value)} for label in small
+        }
+        per["nose up 1 deg"] = {"full_p95": 9.0}
+        return {"it0": per, "it1": {label: {"full_p95": value} for label in small}}
+
+    assert cs.supersample_verdict(table(0.2499)).startswith("supersampled depth keeps")
+    verdict = cs.supersample_verdict(table(0.2499, {"nose up 0.05 deg": 0.25}))
+    assert verdict.startswith("G11 stands") and "it0 at nose up 0.05 deg" in verdict
+    missing = table(0.1)
+    del missing["it1"]["yaw 0.05 deg"]
+    assert cs.supersample_verdict(missing).startswith("undecided")
+    assert cs.supersample_verdict({}).startswith("undecided")
+
+
+def test_a5_on_the_fake_simulator_repeats_a4_and_reads_d7(
+    tmp_path: Path, spec: InterfaceSpec, tiny_cfg: ModelConfig
+) -> None:
+    """A4 and A5 on the same poses: A5's as-rendered half repeats A4's numbers, its supersampled
+    half is written beside it with D7's reading, and the summary prints only the stages that ran.
+    With A4's pose files copied into a new directory (the block's way) A5 repeats them there too;
+    A4's numbers 1 % off are not repeated (control)."""
+    run5 = _layout(tmp_path, spec, tiny_cfg, mirror=False)
+    args = _study_args(tmp_path, run5, "a5", "encode,channels,supersample,summary")
+    assert cs.main([*args, "--supersample", "2"]) == 0
+    out = tmp_path / "a5"
+    assert len(list((out / "supersample").glob("pose-*.npz"))) == 1
+    summary = json.loads((out / "summary.json").read_text())
+    assert summary["supersample_repeats_a4"] is True
+    assert summary["supersample_grid"] == 4
+    for name in ("it0", "it1"):
+        point = summary["supersample"][name]["point"]
+        assert point.keys() == summary["channels"][name].keys()
+    assert summary["supersample_verdict"].startswith(("G11 stands", "supersampled depth keeps"))
+    text = (out / "summary.txt").read_text()
+    assert "A5, supersampled depth (1 poses, 2x2" in text and "READING A5 (D7)" in text
+    assert "repeats A4 on these poses: yes" in text
+    assert "A1, fidelity" not in text and "A3, sensitivity" not in text  # not run here
+    # A rerun keeps the finished pose and opens no simulator.
+    assert cs.main([*args, "--supersample", "2"]) == 0
+    assert (out / "study.log").read_text().count("simulator fake instance 0 up") == 1
+    # The block's way: A4's pose files copied from phase A's directory into A5's own.
+    copied = tmp_path / "a5-copied"
+    (copied / "channels").mkdir(parents=True)
+    for f in (out / "channels").glob("pose-*.npz"):
+        shutil.copy(f, copied / "channels" / f.name)
+    again = _study_args(tmp_path, run5, "a5-copied", "encode,supersample,summary")
+    assert cs.main([*again, "--supersample", "2"]) == 0
+    assert json.loads((copied / "summary.json").read_text())["supersample_repeats_a4"] is True
+    # Control: A4's numbers 1 % off are not repeated (the summary alone, on the same files).
+    shutil.copytree(copied, tmp_path / "a5-off")
+    for f in (tmp_path / "a5-off" / "channels").glob("pose-*.npz"):
+        with np.load(f) as z:
+            arrays = {k: z[k] * 1.01 if k.endswith("/full") else z[k] for k in z.files}
+        np.savez(f, **arrays)
+    off = _study_args(tmp_path, run5, "a5-off", "summary")
+    assert cs.main(off) == 0
+    assert (
+        json.loads((tmp_path / "a5-off" / "summary.json").read_text())["supersample_repeats_a4"]
+        is False
+    )
+    assert "repeats A4 on these poses: NO" in (tmp_path / "a5-off" / "summary.txt").read_text()
