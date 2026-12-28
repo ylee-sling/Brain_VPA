@@ -91,22 +91,26 @@ depth memory by default from the next run (J22-J26).
      (`eval-*-geometric-sustain5`).
    - The clocked cortex arm (A1.clocked) can fall behind when a replan takes longer than its
      period; its M8 test flies a world without a blocker.
-1. **After run 5** (Milestone 14's results, `docs/DECISIONS.md` J22-J26). Decided: the
-   geometric gate stays primary on Gazebo frames (J23), the shield reads the depth memory by
-   default from the next run (J22), and `ell_max` is re-set by J14's rule at that run's setup
-   (J25): both are the code's defaults since Milestone 15's phase B (60 ms; J33, with the
-   chunk-tail record of D9). Open, in this order:
-   - *The latent near arrival on Gazebo frames* (J24): a direct measurement on the probe camera
-     of how far the latent moves per degree of pitch and roll, per centimetre, and across a
-     silhouette's sub-pixel move, with run 5's encoders (one simulator, no flight). It tells
-     attitude (a goal view at the arrival attitude, or frames levelled before the encoder) from
-     G11's silhouette flips (supersampled depth).
-   - *`P_down`* (J23, J26): its goals carry almost no place, and its validation is best at
-     step 1,000 of 20,000; the lever is data or the model, not more steps.
-   - *The learner on depth* (J22): its evaluation flown twice on the known map gives the
-     repeatability D3 lacked, and the records of a flight that times out far from the goal
-     should say what held it.
-   - *Round 1 against round 0*: no gain in runs 4 and 5 (J26).
+1. **After run 5** (Milestone 14's results, `docs/DECISIONS.md` J22-J26, and Milestone 15's,
+   J27-J35). Decided: the geometric gate stays primary on Gazebo frames (J23); the shield reads
+   the depth memory by default and `ell_max` is 60 ms, both the code's defaults since Milestone
+   15's phase B (J33, with the chunk-tail record of D9). Measured in Milestone 15:
+   - *The latent near arrival on Gazebo frames* (J24): attitude is the oracle's gap (J30, J31:
+     a goal view at the arrival frame's attitude brings the oracle up to the vehicle's own goal
+     frame), and one `tau` is worth about a pixel of image shift, so the latent resolves poses
+     far more finely than the pose test. Silhouette flips are not the cause: with supersampled
+     depth the small-angle change, which colour carries, stays above the bar (J35; G11 stands).
+   - *`P_down`* (J23, J26): neither more data nor another model on its inputs comes close, and
+     its goals have no arrival power (J34). The paper's first goal route, a keyframe retrieved
+     from M (Section 3.4.3), is next.
+   - *The learner on depth* (J22): its outcomes vary between two flights of one evaluation
+     about as much as depth and the map differed (J32), so D3's gap needs no follow-up before
+     run 6. The records of its failed flights say what held them (J27): in 8 of 15, its own
+     selector.
+   Open, for run 6's design (Milestone 15's phase E): the goal source, the attitude remedy, the
+   latent's resolution against the pose test (the paper's (M3), Eqs. (29)-(30)), the learner's
+   `T_det` and yaw tolerance in geometric-gate evaluations, and round 1 against round 0 (no gain
+   in runs 4 and 5, J26).
 2. **Data.** Collect expert and on-policy episodes with `brain-vpa-collect` (M8): iteration 0
    with the expert driving, then DAgger iterations with trained checkpoints; on PX4 SITL in
    Gazebo with `--plant px4_gazebo` (or `brain-vpa-sitl --record` on a running world).
