@@ -52,6 +52,7 @@ from ..eval.wake import (
 from .gazebo_plant import add_plant_arguments
 from .run_eval import (
     add_goal_arguments,
+    add_ladder_arguments,
     add_parallel_arguments,
     add_renderer_argument,
     add_uncertainty_sustain_argument,
@@ -139,6 +140,7 @@ def _parser() -> argparse.ArgumentParser:
         "default, 0 turns it off)",
     )
     add_uncertainty_sustain_argument(parser)
+    add_ladder_arguments(parser)
     add_renderer_argument(parser)
     add_goal_arguments(parser)
     add_plant_arguments(parser, plants=("mock", "px4_gazebo"))

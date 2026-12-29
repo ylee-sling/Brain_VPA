@@ -54,6 +54,7 @@ from ..eval.registry import ARMS, FAMILIES, GAZEBO_POSE_YAW_RAD, POSE_YAW_RAD
 from ..eval.report import write_report
 from ..eval.runner import EvalConfig, run_paired
 from ..models import TINY_MODEL, ModelConfig
+from ..runtime.fast_loop import PROGRESS_SPACES
 from .calibration import calibrated_uncertainty_sustain
 from .gazebo_plant import add_plant_arguments, apply_plant_options
 from .realtime_options import add_inference_arguments, inference_placement
@@ -131,6 +132,7 @@ def _parser() -> argparse.ArgumentParser:
         "come to rest before raising (ladder.t_settle_us; 2 s by default, 0 turns it off)",
     )
     add_uncertainty_sustain_argument(parser)
+    add_ladder_arguments(parser)
     add_renderer_argument(parser)
     add_goal_arguments(parser)
     add_plant_arguments(parser, plants=("mock", "px4_gazebo"))
@@ -179,6 +181,28 @@ def add_goal_arguments(parser: argparse.ArgumentParser) -> None:
         choices=("none", "retrieval"),
         help="retrieval: projected goals outside the calibrated latent support are replaced "
         "by the nearest stored latent (G1); reports the fallback rate",
+    )
+
+
+def add_ladder_arguments(parser: argparse.ArgumentParser) -> None:
+    """``--progress`` and ``--t-det-us`` (shared with ``brain-vpa-calibrate-wake``): the
+    escalation ladder's progress distance and stall budget, applied after the gate's settings,
+    so that they hold under ``--gate geometric`` too (whose bootstrap sets ``T_det`` to the
+    collection's 60 s; D13 (c), Milestone 16)."""
+    parser.add_argument(
+        "--progress",
+        choices=PROGRESS_SPACES,
+        help="the distance of the ladder's progress events (fast.progress): latent (the "
+        "latent distance to the milestone, the default) or metres (the horizontal distance to "
+        "the milestone's waypoint, delta_p = fast.progress_m, D13 (c))",
+    )
+    parser.add_argument(
+        "--t-det-us",
+        type=int,
+        metavar="US",
+        help="microseconds without progress before the ladder declares a stall "
+        "(ladder.t_det_us), after the gate's settings: 2000000 is the stack's own, 60000000 "
+        "the geometric gate's (the collection's, E18)",
     )
 
 
@@ -301,6 +325,15 @@ def apply_shared_options(cfg: EvalConfig, args: argparse.Namespace) -> EvalConfi
         runtime["goal_support"] = args.goal_support
     if args.settle_us is not None:
         overrides["ladder.t_settle_us"] = args.settle_us
+    # The ladder's progress and stall budget come after the gate's settings (D13 (c)).
+    progress = getattr(args, "progress", None)
+    if progress is not None:
+        overrides["fast.progress"] = progress
+    t_det_us = getattr(args, "t_det_us", None)
+    if t_det_us is not None:
+        if t_det_us < 1:
+            raise SystemExit("--t-det-us must be a positive number of microseconds")
+        overrides["ladder.t_det_us"] = int(t_det_us)
     if args.uncertainty_sustain is not None:
         calibration = changes.get("calibration", cfg.calibration)
         overrides["fast.sustain"] = uncertainty_sustain(
