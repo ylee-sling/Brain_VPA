@@ -30,7 +30,8 @@ the GPU memory a flying process held), the GPU's use over the cell (``gpu.csv``,
 ``nvidia-smi``), threads found on a reserved CPU, and the chunk age's 99th percentile of the
 cell's worst flight. With E0's cells (``timing_sweep.sh`` with ``SWEEP=e0``) the summary ends
 with :func:`e0_reading`: per simulator count, whether the CUDA cell holds with ``ell_max`` kept
-at its configured 45 ms (its worst flight's chunk-age p99 at most 40 ms, at least 19 of 20
+at its configured value (45 ms in Milestone 14: its worst flight's chunk-age p99 at most 5 ms
+below it, at least 19 of 20
 flights valid, real-time factor 0.98 or more, no link fallback); the most simulators that hold;
 ``ell_max`` kept or re-set; FP16, the CPU control and the CUDA repeat beside it.
 

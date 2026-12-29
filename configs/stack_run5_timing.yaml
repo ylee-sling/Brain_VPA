@@ -1,0 +1,6 @@
+# Brain-VPA stack configuration: runs 1-5's chunk timing, for flights that replay run 5's
+# settings after Milestone 15 moved ell_max to 60 ms (docs/DECISIONS.md J25). Pass it with
+# --stack-config; every other key keeps brain_vpa.config.StackConfig's default. A report records
+# each flight's ell_max_us, so a replay pairs with run 5's flights only at 45 ms.
+chunk:
+  ell_max_us: 45000         # runs 1-5 (T_tail of their checkpoints from knot 2)

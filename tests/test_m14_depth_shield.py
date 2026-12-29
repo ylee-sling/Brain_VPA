@@ -262,7 +262,7 @@ def test_the_shield_points_are_a_plant_option_that_needs_the_shadow() -> None:
     args = parser.parse_args(["--plant", "px4_gazebo", "--shield-points", "depth"])
     changes = apply_plant_options(args, "mock", GazeboPlantConfig(), 2)
     assert changes["gazebo"].shield_points == "depth"
-    assert GazeboPlantConfig().shield_points == "known"  # run 5's
+    assert GazeboPlantConfig().shield_points == "depth"  # from Milestone 15 (J22); run 5: known
     off = parser.parse_args(
         ["--plant", "px4_gazebo", "--shield-points", "depth", "--shadow-every", "0"]
     )

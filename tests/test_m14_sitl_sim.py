@@ -172,7 +172,17 @@ case "$1" in
 esac
 """
 _BRIDGE_PYTHON = r"""#!/usr/bin/env bash
-# GZ_PYTHON stand-in: records the bridge's arguments and serves its socket.
+# GZ_PYTHON stand-in, as the L4's /usr/bin/python3: a newer protobuf in the user's site-packages
+# breaks Gazebo's bindings unless the user site is off. It answers the import check and, as the
+# bridge, records its arguments and serves its socket.
+if [ -z "${PYTHONNOUSERSITE:-}" ]; then
+  echo "TypeError: Descriptors cannot be created directly." >&2
+  exit 1
+fi
+if [ "$1" = -c ]; then
+  echo "$2" >> "$STUB_STATE/import.checks"
+  exit 0
+fi
 echo "$@" > "$STUB_STATE/bridge.args"
 echo "$GZ_PARTITION" > "$STUB_STATE/bridge.partition"
 sock=""
@@ -223,6 +233,10 @@ def test_a_generated_world_binds_px4_by_name_and_serves_the_camera(
     assert args[0].endswith("scripts/gz_bridge.py")
     assert args[1:] == ["--world", "default", "--model", "x500_0", "--socket", f"{sim}/camera.sock"]
     assert (state / "bridge.partition").read_text().strip() == "brainvpa_2"
+    # The bridge ran with the user site off, and its imports were checked once that way first.
+    assert (state / "import.checks").read_text().splitlines() == [
+        "import gz.transport13, gz.msgs10"
+    ]
     assert f"camera_socket={sim}/camera.sock" in (sim / "instance.txt").read_text()
     assert "bridge: serving" in started.stdout
     printed = _run(layout, "env", "-i", "2").stdout
@@ -230,6 +244,66 @@ def test_a_generated_world_binds_px4_by_name_and_serves_the_camera(
     pids = {p: int((sim / f"{p}.pid").read_text()) for p in ("gz", "bridge", "px4")}
     stopped = _run(layout, "stop", "-i", "2")
     assert stopped.returncode == 0 and not any(_alive(pid) for pid in pids.values())
+
+
+_NO_BINDINGS_PYTHON = r"""#!/usr/bin/env bash
+# GZ_PYTHON stand-in without Gazebo's bindings, user site or not.
+echo "$@" >> "$STUB_STATE/nobindings.calls"
+echo "ModuleNotFoundError: No module named 'gz'" >&2
+exit 1
+"""
+
+
+def test_a_camera_world_is_refused_before_gazebo_when_the_bindings_do_not_import(
+    layout: dict[str, str], tmp_path: Path
+) -> None:
+    """Negative control: a GZ_PYTHON that cannot import the bindings without the user's
+    site-packages, as the bridge runs, is refused before Gazebo or PX4 start, with the
+    interpreter's own error. A world without a camera has no bridge and no check."""
+    stubs = Path(layout["PATH"].split(":")[0])
+    _executable(stubs / "gz", _GZ_RECORDING)
+    _executable(tmp_path / "nobindings", _NO_BINDINGS_PYTHON)
+    camera = _generated_world(
+        tmp_path,
+        "# generated\nBVGZ_WORLD=default\nBVGZ_MODEL=x500_0\nBVGZ_RESOURCES=models\nBVGZ_CAMERA=1\n",
+    )
+    refused = _run(
+        layout,
+        "start",
+        "-i",
+        "3",
+        "-w",
+        str(camera / "world.sdf"),
+        GZ_PYTHON=str(tmp_path / "nobindings"),
+    )
+    assert refused.returncode != 0
+    assert "without the user's site-packages (PYTHONNOUSERSITE=1)" in refused.stderr
+    assert "No module named 'gz'" in refused.stderr  # the interpreter's own error is shown
+    state, sim = Path(layout["STUB_STATE"]), Path(layout["SIM_DIR"]) / "3"
+    assert not (state / "gz.resource_path").exists() and not (state / "px4.env").exists()
+    assert not any(sim.glob("*.pid")) and not (state / "bridge.args").exists()
+    assert (state / "nobindings.calls").read_text().splitlines() == [
+        "-c import gz.transport13, gz.msgs10"
+    ]
+    # Without a camera, the same interpreter is never asked: the world starts.
+    plain = tmp_path / "plain"
+    (plain / "models").mkdir(parents=True)
+    (plain / "world.sdf").write_text('<sdf><world name="default"></world></sdf>\n')
+    (plain / "world.env").write_text(
+        "# generated\nBVGZ_WORLD=default\nBVGZ_MODEL=x500_0\nBVGZ_RESOURCES=models\nBVGZ_CAMERA=0\n"
+    )
+    started = _run(
+        layout,
+        "start",
+        "-i",
+        "3",
+        "-w",
+        str(plain / "world.sdf"),
+        GZ_PYTHON=str(tmp_path / "nobindings"),
+    )
+    assert started.returncode == 0, started.stdout + started.stderr
+    assert len((state / "nobindings.calls").read_text().splitlines()) == 1
+    assert _run(layout, "stop", "-i", "3").returncode == 0
 
 
 @pytest.mark.parametrize(

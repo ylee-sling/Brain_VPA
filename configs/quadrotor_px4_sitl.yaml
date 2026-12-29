@@ -13,7 +13,7 @@ schedule:                   # three nested clocks; periods must be whole microse
 
 chunk:
   fade_us: 10000            # cross-fade window w; no overlap at T_d = 20 ms
-  ell_max_us: 45000         # largest chunk age the fast loop commits to
+  ell_max_us: 60000         # largest chunk age the fast loop commits to (J25; runs 1-5: 45000)
   n_miss_required: 3        # missed decisions Proposition 8 must cover
   history_depth: 4
   latency_ticks: 2          # decision latency emulated in lockstep runs

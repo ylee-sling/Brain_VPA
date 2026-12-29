@@ -552,7 +552,7 @@ def calibrate_novelty(
     order = rng.permutation(n)
     split = (n + 1) // 2
     bank_ids, calibration_ids = np.sort(order[:split]), np.sort(order[split:])
-    pool = np.concatenate([np.asarray(tokens[i], dtype=np.float64) for i in bank_ids])
+    pool = np.concatenate([np.asarray(tokens[int(i)], dtype=np.float64) for i in bank_ids])
     if pool.shape[0] <= k:
         raise ValueError(f"the bank episodes hold {pool.shape[0]} frames, need more than k = {k}")
     pick = np.sort(rng.choice(pool.shape[0], size=min(bank_frames, pool.shape[0]), replace=False))
@@ -561,7 +561,7 @@ def calibrate_novelty(
     knn = KnnScore(bank, k=neighbours, scale=1.0)
     statistics = np.full(calibration_ids.shape[0], -np.inf)
     for j, i in enumerate(calibration_ids):
-        distance = knn.distances(np.asarray(tokens[i], dtype=np.float64))
+        distance = knn.distances(np.asarray(tokens[int(i)], dtype=np.float64))
         if distance.shape[0] >= sustain:
             window = np.lib.stride_tricks.sliding_window_view(distance, sustain)
             statistics[j] = float(window.min(axis=1).max())
@@ -805,7 +805,7 @@ def calibrate_goal_support(
     order = rng.permutation(n)
     split = (n + 1) // 2
     bank_ids, calibration_ids = np.sort(order[:split]), np.sort(order[split:])
-    pool = [(int(i), t) for i in bank_ids for t in range(len(episodes[i]))]
+    pool = [(int(i), t) for i in bank_ids for t in range(len(episodes[int(i)]))]
     pick = np.sort(rng.choice(len(pool), size=min(bank_frames, len(pool)), replace=False))
     frames = np.stack([episodes[pool[j][0]].views[pool[j][1]] for j in pick])
     # Goal latents travel as FP16; the bank holds the same values (a retrieval is an entry).

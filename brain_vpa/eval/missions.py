@@ -19,7 +19,7 @@ from __future__ import annotations
 import dataclasses
 import itertools
 import math
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -57,7 +57,12 @@ from ..embodiments.quadrotor import (
     planar_goal_features,
 )
 from ..embodiments.rendering import SceneRenderer, require_renderer
-from ..models import SubcorticalModels, checkpoint_renderer
+from ..models import (
+    SubcorticalModels,
+    checkpoint_chunk_tail,
+    checkpoint_renderer,
+    require_chunk_tail,
+)
 from ..numerics import KnnScore
 from ..platform.jetson import ORIN_NANO_SUPER_8GB, DeviceProfile
 from ..runtime.cortex_link import CortexInvocation
@@ -73,6 +78,7 @@ __all__ = [
     "MissionResult",
     "Outcome",
     "PreconditionPlanner",
+    "check_chunk_tails",
     "check_renderers",
     "corridor_support",
     "fly",
@@ -470,6 +476,38 @@ def fly(
     return MissionResult(outcome, duration, completion, final, ticks, the_runner.summary)
 
 
+def _record(path: str) -> dict[str, Any]:
+    """A checkpoint's payload, memory-mapped: its records are read without its tensors."""
+    try:
+        payload: dict[str, Any] = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+    except RuntimeError:  # written without the zip format: no memory map
+        payload = torch.load(path, map_location="cpu", weights_only=True)
+    return payload
+
+
+def check_chunk_tails(configs: Mapping[str, StackConfig]) -> dict[str, str]:
+    """Refuse, before any flight, an arm whose checkpoint's ``L_swap`` tail starts after its
+    stack's (Milestone 15, D9: :func:`~brain_vpa.models.require_chunk_tail`); the notes of the
+    others (a tail that starts earlier, or none penalised), by arm. Arms without a checkpoint
+    fly untrained weights, which have no tail."""
+    notes: dict[str, str] = {}
+    payloads: dict[str, dict[str, Any]] = {}
+    for arm, config in sorted(configs.items()):
+        if config.checkpoint is None:
+            continue
+        path = str(config.checkpoint)
+        if path not in payloads:
+            payloads[path] = _record(path)
+        spec = config.spec()
+        trained = checkpoint_chunk_tail(payloads[path], spec.knot_spacing_us)
+        note = require_chunk_tail(
+            trained, config.chunk.build(spec), source=f"the checkpoint {path}"
+        )
+        if note is not None:
+            notes[arm] = note
+    return notes
+
+
 def check_renderers(
     renderer: int,
     *,
@@ -484,10 +522,7 @@ def check_renderers(
     A checkpoint's record is read without loading its tensors (memory-mapped).
     """
     for path in sorted({str(p) for p in checkpoints}):
-        try:
-            payload = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
-        except RuntimeError:  # written without the zip format: no memory map
-            payload = torch.load(path, map_location="cpu", weights_only=True)
+        payload = _record(path)
         require_renderer(checkpoint_renderer(payload), renderer, source=f"the checkpoint {path}")
     if calibration is not None:
         require_renderer(

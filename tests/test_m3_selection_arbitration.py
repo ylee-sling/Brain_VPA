@@ -771,12 +771,14 @@ def test_config_round_trips_through_plain_mappings() -> None:
     cfg = StackConfig(ladder=FAST_LADDER, chunk=ChunkConfig(fade_us=15_000))
     again = from_mapping(StackConfig, to_mapping(cfg))
     assert again == cfg and again.shield[0].margin_m == 0.55 and isinstance(again.shield, tuple)
-    assert cfg.chunk.build(cfg.spec()).missed_decision_tolerance(cfg.schedule.build().t_d_us) == 12
+    # (320 - 60 - 15) // 20 - 1 at the default ell_max of 60 ms (J25; 12 at run 5's 45 ms)
+    assert cfg.chunk.build(cfg.spec()).missed_decision_tolerance(cfg.schedule.build().t_d_us) == 11
     default = StackConfig()
     timing = default.chunk.build(default.spec())
-    assert timing.fade_us == 10_000 and not timing.fades_can_overlap(
-        20_000, 35_000
-    )  # w = 10 ms: no overlap
+    # w = 10 ms: no overlap for up to 10 ms of age jitter (ell_max - ell_min), and overlap beyond.
+    jitter = timing.ell_max_us - 10_000
+    assert timing.fade_us == 10_000 and not timing.fades_can_overlap(20_000, jitter)
+    assert timing.fades_can_overlap(20_000, jitter - 1)
     with pytest.raises(KeyError, match="unknown configuration keys"):
         from_mapping(StackConfig, {"laddr": {}})
     with pytest.raises(ValueError):

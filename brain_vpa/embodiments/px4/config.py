@@ -177,9 +177,11 @@ class PerceptionConfig:
         renderer, texture_seed: renderer version and the world's texture seed, as in the mock
             plant (renderer 1 for checkpoints trained before Milestone 13); ``"gazebo"`` frames
             are renderer 3.
-        shield_points: with ``"gazebo"``, what the shield reads: ``"known"`` (the listed
-            cylinders' nearest surface points) or ``"depth"`` (the camera's depth memory, for
-            D3's A/B); the other sources have no choice (``"known"``).
+        shield_points: with ``"gazebo"``, what the shield reads: ``"depth"`` (the camera's
+            depth memory: J22, from Milestone 15) or ``"known"`` (the listed cylinders' nearest
+            surface points, run 5's). ``None`` is the source's default: ``"depth"`` with
+            ``"gazebo"``, ``"known"`` otherwise; the other sources have no choice
+            (``"known"``). :attr:`shield_reads` is the value in effect.
     """
 
     source: str = "known_map"
@@ -189,12 +191,12 @@ class PerceptionConfig:
     depth_range_m: float = 8.0
     renderer: int = RENDERER_VERSION
     texture_seed: int = 0
-    shield_points: str = "known"
+    shield_points: str | None = None
 
     def __post_init__(self) -> None:
         if self.source not in ("known_map", "gazebo", "external"):
             raise ValueError("perception source must be 'known_map', 'gazebo' or 'external'")
-        if self.shield_points not in SHIELD_POINTS:
+        if self.shield_points is not None and self.shield_points not in SHIELD_POINTS:
             raise ValueError(f"shield_points must be one of {SHIELD_POINTS}")
         if self.shield_points == "depth" and self.source != "gazebo":
             raise ValueError("the shield reads depth only from Gazebo's camera (source 'gazebo')")
@@ -209,6 +211,14 @@ class PerceptionConfig:
             )
         if self.renderer not in RECORDED_RENDERERS:
             raise ValueError(f"perception renderer must be one of {RECORDED_RENDERERS}")
+
+    @property
+    def shield_reads(self) -> str:
+        """What the shield reads: ``shield_points``, or the source's default (``"depth"`` on
+        Gazebo's camera, J22; ``"known"`` otherwise)."""
+        if self.shield_points is not None:
+            return self.shield_points
+        return "depth" if self.source == "gazebo" else "known"
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

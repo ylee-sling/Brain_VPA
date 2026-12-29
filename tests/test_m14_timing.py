@@ -356,6 +356,8 @@ def test_the_interpreter_options_reach_the_plant_and_collect_sets_its_threads(
             "1",
             "--shadow-every",
             "0",
+            "--shield-points",
+            "known",  # without the shadow (J22)
         ]
     )
     changes = apply_plant_options(args, "mock", base, 2)

@@ -286,9 +286,10 @@ class GazeboPlantConfig:
             reach).
         start_timeout_s, engage_timeout_s, land_timeout_s: bounds of the bring-up [s].
         frames_after_swap: frames to wait for after a scenery swap before a mission starts.
-        shield_points: what the shield reads: ``"known"`` (the world's cylinders, run 5's) or
-            ``"depth"`` (the depth camera's memory, D3's A/B: it needs the depth shadow,
-            ``realtime.shadow_every`` at least 1).
+        shield_points: what the shield reads: ``"depth"`` (the depth camera's memory; the
+            default from Milestone 15, J22: it needs the depth shadow, ``realtime.shadow_every``
+            at least 1) or ``"known"`` (the world's cylinders, run 5's). A run without the
+            shadow must say ``"known"``.
     """
 
     simulator: str = "script"
@@ -309,7 +310,7 @@ class GazeboPlantConfig:
     engage_timeout_s: float = 90.0
     land_timeout_s: float = 60.0
     frames_after_swap: int = 25
-    shield_points: str = "known"
+    shield_points: str = "depth"
 
     def __post_init__(self) -> None:
         if self.simulator not in ("script", "fake", "attached"):
@@ -317,7 +318,10 @@ class GazeboPlantConfig:
         if self.shield_points not in SHIELD_POINTS:
             raise ValueError(f"shield_points must be one of {SHIELD_POINTS}")
         if self.shield_points == "depth" and self.realtime.shadow_every < 1:
-            raise ValueError("the shield reads depth from the depth shadow: shadow_every >= 1")
+            raise ValueError(
+                "the shield reads depth from the depth shadow (shadow_every >= 1); a run without "
+                "the shadow must say shield_points 'known' (--shield-points known)"
+            )
         if self.simulator == "attached" and not (self.connection and self.camera_socket):
             raise ValueError("an attached simulator needs connection and camera_socket")
         if not 0 <= self.instance < 50:

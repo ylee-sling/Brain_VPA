@@ -119,7 +119,11 @@ class ChunkConfig:
     Attributes:
         fade_us: cross-fade window ``w`` [us]. 10 ms at ``T_d = 20 ms`` satisfies
             ``w <= T_d - (ell_max - ell_min)`` for up to 10 ms of age jitter, so fades do not overlap.
-        ell_max_us: largest chunk age the sender commits to [us].
+        ell_max_us: largest chunk age the sender commits to [us]. 60 ms from Milestone 15
+            (J25, D5: J14's rule on run 5's flights, whose worst chunk-age 99th percentile was
+            53.2 ms); runs 1-5 flew 45 ms. Stage 2's ``ell_max_us`` places ``T_tail`` with the
+            same value, and a stack refuses a checkpoint whose tail starts after its own
+            (:func:`~brain_vpa.models.require_chunk_tail`, D9).
         n_miss_required: consecutive missed decisions Eq. (36) must tolerate.
         history_depth: chunks kept in the X-bus window.
         latency_ticks: decision latency emulated by the lockstep runner [ticks].
@@ -128,7 +132,7 @@ class ChunkConfig:
     """
 
     fade_us: int = 10_000
-    ell_max_us: int = 45_000
+    ell_max_us: int = 60_000
     n_miss_required: int = 3
     history_depth: int = 4
     latency_ticks: int = 2

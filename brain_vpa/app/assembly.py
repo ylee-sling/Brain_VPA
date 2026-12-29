@@ -47,7 +47,7 @@ from ..diencephalon.thalamus.ood import OodMonitor
 from ..embodiments.quadrotor import Embodiment, Plant, QuadrotorEmbodiment
 from ..hippocampus.episodes import EpisodeBook, HippocampusWriter, SalienceWeights
 from ..hippocampus.store import EpisodicStore
-from ..models import SubcorticalModels
+from ..models import SubcorticalModels, require_chunk_tail
 from ..platform.jetson import ORIN_NANO_SUPER_8GB, DeviceProfile
 from ..platform.resources import (
     ActuationPower,
@@ -232,6 +232,9 @@ def build_stack(
     spec = dataclasses.replace(base_spec, n_primitives=fast_models.n_primitives)
     schedule = cfg.schedule.build()
     timing = cfg.chunk.build(spec)
+    # Every knot this stack executes beyond the cross-fade must have been held to K3 in
+    # training (Milestone 15, D9); the flying tools report the notes of an earlier tail.
+    require_chunk_tail(fast_models.chunk_tail, timing, source="the models")
     the_clock = clock if clock is not None else ManualClock()
     adapter = embodiment if embodiment is not None else QuadrotorEmbodiment(spec)
     pose_box: LatestValue[Pose | None] = LatestValue(

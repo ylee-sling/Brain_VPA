@@ -11,7 +11,8 @@ bridge instead, for a dry run without PX4 or Gazebo.
 
 The flying process's interpreter (Milestone 14, phase D; :mod:`brain_vpa.runtime.interpreter`):
 ``--gc default|freeze|flight``, ``--switch-interval-us``, ``--affinity-reserve`` and
-``--shadow-every``. What the shield reads (D3's A/B): ``--shield-points known|depth``.
+``--shadow-every``. What the shield reads: ``--shield-points depth|known`` (``depth`` by
+default from Milestone 15, J22; a run with ``--shadow-every 0`` must say ``known``).
 """
 
 from __future__ import annotations
@@ -60,8 +61,9 @@ def add_plant_arguments(parser: argparse.ArgumentParser, *, plants: tuple[str, .
     group.add_argument(
         "--shield-points",
         choices=SHIELD_POINTS,
-        help="what the shield reads: known (the world's cylinders; default) or depth (the depth "
-        "camera's memory, the nearest point of each column: D3's A/B; needs the depth shadow)",
+        help="what the shield reads: depth (the depth camera's memory, the nearest point of "
+        "each column; default, J22; needs the depth shadow) or known (the world's cylinders, "
+        "run 5's; say it to fly with --shadow-every 0)",
     )
     add_realtime_arguments(group)
 

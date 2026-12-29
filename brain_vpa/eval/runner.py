@@ -51,11 +51,13 @@ from ..embodiments.rendering import GAZEBO_RENDERER
 from ..models import SubcorticalModels
 from ..runtime.placement import InferencePlacement, place_models
 from ..threads import configure_process, execution_info, plan_parallelism, torch_threads
+from .diagnosis import flight_diagnosis, milestone_segments
 from .expert import ExpertConfig, PrivilegedExpert
 from .missions import (
     MissionConfig,
     MissionResult,
     Outcome,
+    check_chunk_tails,
     check_renderers,
     corridor_support,
     fly,
@@ -268,6 +270,11 @@ class EpisodeMetrics:
     [deg], NaN if the vehicle never entered it: the statistic of ``POSE_YAW_RAD``'s rule (Y3),
     re-measured on PX4 in Gazebo (phase C).
 
+    What held the flight (Milestone 15): ``diagnosis`` is the post-flight record of
+    :func:`~brain_vpa.eval.diagnosis.flight_diagnosis` (where the flight ended, its last
+    seconds, its milestone segments, the D-bus's verdicts and the interrupts), computed from
+    the recording after the flight.
+
     The arrays at the end feed pooled metrics (AUROC, effective rank) and are not exported.
     """
 
@@ -342,6 +349,7 @@ class EpisodeMetrics:
     timing_valid: bool = True
     timing_reasons: tuple[str, ...] = ()
     real_time: dict[str, Any] = field(default_factory=dict)
+    diagnosis: dict[str, Any] = field(default_factory=dict)
 
     def export(self) -> dict[str, Any]:
         """JSON-ready scalars and small mappings (the arrays are left out)."""
@@ -456,18 +464,8 @@ def episode_metrics(
     # at every decision with a milestone; D_stale of every packet the D-bus judged.
     with_goal = np.isfinite(d.goal_distance) & ~np.isnan(d.waypoint).any(axis=1)
     offsets = np.hypot(*(d.pose[with_goal, :2] - d.waypoint[with_goal, :2]).T)
-    # A segment ends where the packet or the gate's milestone changes, or decisions skip. The
-    # report's pointer has already moved at an advance, so the gate's milestone is m - advanced
-    # (the firing decision belongs to the milestone that fired).
-    gate_m = d.m.astype(np.int64) - d.advanced.astype(np.int64)
-    rows = np.flatnonzero(with_goal)
-    fresh = np.ones(rows.shape[0], dtype=np.bool_)
-    fresh[1:] = (
-        (np.diff(rows) != 1)
-        | (d.goal_t_snap_us[rows][1:] != d.goal_t_snap_us[rows][:-1])
-        | (gate_m[rows][1:] != gate_m[rows][:-1])
-    )
-    segments = np.cumsum(fresh) - 1
+    # Milestone segments (the packet's and the gate's milestone; diagnosis.milestone_segments).
+    rows, segments = milestone_segments(d)
     # Milestones as poses (Milestone 14): the pose test, and the position part alone.
     yaw_tolerance = cfg.base_runtime().precondition_yaw_rad
     arrived = pose_test(d.pose[rows], d.waypoint[rows], radius_m=ARRIVAL_M, yaw_rad=yaw_tolerance)
@@ -544,6 +542,16 @@ def episode_metrics(
         for fb in (service.feedback if service is not None else ())
         if fb.d_stale is not None
     ]
+    diagnosis = flight_diagnosis(
+        d,
+        t,
+        goal=scenario.goal,
+        feedback=tuple(service.feedback) if service is not None else (),
+        yaw_rad=yaw_tolerance,
+        n_dw=n_dw,
+        min_free_range_m=stack.cfg.bus.min_free_range_m,
+        n_sectors=stack.spec.n_sectors,
+    )
     return EpisodeMetrics(
         arm=arm_id,
         seed=scenario.seed,
@@ -608,6 +616,7 @@ def episode_metrics(
         goal_entry_yaw_deg=goal_entry_yaw_deg,
         goal_yaw_errors=yaw_errors.astype(np.float64),
         goal_arrived=arrived,
+        diagnosis=diagnosis,
     )
 
 
@@ -677,6 +686,9 @@ class _PairedFlights:
             calibration_renderer=None if self.calibration is None else self.calibration.renderer,
             calibration=cfg.calibration,
         )
+        # Every arm's checkpoint must have been held to K3 on its stack's tail (D9); a stricter
+        # tail flies, with a note.
+        self.tail_notes: dict[str, str] = check_chunk_tails(self.configs)
         self.spec: InterfaceSpec = stack_cfg.spec()
         self.text = HashTextEncoder(self.spec.d_text)
         self.base_runtime = cfg.base_runtime()
@@ -896,6 +908,9 @@ def run_paired(
     """
     started = time.perf_counter()
     flights = _PairedFlights(cfg, stack_cfg)
+    if progress is not None:
+        for arm_id, note in flights.tail_notes.items():
+            progress(f"{arm_id}: {note}")
     seeds = scenario_seeds(cfg.episodes, split=cfg.split, base=cfg.seed_base)
     plan = plan_parallelism(workers, threads, tasks=len(seeds))
     episodes: dict[str, list[EpisodeMetrics]] = {item.arm_id: [] for item in flights.arms}
@@ -933,6 +948,8 @@ def run_paired(
     execution = execution_info(plan, start_method=start_method)
     execution["wall_s"] = round(time.perf_counter() - started, 3)
     execution["inference"] = cfg.inference.describe()
+    if flights.tail_notes:
+        execution["chunk_tail"] = dict(flights.tail_notes)
     calibration = flights.calibration
     return EvalResult(
         config=cfg,

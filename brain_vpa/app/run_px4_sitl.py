@@ -172,8 +172,9 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--shield-points",
         choices=SHIELD_POINTS,
-        help="with Gazebo's camera: what the shield reads, known (the world's cylinders; the "
-        "YAML's default) or depth (the depth camera's memory: D3's A/B; needs the depth shadow)",
+        help="with Gazebo's camera: what the shield reads, depth (the depth camera's memory; "
+        "the default, J22; needs the depth shadow) or known (the world's cylinders, run 5's; "
+        "say it to fly with --no-depth-shadow)",
     )
     parser.add_argument("--obstacles", help='"x,y;x,y" cylinder centres [m]; overrides the YAML')
     parser.add_argument("--checkpoint", type=Path, help="fast-loop models.pt")
@@ -349,12 +350,16 @@ def build_sitl_runtime(args: argparse.Namespace) -> SitlRuntime:
             perception_cfg = dataclasses.replace(perception_cfg, shield_points=args.shield_points)
         except ValueError as exc:
             raise SystemExit(f"--shield-points: {exc}") from exc
-    if perception_cfg.shield_points == "depth" and args.no_depth_shadow:
+    if perception_cfg.shield_reads == "depth" and args.no_depth_shadow:
         # Without the shadow nothing would publish the shield's points: it would see nothing.
-        raise SystemExit("the shield reads depth from the depth shadow: drop --no-depth-shadow")
+        raise SystemExit(
+            "the shield reads depth from the depth shadow: drop --no-depth-shadow, or say "
+            "--shield-points known to fly without it"
+        )
     sitl = dataclasses.replace(sitl, link=link_cfg, perception=perception_cfg)
     if perception_cfg.source in ("known_map", "gazebo"):  # an external bridge records none
         inputs.require_renderer(perception_cfg.renderer)
+    inputs.require_chunk_tail()
     spec = cfg.spec()
     device = device_profile(args.device_profile)
     report = models.parameter_report()
@@ -640,6 +645,7 @@ def record_mission(args: argparse.Namespace) -> int:
         dagger = dataclasses.replace(dagger, inference=placement)
     place_models(inputs.models, dagger.inference)
     cfg = apply_overrides(inputs.cfg, dagger.stack_overrides)
+    inputs.require_chunk_tail(cfg)
     spec = cfg.spec()
     camera_json = {k: v for k, v in manifest["scene"]["camera"].items() if k != "focal_px"}
     simulator: Simulator

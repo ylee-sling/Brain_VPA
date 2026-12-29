@@ -258,7 +258,7 @@ each path's time per decision. Block E0 (`m14_phaseE0.sh` on the box) runs it, t
 3, the CPU on 2 and the 3-simulator cell again, each cell with the locked settings
 (`LOCKED="--gc flight --affinity-reserve 1 --shadow-every 1"`) and the GPU's use sampled
 (`E0_DEVICE=cpu` dry-runs it without a GPU). Its summary ends with the reading: the most
-simulators that hold, and `ell_max` kept at 45 ms or re-set.
+simulators that hold, and `ell_max` kept at its configured value (45 ms then) or re-set.
 
 ### Run 5 (Milestone 14, phase E)
 
@@ -287,7 +287,7 @@ stops run 5 in a tmux server of its own, with the first start's settings; about 
 ### The depth shield's A/B (Milestone 14, D3)
 
 ```bash
---shield-points depth   # known (default, run 5's) | depth: the shield reads the depth camera's memory
+--shield-points depth   # depth (the default from Milestone 15, J22) | known: the world's cylinders, run 5's
 ```
 
 With `depth` the camera thread hands the shield, after each frame, the depth memory's points
@@ -318,6 +318,29 @@ shield's A/B: results", J22-J26):
   40 against 44, McNemar's exact p = 0.289), so from the next run `--shield-points depth` is the
   default on Gazebo. The depth memory held no point in 8.3 % (expert) and 21.6 % (learner) of
   the frames with an obstacle within 4 m (J22).
+
+### The next run's defaults (Milestone 15, phase B)
+
+- **The shield reads depth on Gazebo** (J22): `GazeboPlantConfig.shield_points` and the
+  adapter's Gazebo source (`perception.shield_points: null` in `configs/sitl_px4.yaml` reads
+  depth there and the known map elsewhere). It needs the depth shadow, so a run with
+  `--shadow-every 0` (or `brain-vpa-sitl --no-depth-shadow`) is refused unless it says
+  `--shield-points known`; the timing sweep's `shadow-off` cell does.
+- **`ell_max` is 60 ms** (J25, D5: run 5's worst flight's chunk-age 99th percentile, 53.2 ms,
+  plus 5 ms, rounded up to 5 ms), in the stack (`chunk.ell_max_us`) and in Stage 2
+  (`ell_max_us`), which places `T_tail` from knot 3 (knot 2 at 45 ms). Eq. (36) tolerates 11
+  missed decisions (3 required) and Proposition 4 caps the speed at 2.469 m/s at 3.5 m (2.488 at
+  45 ms); on Gazebo the governor's decision age follows it (J13).
+- **Checkpoints record their tail** (D9): Stage 2 writes `chunk_tail` (`ell_max_us`, `fade_us`,
+  the knot spacing, `lambda_swap`, the first knot). One without a record was trained at 45 ms
+  (runs 1-5, knot 2). A stack refuses models whose tail starts after its own, where knots it
+  executes beyond the cross-fade were never held to K3, and flies one that starts before with a
+  note in the run's log, the report (`execution.chunk_tail`) and a collection's manifest. Run
+  5's checkpoints therefore fly on the 60 ms stack, with the note.
+- **Replays of run 5's arms** pin its settings: `--shield-points known` and
+  `--stack-config configs/stack_run5_timing.yaml` (`ell_max` 45 ms). The pairings
+  (`shield_ab`, `repeat`) compare each flight's recorded `ell_max_us`, which a report's
+  `stack_overrides` does not show, and refuse a pair flown at two values.
 
 ## Frames
 
