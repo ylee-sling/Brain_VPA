@@ -137,7 +137,8 @@ def nested_subsets(names: Sequence[str], sizes: Sequence[int], seed: int) -> dic
     by the number of episodes it holds. A size above the number of names takes them all, so
     sizes past it collapse into one."""
     order = [
-        names[i] for i in np.random.default_rng([int(seed), ORDER_STREAM]).permutation(len(names))
+        names[int(i)]
+        for i in np.random.default_rng([int(seed), ORDER_STREAM]).permutation(len(names))
     ]
     held = sorted({min(int(n), len(order)) for n in sizes if int(n) > 0 and order})
     return {n: order[:n] for n in held}
