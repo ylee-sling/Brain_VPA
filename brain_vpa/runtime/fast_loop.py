@@ -133,6 +133,8 @@ class RaiseOrigin:
 
 
 _STALL = RaiseOrigin(RaiseKind.TIMEOUT, "STALL")
+#: The distances the ladder's progress can be measured in (``FastLoopConfig.progress``).
+PROGRESS_SPACES: tuple[str, ...] = ("latent", "metres")
 _LINK = RaiseOrigin(RaiseKind.LINK, InterruptCause.LINK.name)
 
 
@@ -145,7 +147,15 @@ class FastLoopConfig:
             ``tau* = gate_kappa sqrt(2 d) gamma_bar*``.
         gate_kappa: multiplier ``kappa`` of the default threshold.
         n_dw: decisions the gate must hold (Eq. 28).
-        progress_fraction: ``delta_p`` as a fraction of ``sqrt(2 d) gamma_bar*``.
+        progress: the distance of the ladder's progress events (A5, Proposition 10).
+            ``"latent"``: the latent distance to the milestone, with ``delta_p`` =
+            ``progress_fraction`` ``sqrt(2 d) gamma_bar*`` (runs 1-5); ``"metres"``: the
+            horizontal distance to the milestone's waypoint, from ``S_t``'s goal slots (the plane
+            of the pose test), with ``delta_p`` = ``progress_m`` (D13 (c), Milestone 16, for the
+            geometric gate, whose milestones are waypoints). Under metres a milestone without a
+            waypoint has no distance, and only its advance is progress.
+        progress_fraction: ``delta_p`` as a fraction of ``sqrt(2 d) gamma_bar*`` (latent).
+        progress_m: ``delta_p`` [m] (metres; 5 cm, the improvement J27's record counts).
         sigma_crit: critical dispersion (Eq. 7); alpha_sigma: release rate of Eq. (5).
         sustain: decisions a condition must persist to become a hard cause.
         reservoir_every, reservoir_burst: mean reservoir rate of the episodic log and the
@@ -158,7 +168,9 @@ class FastLoopConfig:
     gate_threshold: float | None = None
     gate_kappa: float = 0.35
     n_dw: int = 3
+    progress: str = "latent"
     progress_fraction: float = 0.02
+    progress_m: float = 0.05
     sigma_crit: float = 0.30
     alpha_sigma: float = 0.05
     sustain: int = 5
@@ -167,6 +179,14 @@ class FastLoopConfig:
     episode_tail: int = 10
     noise_seed: int = 0
     cortex_link_required: bool = True
+
+    def __post_init__(self) -> None:
+        if self.progress not in PROGRESS_SPACES:
+            raise ValueError(f"progress must be one of {PROGRESS_SPACES}, got {self.progress!r}")
+        for name in ("progress_fraction", "progress_m"):
+            value = float(getattr(self, name))
+            if not math.isfinite(value) or value <= 0.0:
+                raise ValueError(f"{name} must be finite and positive")
 
 
 @dataclass(slots=True)
@@ -306,7 +326,21 @@ class FastLoop:
             if cfg.gate_threshold is not None
             else default_threshold(cfg.gate_kappa, spec.d_latent, self._scale)
         )
-        self._progress = ProgressTracker(cfg.progress_fraction * unit)
+        # Progress (A5): the latent distance, or the waypoint's horizontal offset in S_t's goal
+        # slots (D13 (c)); delta_p in the same units, as Proposition 10's bound needs.
+        self._progress_slots: tuple[int, int] | None = None
+        if cfg.progress == "metres":
+            if spec.d_goal_feature < 2:
+                raise ValueError(
+                    "fast.progress 'metres' needs the embodiment's goal feature: its first two "
+                    "entries are the waypoint's horizontal offset"
+                )
+            goal = spec.goal_state_idx
+            self._progress_slots = (int(goal[0]), int(goal[1]))
+            self._delta_p = float(cfg.progress_m)
+        else:
+            self._delta_p = cfg.progress_fraction * unit
+        self._progress = ProgressTracker(self._delta_p)
         self._ladder = EscalationLadder(ladder, 0)
         self._gate = RoutingGate(cfg.reservoir_every, cfg.reservoir_burst)
         self._episode_open = False
@@ -346,6 +380,24 @@ class FastLoop:
         )
 
     # -- state visible to tests and the runner ------------------------------------
+    @property
+    def progress_delta(self) -> float:
+        """``delta_p`` of the progress events, in the units of ``FastLoopConfig.progress``
+        (latent, or metres): with ``D_0`` in the same units it gives Proposition 10's bound."""
+        return self._delta_p
+
+    def _progress_distance(
+        self, latent: float, state: npt.NDArray[Any], waypoint: npt.NDArray[Any] | None
+    ) -> float:
+        """The distance progress is measured on: the FSM's latent distance, or under metres
+        the horizontal distance to the milestone's waypoint (NaN without one)."""
+        if self._progress_slots is None:
+            return latent
+        if waypoint is None:
+            return math.nan
+        i, j = self._progress_slots
+        return math.hypot(float(state[i]), float(state[j]))
+
     @property
     def terminal(self) -> bool:
         """The ladder reached L4: terminal safe behavior, operator requested."""
@@ -564,7 +616,9 @@ class FastLoop:
                 # Progress events count the plan's own progress only (Proposition 10); the
                 # steps of a recovery rule do not reset the ladder.
                 advanced = step.advanced
-                progress = self._progress.update(step.distance, step.advanced)
+                progress = self._progress.update(
+                    self._progress_distance(step.distance, state, waypoint), step.advanced
+                )
             if advanced:
                 flags |= StepFlags.MILESTONE
             if step.complete:

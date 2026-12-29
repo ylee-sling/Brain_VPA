@@ -158,7 +158,12 @@ class MilestoneFSM:
 
 class ProgressTracker:
     """Progress events of Section 3.4.2 (A5): a milestone advance, or a new best distance to
-    the current milestone that improves the previous best by at least ``delta_p``."""
+    the current milestone that improves the previous best by at least ``delta_p`` (in the
+    distance's own units: latent, or metres under the fast loop's ``progress: metres``).
+
+    A distance that is not finite is no sample (a milestone with no distance in the tracker's
+    space, such as one without a waypoint under metres): only an advance is progress then, and
+    the phase's starting distance ``D_0`` is its first finite one."""
 
     def __init__(self, delta_p: float) -> None:
         if delta_p <= 0.0:
@@ -174,6 +179,8 @@ class ProgressTracker:
         if advanced:
             self._best = math.inf
             return True
+        if not math.isfinite(distance):
+            return False
         if math.isinf(self._best):
             self._best = distance  # first sample of a phase: the starting distance D_0
             return False
