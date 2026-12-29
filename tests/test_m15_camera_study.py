@@ -617,3 +617,225 @@ def test_a5_on_the_fake_simulator_repeats_a4_and_reads_d7(
         is False
     )
     assert "repeats A4 on these poses: NO" in (tmp_path / "a5-off" / "summary.txt").read_text()
+
+
+# -- E1, retrieval from an earlier flight --------------------------------------------------------
+#: Three training goal frames as they stood to their own waypoints: (forward, left, up [m],
+#: heading offset [deg], nose up [deg], roll [deg]), and their waypoints' headings [rad].
+_DONOR_OFFSETS = (
+    (-0.30, 0.20, 0.10, 4.0, 2.5, -1.5),
+    (0.15, -0.25, -0.05, -6.0, 4.0, 1.0),
+    (-0.10, 0.00, 0.20, 8.0, 1.0, 0.0),
+)
+_DONOR_HEADINGS = (0.4, -2.9, 3.1)
+
+
+def _wrap(angle: float) -> float:
+    return math.atan2(math.sin(angle), math.cos(angle))
+
+
+def _placed(waypoint: np.ndarray, forward: float, left: float, up: float) -> np.ndarray:
+    """A point ``forward``, ``left`` and ``up`` of a waypoint, in its heading frame [m]."""
+    c, s = math.cos(float(waypoint[3])), math.sin(float(waypoint[3]))
+    out: np.ndarray = np.asarray(waypoint[:3], dtype=np.float64) + np.array(
+        [c * forward - s * left, s * forward + c * left, up]
+    )
+    return out
+
+
+def test_a_donor_carries_its_offset_to_another_waypoint() -> None:
+    """A goal frame's offset from its waypoint, read in the waypoint's heading frame, is placed
+    at another waypoint in that one's frame, with the heading offset, pitch and roll kept; across
+    the heading's wrap too. A frame placed at its own waypoint gives its pose and attitude back,
+    and a shift moves the position along the heading only. Control: the same offset read in the
+    world frame (no rotation) lands elsewhere."""
+    home = np.array([2.3, 0.8, 1.5, 0.3])
+    offset = (-0.30, 0.20, 0.10, math.radians(4.0), 2.5, -1.5)
+    q = cs.quat_from_euler(home[3] + offset[3], offset[4], offset[5])
+    pose = np.append(_placed(home, *offset[:3]), home[3] + offset[3])
+    donor = cs.donor_of(pose, home, q, source="shard", frame=7)
+    assert donor.offsets() == pytest.approx(offset, abs=1e-12)
+    assert (donor.source, donor.frame) == ("shard", 7)
+    # Its own waypoint: the frame's pose and attitude back (up to the quaternion's sign).
+    position, turned = cs.retrieval_pose(home, donor)
+    assert np.allclose(position, pose[:3], atol=1e-12)
+    assert abs(float(np.dot(turned, q))) == pytest.approx(1.0, abs=1e-12)
+    # Another waypoint, heading near +pi so that the offset's heading wraps past it.
+    there = np.array([10.0, -4.0, 2.0, math.pi - 0.05])
+    position, turned = cs.retrieval_pose(there, donor)
+    assert np.allclose(position, _placed(there, *offset[:3]), atol=1e-12)
+    yaw, nose_up, roll = cs.euler_from_quat(turned)
+    assert yaw == pytest.approx(_wrap(there[3] + offset[3]), abs=1e-9)
+    assert yaw < 0.0  # wrapped past +pi
+    assert (nose_up, roll) == pytest.approx(offset[4:], abs=1e-9)
+    # Placed there and read back: the same donor.
+    again = cs.donor_of(np.append(position, yaw), there, turned)
+    assert again.offsets() == pytest.approx(offset, abs=1e-9)
+    # A shift moves the position along the heading, nothing else.
+    shifted, turned_shifted = cs.retrieval_pose(there, donor, shift_m=2.0)
+    assert np.allclose(
+        shifted - position, 2.0 * np.array([math.cos(there[3]), math.sin(there[3]), 0.0])
+    )
+    assert np.array_equal(turned_shifted, turned)
+    # Control: the offset added in the world frame is not where the donor stood.
+    unrotated = there[:3] + np.array(offset[:3])
+    assert np.linalg.norm(unrotated - position) > 0.3
+
+
+def test_donors_are_drawn_per_segment_and_repeat() -> None:
+    """``min(k, pool)`` distinct donors, sorted, the same on every call for one segment, from a
+    generator that depends on the seed, the world and the goal frame only. Control: another
+    world, frame or seed draws differently."""
+    first = cs.draw_donors(860, 4, 0, 500123, 88)
+    assert first.dtype == np.int64 and first.shape == (4,)
+    assert np.array_equal(first, np.unique(first)) and first.min() >= 0 and first.max() < 860
+    assert np.array_equal(first, cs.draw_donors(860, 4, 0, 500123, 88))
+    for other in ((860, 4, 0, 500124, 88), (860, 4, 0, 500123, 89), (860, 4, 1, 500123, 88)):
+        assert not np.array_equal(first, cs.draw_donors(*other))
+    assert np.array_equal(cs.draw_donors(3, 4, 0, 1, 2), np.arange(3))
+    assert cs.draw_donors(0, 4, 0, 1, 2).shape == (0,)
+    assert cs.draw_donors(10, 0, 0, 1, 2).shape == (0,)
+
+
+def test_swap_order_gives_every_segment_another() -> None:
+    """Each segment is scored against another's goals: a permutation with no fixed point, the
+    same for one seed. Control: one segment has no other."""
+    for n in range(2, 40):
+        order = cs.swap_order(n, 0)
+        assert order is not None
+        assert sorted(order.tolist()) == list(range(n))
+        assert not np.any(order == np.arange(n))
+        assert np.array_equal(order, np.asarray(cs.swap_order(n, 0)))
+    assert not np.array_equal(np.asarray(cs.swap_order(30, 0)), np.asarray(cs.swap_order(30, 1)))
+    assert cs.swap_order(1, 0) is None and cs.swap_order(0, 0) is None
+
+
+def test_the_retrieval_rule_at_its_boundaries() -> None:
+    """D10's bars (0.30, 0.15), and no verdict unless the own-donor control holds in 0.9 of the
+    segments and the swapped control stays below 0.15, for both encoders."""
+    own = {"it0": 0.9, "it1": 1.0}
+    swapped = {"it0": 0.1499, "it1": 0.0}
+
+    def verdict(
+        p0: float | None, p1: float | None, s: dict[str, Any] = swapped, o: dict[str, Any] = own
+    ) -> str:
+        return cs.retrieval_verdict({"it0": p0, "it1": p1}, s, o)
+
+    assert verdict(0.30, 0.31).startswith("a retrieval arm goes into run 6")
+    assert verdict(0.30, 0.2999).startswith("partial")
+    assert verdict(0.1499, 0.0).startswith("no retrieval arm")
+    assert verdict(0.15, 0.0).startswith("partial")
+    assert verdict(None, 0.5).startswith("undecided")
+    assert verdict(0.5, 0.5, {"it0": None, "it1": 0.0}).startswith("undecided")
+    assert verdict(0.5, 0.5, swapped, {"it0": 0.8999, "it1": 1.0}).startswith(
+        "no verdict: the own-donor control"
+    )
+    assert verdict(0.5, 0.5, {"it0": 0.0, "it1": 0.15}).startswith(
+        "no verdict: another segment's retrieved goals"
+    )
+    assert cs.retrieval_verdict({}, {}, {}).startswith("undecided")
+
+
+def _donor_shard(directory: Path, index: int, waypoint: np.ndarray) -> None:
+    """A training episode as brain-vpa-collect writes it, reduced to what the donor pool reads:
+    ten decisions of one segment whose goal frame (decision 5) stands at donor ``index``'s
+    offset from ``waypoint``."""
+    forward, left, up, yaw_deg, nose_up, roll = _DONOR_OFFSETS[index]
+    n, g = 10, 5
+    w = np.array([*waypoint[:3], _DONOR_HEADINGS[index]])
+    pose = np.tile(np.append(_placed(w, -2.0, 0.0, 0.0), w[3]), (n, 1))
+    pose[g] = np.append(_placed(w, forward, left, up), w[3] + math.radians(yaw_deg))
+    state = np.zeros((n, 17), dtype=np.float32)
+    state[:, 4] = 1.0
+    state[g, 4:8] = cs.quat_from_euler(float(pose[g, 3]), nose_up, roll)
+    np.savez_compressed(
+        directory / f"dagger-it0-donor-{index}.npz",
+        state=state,
+        pose=pose.astype(np.float32),
+        waypoint=np.tile(w, (n, 1)).astype(np.float32),
+        milestone=np.full(n, g, dtype=np.int64),
+    )
+
+
+def test_e1_on_the_fake_simulator(
+    tmp_path: Path, spec: InterfaceSpec, tiny_cfg: ModelConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """E1 renders, per kept segment, (i) and (iv) again, the own-donor control and its drawn
+    donors placed at the waypoint as they stood to their own; the summary certifies each view
+    and reads D10 with both controls. The own-donor view is view (iv); the donors' views are
+    neither (i) nor (iv). A rerun keeps the units and a changed donor count is refused. Control:
+    a placement 2 m off moves the own-donor view away from (iv), and E1 gives no verdict."""
+    run5 = _layout(tmp_path, spec, tiny_cfg)
+    dagger = run5 / "data" / "dagger"
+    for f in dagger.glob("*.npz"):
+        f.unlink()
+    for index in range(len(_DONOR_OFFSETS)):
+        _donor_shard(dagger, index, np.array([5.0, -2.0, 1.5]))
+    args = [*_study_args(tmp_path, run5, "e1", "encode,retrieval,summary"), "--retrieval-k", "2"]
+    assert cs.main(args) == 0, (tmp_path / "e1" / "study.log").read_text()
+    out = tmp_path / "e1"
+    settings = json.loads((out / "retrieval" / "donors.json").read_text())
+    assert (settings["per_segment"], settings["pool"], settings["seed"]) == (2, 3, 0)
+    units = sorted((out / "retrieval").glob("ep*.npz"))
+    assert units
+    for unit in units:
+        with np.load(unit) as z:
+            data = {k: z[k] for k in z.files}
+        n = data["segments"].shape[0]
+        assert data["donor_index"].shape == (n, 2) and data["donor_pose"].shape == (n, 2, 7)
+        for s in range(n):
+            g = int(data["segments"][s, 2])
+            episode = int(unit.stem[2:])
+            with np.load(sorted((run5 / "data" / "cal").glob("*.npz"))[episode]) as z:
+                w = np.asarray(z["waypoint"][g], dtype=np.float64)
+            for j, i in enumerate(data["donor_index"][s]):
+                forward, left, up, yaw_deg, nose_up, roll = _DONOR_OFFSETS[int(i)]
+                expected = (forward, left, up, math.radians(yaw_deg), nose_up, roll)
+                assert data["donor_offset"][s, j] == pytest.approx(expected, abs=1e-5)
+                placed = data["donor_pose"][s, j]
+                assert np.allclose(placed[:3], _placed(w, forward, left, up), atol=1e-5)
+                yaw, pitch, bank = cs.euler_from_quat(placed[3:])
+                assert yaw == pytest.approx(_wrap(w[3] + math.radians(yaw_deg)), abs=1e-5)
+                assert (pitch, bank) == pytest.approx((nose_up, roll), abs=1e-4)
+        for name in ("it0", "it1"):
+            goals = data[f"{name}/goals"]
+            assert goals.shape[:2] == (n, 5)
+            assert np.allclose(goals[:, 2], goals[:, 1], atol=1e-6)  # the own donor is (iv)
+            for j in (3, 4):  # the donors stand off the waypoint, turned
+                assert np.abs(goals[:, j] - goals[:, 0]).max() > 1e-4
+                assert np.abs(goals[:, j] - goals[:, 1]).max() > 1e-4
+    summary = json.loads((out / "summary.json").read_text())["retrieval"]
+    assert summary["segments"] == sum(np.load(u)["segments"].shape[0] for u in units)
+    for name in ("it0", "it1"):
+        views = summary["encoders"][name]
+        assert views["own_donor_gap"]["share_within"] == 1.0
+        assert views["own_donor_gap"]["max_tau"] <= 1e-3
+        assert views["own donor"]["tau"] == pytest.approx(views["recorded"]["tau"])
+        assert views["retrieved"]["slots"] == 2
+    reading = cs.retrieval_verdict(
+        {n: summary["encoders"][n]["retrieved"]["power_segment"] for n in ("it0", "it1")},
+        {n: summary["encoders"][n]["swapped"]["power_segment"] for n in ("it0", "it1")},
+        {n: summary["encoders"][n]["own_donor_gap"]["share_within"] for n in ("it0", "it1")},
+    )
+    assert summary["verdict"] == reading and not reading.startswith("no verdict: the own")
+    text = (out / "summary.txt").read_text()
+    assert "E1, retrieval from an earlier flight (rung (vii)" in text and "READING E1 (D10)" in text
+    assert "A1, fidelity" not in text  # not run here
+    # A rerun keeps the units and opens no simulator; another donor count is refused.
+    assert cs.main(args) == 0
+    assert (out / "study.log").read_text().count("simulator fake instance 0 up") == 1
+    assert cs.main([*args[:-1], "3"]) == 2
+    assert "per_segment 2 against 3" in (out / "study.log").read_text()
+    # Control: every placement 2 m further forward; the own donor no longer gives (iv) back.
+    placed_by = cs.retrieval_pose
+
+    def off(waypoint: Any, donor: cs.Donor, *, shift_m: float = 0.0) -> Any:
+        return placed_by(waypoint, donor, shift_m=shift_m + 2.0)
+
+    monkeypatch.setattr(cs, "retrieval_pose", off)
+    shifted = [*_study_args(tmp_path, run5, "e1-off", "encode,retrieval,summary")]
+    assert cs.main([*shifted, "--retrieval-k", "2"]) == 0
+    off_summary = json.loads((tmp_path / "e1-off" / "summary.json").read_text())["retrieval"]
+    for name in ("it0", "it1"):
+        assert off_summary["encoders"][name]["own_donor_gap"]["share_within"] == 0.0
+    assert off_summary["verdict"].startswith("no verdict: the own-donor control")

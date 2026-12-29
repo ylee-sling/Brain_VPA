@@ -36,6 +36,20 @@ module measures, with run 5's two encoders and no flight, which of these moves t
   the colour stays as rendered. The point-sampled half repeats A4's numbers on the same poses. The
   encoders were trained on point-sampled depth, so A5 measures their response, not that of
   encoders trained on supersampled depth.
+* **E1, retrieval from an earlier flight** (phase E's rung (vii), for M15's D10; its own stage,
+  not run by default). What a goal retrieved from frames seen on an earlier flight could reach
+  before any such route is built: for each kept segment, the probe at the waypoint displaced by
+  another flight's goal frame as that frame stood to its own waypoint (forward, left and up in
+  the waypoint's heading frame, its heading offset) and turned to that frame's pitch and roll
+  (:func:`retrieval_pose`). The donors are the goal frames of run 5's training episodes that pass
+  the pose test (view (iii)'s pool, :func:`donor_pool`), ``RETRIEVAL_DONORS`` per segment drawn
+  with a generator seeded by the segment's world and goal frame (:func:`draw_donors`). Views (i)
+  and (iv) are rendered again in the same session, because renders repeat within a session but
+  not always across sessions (J35). Each donor slot is a goal view of its own, with ``tau``
+  certified for it as in A2. Two controls run every time. The segment's own goal frame is placed
+  as a donor and rendered (it must give view (iv) back), and each segment is scored against
+  another segment's retrieved goals (:func:`swap_order`; no render): views at arrival poses that
+  show another place must not pass its arrivals.
 
 **Units.** Latent distances are in units of ``tau``: per encoder, the threshold certified on
 run 5's held-out episodes with each segment's own arrival frame as the goal (frames within
@@ -61,11 +75,18 @@ renders quantised to the same 8-bit levels (:func:`encode_views`).
 * A5 (M15's D7, approved 2026-12-25): supersampled depth is a candidate for run 6 if, with it,
   the full change at every 1 mm move and 0.05 degree turn stays below ``SUPERSAMPLE_TAU`` ``tau``
   at the 95th percentile over poses for both encoders; otherwise G11 stands.
+* E1 (M15's D10, approved 2026-12-28): a retrieval arm goes into run 6 if view (vii)'s
+  per-segment arrival power, the mean over its donor slots, reaches ``RETRIEVAL_POWER`` for both
+  encoders (A2's bar); none if it stays below ``RETRIEVAL_REFUTE`` for both; otherwise it is read
+  with (iv) and (v) beside it. No verdict unless both controls hold for both encoders: the
+  own-donor view lies within ``RETRIEVAL_OWN_TAU`` ``tau`` of view (iv) in at least
+  ``RETRIEVAL_OWN_SHARE`` of the segments, and the swapped goals' per-segment power stays below
+  ``RETRIEVAL_REFUTE``.
 
 ``python -m brain_vpa.eval.camera_study --out DIR --run5 RUN5 [--stages ...]`` runs the stages
 ``encode fidelity replay sensitivity channels summary`` in order by default, ``supersample``
-(A5) when asked (each resumes: finished units are kept), with its own simulator
-(``--simulator script|fake``), and prints the summary.
+(A5) and ``retrieval`` (E1) when asked (each resumes: finished units are kept), with its own
+simulator (``--simulator script|fake``), and prints the summary.
 """
 
 from __future__ import annotations
@@ -111,12 +132,16 @@ __all__ = [
     "AWAY_S",
     "PERTURBATIONS",
     "STAGES",
+    "Donor",
     "ProbeSession",
     "SegmentSet",
     "attitude_verdict",
     "body_axes",
     "certify",
     "crossing",
+    "donor_of",
+    "donor_pool",
+    "draw_donors",
     "encode_views",
     "episode_segments",
     "euler_from_quat",
@@ -133,11 +158,14 @@ __all__ = [
     "probe_fields",
     "quantize",
     "quat_from_euler",
+    "retrieval_pose",
+    "retrieval_verdict",
     "sign_verdict",
     "subpixel_offsets",
     "sun_relative_deg",
     "supersample_range",
     "supersample_verdict",
+    "swap_order",
 ]
 
 F32 = npt.NDArray[np.float32]
@@ -146,7 +174,16 @@ I64 = npt.NDArray[np.int64]
 U8 = npt.NDArray[np.uint8]
 
 #: Every stage, in the order they run; phase A's are the default (A5 runs when asked for).
-STAGES = ("encode", "fidelity", "replay", "sensitivity", "channels", "supersample", "summary")
+STAGES = (
+    "encode",
+    "fidelity",
+    "replay",
+    "sensitivity",
+    "channels",
+    "supersample",
+    "retrieval",
+    "summary",
+)
 DEFAULT_STAGES = ("encode", "fidelity", "replay", "sensitivity", "channels", "summary")
 #: Frames this close in time before their goal frame (and every frame after it) are left out of
 #: the arrival statistics: near copies of the goal frame [s] (phase 0's rule).
@@ -170,6 +207,15 @@ SUPERSAMPLE = 4
 #: A5's as-rendered half against A4's numbers: relative tolerance (GPU rounding between runs).
 REPEAT_TOLERANCE = 1e-4
 SUPERSAMPLE_TAU = 0.25
+#: E1: donor goal frames per segment; its reading's bars (A2's); the own-donor control's
+#: tolerance [tau] and the share of segments that must meet it; the seed words of its draws.
+RETRIEVAL_DONORS = 4
+RETRIEVAL_POWER = ATTITUDE_POWER
+RETRIEVAL_REFUTE = ATTITUDE_REFUTE
+RETRIEVAL_OWN_TAU = 0.05
+RETRIEVAL_OWN_SHARE = 0.9
+DONOR_STREAM = 28
+SWAP_STREAM = 29
 #: The sign check: share of tilted frames where the recorded attitude must be closer.
 SIGN_SHARE = 0.8
 SIGN_MIN_FRAMES = 4
@@ -325,6 +371,106 @@ def probe_fields(position_m: npt.ArrayLike, q: npt.ArrayLike) -> dict[str, list[
         "position": [float(p[0]), float(p[1]), float(p[2]) - GROUND_Z_M],
         "orientation": [float(v) for v in _unit(q)],
     }
+
+
+# -- E1: donors ---------------------------------------------------------------------------------
+@dataclass(frozen=True, slots=True)
+class Donor:
+    """A goal frame of another flight as it stood to its own waypoint (E1).
+
+    ``forward_m``, ``left_m`` and ``up_m`` are its offset from the waypoint in the waypoint's
+    heading frame [m]; ``yaw_rad`` its heading minus the waypoint's, wrapped to ``(-pi, pi]``;
+    ``nose_up_deg`` and ``roll_deg`` its pitch and roll (:func:`euler_from_quat`). ``source`` and
+    ``frame`` name the shard and the frame it came from."""
+
+    forward_m: float
+    left_m: float
+    up_m: float
+    yaw_rad: float
+    nose_up_deg: float
+    roll_deg: float
+    source: str = ""
+    frame: int = -1
+
+    def offsets(self) -> tuple[float, float, float, float, float, float]:
+        """``(forward [m], left [m], up [m], yaw [rad], nose-up [deg], roll [deg])``."""
+        return (
+            self.forward_m,
+            self.left_m,
+            self.up_m,
+            self.yaw_rad,
+            self.nose_up_deg,
+            self.roll_deg,
+        )
+
+
+def donor_of(
+    pose: npt.ArrayLike,
+    waypoint: npt.ArrayLike,
+    q: npt.ArrayLike,
+    *,
+    source: str = "",
+    frame: int = -1,
+) -> Donor:
+    """The donor a goal frame makes: its recorded position (``pose[:3]`` [m]) and attitude ``q``
+    against its waypoint ``(x, y, z, yaw)``."""
+    p = np.asarray(pose, dtype=np.float64).reshape(-1)[:3]
+    w = np.asarray(waypoint, dtype=np.float64).reshape(4)
+    d = p - w[:3]
+    c, s = math.cos(float(w[3])), math.sin(float(w[3]))
+    yaw, nose_up, roll = euler_from_quat(q)
+    turn = yaw - float(w[3])
+    return Donor(
+        forward_m=float(c * d[0] + s * d[1]),
+        left_m=float(-s * d[0] + c * d[1]),
+        up_m=float(d[2]),
+        yaw_rad=math.atan2(math.sin(turn), math.cos(turn)),
+        nose_up_deg=nose_up,
+        roll_deg=roll,
+        source=source,
+        frame=int(frame),
+    )
+
+
+def retrieval_pose(
+    waypoint: npt.ArrayLike, donor: Donor, *, shift_m: float = 0.0
+) -> tuple[F64, F64]:
+    """View (vii)'s probe pose at ``waypoint``: where ``donor`` stood to its own waypoint, moved
+    ``shift_m`` further forward along the waypoint's heading (a control), with its heading
+    offset, pitch and roll. A donor made from a goal frame at its own waypoint gives back that
+    frame's position and attitude (up to rounding and the quaternion's sign)."""
+    w = np.asarray(waypoint, dtype=np.float64).reshape(4)
+    c, s = math.cos(float(w[3])), math.sin(float(w[3]))
+    forward = donor.forward_m + float(shift_m)
+    position = w[:3] + np.array(
+        [c * forward - s * donor.left_m, s * forward + c * donor.left_m, donor.up_m],
+        dtype=np.float64,
+    )
+    return position, quat_from_euler(float(w[3]) + donor.yaw_rad, donor.nose_up_deg, donor.roll_deg)
+
+
+def draw_donors(n_pool: int, k: int, seed: int, world_seed: int, goal_frame: int) -> I64:
+    """``min(k, n_pool)`` distinct donors of one segment, drawn by a generator seeded with
+    ``--seed``, the segment's world and its goal frame, so that a resume, another order of the
+    episodes or a cut of them draws the same donors for it."""
+    if n_pool <= 0 or k <= 0:
+        return np.zeros(0, dtype=np.int64)
+    rng = np.random.default_rng([int(seed), DONOR_STREAM, int(world_seed), int(goal_frame)])
+    picked = rng.choice(int(n_pool), size=min(int(k), int(n_pool)), replace=False)
+    out: I64 = np.sort(np.asarray(picked, dtype=np.int64))
+    return out
+
+
+def swap_order(n: int, seed: int, *, stream: int = SWAP_STREAM) -> I64 | None:
+    """E1's swapped control: for each of ``n`` segments, another segment whose retrieved goals
+    it is scored against (a cyclic shift of a seeded order, so none keeps its own); None for
+    fewer than two. ``stream`` is the seed word (E2 draws its own)."""
+    if n < 2:
+        return None
+    order = np.random.default_rng([int(seed), int(stream), int(n)]).permutation(int(n))
+    out: I64 = np.empty(int(n), dtype=np.int64)
+    out[order] = np.roll(order, -1)
+    return out
 
 
 def sun_relative_deg(texture_seed: int, heading_rad: float) -> float:
@@ -652,6 +798,59 @@ def supersample_verdict(supersampled: dict[str, dict[str, dict[str, float | None
     return (
         f"supersampled depth keeps every 1 mm and 0.05 deg change below {SUPERSAMPLE_TAU:g} tau "
         "for both encoders: a candidate for run 6 (phase E)"
+    )
+
+
+def retrieval_verdict(
+    power: dict[str, float | None],
+    swapped: dict[str, float | None],
+    own_share: dict[str, float | None],
+) -> str:
+    """E1's rule (D10), per encoder: view (vii)'s per-segment arrival power (the mean over its
+    donor slots), the swapped control's, and the share of segments whose own-donor view lies
+    within ``RETRIEVAL_OWN_TAU`` of view (iv). No verdict unless both controls hold; then a
+    retrieval arm for run 6 if every encoder reaches the bar, none if every one stays below the
+    refutation, otherwise (vii) is read with (iv) and (v) beside it."""
+    names = sorted(power)
+    missing = sorted(
+        name
+        for name in names
+        if power[name] is None or swapped.get(name) is None or own_share.get(name) is None
+    )
+    if not names or missing:
+        return "undecided: no view (vii), swapped control or own-donor control for " + (
+            ", ".join(missing) or "any encoder"
+        )
+    share = {name: float(own_share[name] or 0.0) for name in names}
+    if any(v < RETRIEVAL_OWN_SHARE for v in share.values()):
+        text = ", ".join(f"{name} {v:.2f}" for name, v in share.items())
+        return (
+            f"no verdict: the own-donor control does not give view (iv) back (share of segments "
+            f"within {RETRIEVAL_OWN_TAU:g} tau: {text}; needs {RETRIEVAL_OWN_SHARE:g})"
+        )
+    swap = {name: float(swapped[name] or 0.0) for name in names}
+    if any(v >= RETRIEVAL_REFUTE for v in swap.values()):
+        text = ", ".join(f"{name} {v:.3f}" for name, v in swap.items())
+        return (
+            f"no verdict: another segment's retrieved goals pass this segment's arrivals too "
+            f"(swapped control per segment {text}, at or above {RETRIEVAL_REFUTE:g}), so view "
+            "(vii)'s power would not show the place"
+        )
+    values = {name: float(power[name] or 0.0) for name in names}
+    text = ", ".join(f"{name} {v:.3f}" for name, v in values.items())
+    if all(v >= RETRIEVAL_POWER for v in values.values()):
+        return (
+            f"a retrieval arm goes into run 6 (D10 (b)): view (vii) reaches "
+            f"{RETRIEVAL_POWER:g} per segment for both encoders ({text})"
+        )
+    if all(v < RETRIEVAL_REFUTE for v in values.values()):
+        return (
+            f"no retrieval arm in run 6: view (vii) stays below {RETRIEVAL_REFUTE:g} per segment "
+            f"for both encoders ({text})"
+        )
+    return (
+        f"partial: view (vii) per segment {text}, between {RETRIEVAL_REFUTE:g} and "
+        f"{RETRIEVAL_POWER:g} for both or across them; read with (iv) and (v) beside it (phase E)"
     )
 
 
@@ -1135,10 +1334,13 @@ class Study:
 
 
 # -- stage: encode ----------------------------------------------------------------------------
-def nominal_attitude(paths: Iterable[Path], yaw_rad: float | None) -> dict[str, Any]:
-    """View (iii)'s attitude: the median nose-up pitch and roll [deg] over the goal frames of the
-    training episodes that pass the pose test (``data/dagger``'s hindsight milestones)."""
-    pitches, rolls = [], []
+def _training_goal_frames(
+    paths: Iterable[Path], yaw_rad: float | None
+) -> tuple[int, list[tuple[str, int, F64, F64, F64]]]:
+    """The goal frames of training episodes that pass the pose test (``data/dagger``'s hindsight
+    milestones): the number of episodes read and, per frame, ``(shard stem, frame, pose,
+    waypoint, attitude quaternion)``. View (iii)'s and E1's pool."""
+    frames: list[tuple[str, int, F64, F64, F64]] = []
     episodes = 0
     for path in paths:
         try:
@@ -1155,9 +1357,19 @@ def nominal_attitude(paths: Iterable[Path], yaw_rad: float | None) -> dict[str, 
         episodes += 1
         for _, _, g in episode_segments(milestone, waypoint):
             if bool(pose_test(pose[g][None], waypoint[g][None], yaw_rad=yaw_rad)[0]):
-                _, nose_up, roll = euler_from_quat(state[g, 4:8])
-                pitches.append(nose_up)
-                rolls.append(roll)
+                frames.append((path.stem, int(g), pose[g], waypoint[g], state[g, 4:8]))
+    return episodes, frames
+
+
+def nominal_attitude(paths: Iterable[Path], yaw_rad: float | None) -> dict[str, Any]:
+    """View (iii)'s attitude: the median nose-up pitch and roll [deg] over the goal frames of the
+    training episodes that pass the pose test (``data/dagger``'s hindsight milestones)."""
+    episodes, frames = _training_goal_frames(paths, yaw_rad)
+    pitches, rolls = [], []
+    for *_, q in frames:
+        _, nose_up, roll = euler_from_quat(q)
+        pitches.append(nose_up)
+        rolls.append(roll)
     if not pitches:
         return {"nose_up_deg": 0.0, "roll_deg": 0.0, "goal_frames": 0, "episodes": episodes}
     return {
@@ -1167,6 +1379,15 @@ def nominal_attitude(paths: Iterable[Path], yaw_rad: float | None) -> dict[str, 
         "episodes": episodes,
         "nose_up_p10_p90_deg": [float(np.quantile(pitches, 0.1)), float(np.quantile(pitches, 0.9))],
     }
+
+
+def donor_pool(paths: Iterable[Path], yaw_rad: float | None) -> list[Donor]:
+    """E1's donors: view (iii)'s goal frames (:func:`nominal_attitude`), each as it stood to its
+    own waypoint."""
+    _, frames = _training_goal_frames(paths, yaw_rad)
+    return [
+        donor_of(pose, waypoint, q, source=stem, frame=g) for stem, g, pose, waypoint, q in frames
+    ]
 
 
 def stage_encode(study: Study) -> None:
@@ -1668,10 +1889,248 @@ def stage_supersample(study: Study) -> None:
 
 
 # -- stage: summary ------------------------------------------------------------------------------
+def _retrieval_settings(study: Study, pool: Sequence[Donor]) -> dict[str, Any]:
+    offsets = np.asarray([d.offsets() for d in pool], dtype=np.float64)
+    columns = (*offsets[:, :3].T, np.degrees(offsets[:, 3]), *offsets[:, 4:].T)
+    return {
+        "per_segment": min(int(study.args.retrieval_k), len(pool)),
+        "seed": int(study.args.seed),
+        "pool": len(pool),
+        "pool_quantiles": {
+            key: [float(np.quantile(column, q)) for q in (0.1, 0.5, 0.9)]
+            for key, column in zip(
+                ("forward_m", "left_m", "up_m", "yaw_deg", "nose_up_deg", "roll_deg"),
+                columns,
+                strict=True,
+            )
+        },
+    }
+
+
+def stage_retrieval(study: Study) -> None:
+    """E1: per held-out episode, its kept segments' views (i) and (iv) again, the own-donor
+    control and the donors' views (vii), with each view's latent per encoder (module
+    docstring)."""
+    target = study.out / "retrieval"
+    if int(study.args.retrieval_k) < 1:
+        raise SystemExit("retrieval: --retrieval-k must be at least 1")
+    study.episodes()  # sets the pose test's yaw tolerance
+    pool = donor_pool(sorted((study.args.run5 / "data" / "dagger").glob("*.npz")), study.yaw_rad)
+    if not pool:
+        raise SystemExit(
+            "retrieval: no goal frame of a training episode passes the pose test: no donors"
+        )
+    settings = _retrieval_settings(study, pool)
+    record = target / "donors.json"
+    if record.is_file():
+        first = _read_json(record)
+        changed = [k for k in ("per_segment", "seed", "pool") if first.get(k) != settings[k]]
+        if changed:
+            raise SystemExit(
+                f"retrieval: {', '.join(changed)} differ from this directory's first start ("
+                + "; ".join(f"{k} {first.get(k)} against {settings[k]}" for k in changed)
+                + ")"
+            )
+    else:
+        _write_json(record, settings)
+    k = int(settings["per_segment"])
+    median = {key: v[1] for key, v in settings["pool_quantiles"].items()}
+    study.say(
+        f"retrieval: {k} donors per segment from {len(pool)} goal frames of training episodes; "
+        f"median offset forward {median['forward_m']:+.2f} m, left {median['left_m']:+.2f} m, "
+        f"up {median['up_m']:+.2f} m, heading {median['yaw_deg']:+.1f} deg, nose up "
+        f"{median['nose_up_deg']:+.2f} deg"
+    )
+    data = _read_json(study.out / "encode" / "tau.json")
+    layout = {item["episode"]: item["segments"] for item in data["layout"]}
+    for e in study.episodes():
+        path = target / f"ep{e.index}.npz"
+        segments = layout.get(e.index) or []
+        if path.is_file() or not segments:
+            continue
+        session = study.session()
+        session.show(e.scenario)
+        views: list[F32] = []
+        chosen: list[I64] = []
+        offsets: list[list[tuple[float, ...]]] = []
+        poses: list[list[F64]] = []
+        own: list[tuple[float, ...]] = []
+        for _, _, g in segments:
+            w = e.waypoint[g]
+            q = e.attitude(g)
+            views.append(session.render(w[:3], level_quat(float(w[3]))))  # (i)
+            views.append(session.render(e.pose[g, :3], q))  # (iv)
+            mine = donor_of(e.pose[g], w, q, source="own", frame=g)
+            own.append(mine.offsets())
+            index = draw_donors(len(pool), k, study.args.seed, e.scenario.seed, g)
+            donors = [mine, *(pool[int(i)] for i in index)]
+            row = []
+            for d in donors:  # the own-donor control, then (vii)
+                position, turned = retrieval_pose(w, d)
+                views.append(session.render(position, turned))
+                row.append(np.concatenate([position, _unit(turned)]))
+            chosen.append(index)
+            offsets.append([d.offsets() for d in donors[1:]])
+            poses.append(row[1:])
+        arrays: dict[str, npt.NDArray[Any]] = {
+            "segments": np.asarray(segments, dtype=np.int64).reshape(-1, 3),
+            "donor_index": np.stack(chosen).astype(np.int64),
+            "donor_offset": np.asarray(offsets, dtype=np.float64),
+            "donor_pose": np.asarray(poses, dtype=np.float64),
+            "own_offset": np.asarray(own, dtype=np.float64),
+        }
+        for name, z in study.encode(np.stack(views)).items():
+            arrays[f"{name}/goals"] = z.reshape(len(segments), 3 + k, -1)
+        _write_npz(path, **arrays)
+        e.release()
+        study.say(
+            f"retrieval: episode {e.index} (world {e.scenario.seed}): {len(segments)} segments, "
+            f"{len(views)} views; {session.renders} renders so far"
+        )
+
+
 def _quantiles(values: npt.ArrayLike, q: float) -> float | None:
     a = np.asarray(values, dtype=np.float64)
     a = a[np.isfinite(a)]
     return None if not a.size else float(np.quantile(a, q))
+
+
+def _subset(sets: SegmentSet, episodes: Iterable[int]) -> tuple[SegmentSet, list[int]]:
+    """The kept segments of ``episodes`` only, and each one's position among its episode's kept
+    segments (the order of a stage's per-episode files)."""
+    present = set(episodes)
+    segment_ids = [k for k, (ei, _) in enumerate(sets.goal) if ei in present]
+    keep = np.isin(sets.segment, segment_ids)
+    sub = SegmentSet(
+        episode=sets.episode[keep],
+        segment=np.searchsorted(segment_ids, sets.segment[keep]).astype(np.int64),
+        index=sets.index[keep],
+        offset=sets.offset[keep],
+        arrived=sets.arrived[keep],
+        excluded=sets.excluded[keep],
+        goal=tuple(sets.goal[k] for k in segment_ids),
+        blocked=tuple(sets.blocked[k] for k in segment_ids),
+        final=tuple(sets.final[k] for k in segment_ids),
+    )
+    within: list[int] = []
+    counts: dict[int, int] = {}
+    for ei, _ in sub.goal:
+        within.append(counts.get(ei, 0))
+        counts[ei] = within[-1] + 1
+    return sub, within
+
+
+def _certify_goals(
+    study: Study,
+    sub: SegmentSet,
+    z: dict[int, npt.NDArray[Any]],
+    goals: Sequence[npt.NDArray[Any]],
+) -> dict[str, Any]:
+    """``certify`` with each decision's distance to its segment's goal (``goals[k]`` for segment
+    ``k`` of ``sub``), as the fast loop compares them (the latent rounded as the bus carries
+    it)."""
+    scores = np.empty(sub.index.shape[0], dtype=np.float64)
+    for k, (ei, _) in enumerate(sub.goal):
+        rows = np.flatnonzero(sub.segment == k)
+        query = z[ei][sub.index[rows]].astype(study.spec.latent_dtype).astype(np.float64)
+        scores[rows] = _distance(query, np.asarray(goals[k])[None, :])
+    return certify(scores, sub, n_dw=study.n_dw, yaw_rad=study.yaw_rad)
+
+
+def _slot_summary(records: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """E1's donor slots as one goal view: the means over the slots (None unless every slot has
+    the value) and the slots' ranges of ``tau`` and per-segment power."""
+
+    def mean(key: str) -> float | None:
+        values = [float(r[key]) for r in records if r[key] is not None]
+        return float(np.mean(values)) if values and len(values) == len(records) else None
+
+    def span(key: str) -> list[float] | None:
+        values = [r[key] for r in records]
+        if not values or any(v is None or not math.isfinite(float(v)) for v in values):
+            return None
+        return [float(min(values)), float(max(values))]
+
+    return {
+        "power_segment": mean("power_segment"),
+        "power_decision": mean("power_decision"),
+        "auroc": mean("auroc"),
+        "power_segment_range": span("power_segment"),
+        "tau_range": span("tau"),
+        "slots": len(records),
+    }
+
+
+def summarize_retrieval(
+    study: Study, sets: SegmentSet, latents: Any, names: Sequence[str]
+) -> dict[str, Any]:
+    """E1: views (i), (iv), (v), the own-donor control and each donor slot of (vii) on the
+    segments the stage rendered, ``tau`` certified per view; the slots' means; the swapped
+    control; D10's reading."""
+    files = {
+        e.index: np.load(study.out / "retrieval" / f"ep{e.index}.npz")
+        for e in study.episodes()
+        if (study.out / "retrieval" / f"ep{e.index}.npz").is_file()
+    }
+    if not files:
+        return {}
+    settings = _read_json(study.out / "retrieval" / "donors.json")
+    k = int(settings["per_segment"])
+    unit = study.tau()
+    sub, within = _subset(sets, files)
+    swap = swap_order(sub.n_segments, int(settings["seed"]))
+    per_encoder: dict[str, Any] = {}
+    for name in names:
+        z = {ei: latents[f"{name}/ep{ei}"] for ei in files}
+        # Per kept segment, its views' latents: (i), (iv), the own donor, then (vii)'s slots.
+        rendered = [files[ei][f"{name}/goals"][within[s]] for s, (ei, _) in enumerate(sub.goal)]
+        views: dict[str, Any] = {
+            "level": _certify_goals(study, sub, z, [r[0] for r in rendered]),
+            "recorded": _certify_goals(study, sub, z, [r[1] for r in rendered]),
+            "own": _certify_goals(study, sub, z, [z[ei][g] for ei, g in sub.goal]),
+            "own donor": _certify_goals(study, sub, z, [r[2] for r in rendered]),
+        }
+        views["retrieved"] = _slot_summary(
+            [_certify_goals(study, sub, z, [r[3 + j] for r in rendered]) for j in range(k)]
+        )
+        views["swapped"] = (
+            None
+            if swap is None
+            else _slot_summary(
+                [
+                    _certify_goals(study, sub, z, [rendered[int(t)][3 + j] for t in swap])
+                    for j in range(k)
+                ]
+            )
+        )
+        gap = np.array([_distance(r[2], r[1]) for r in rendered], dtype=np.float64) / unit[name]
+        views["own_donor_gap"] = {
+            "median_tau": float(np.median(gap)),
+            "max_tau": float(np.max(gap)),
+            "share_within": float(np.mean(gap <= RETRIEVAL_OWN_TAU)),
+        }
+        per_encoder[name] = views
+    offsets = np.concatenate([f["donor_offset"].reshape(-1, 6) for f in files.values()])
+    return {
+        "settings": settings,
+        "segments": sub.n_segments,
+        "encoders": per_encoder,
+        "drawn": {
+            "forward_m_median": float(np.median(offsets[:, 0])),
+            "left_m_abs_median": float(np.median(np.abs(offsets[:, 1]))),
+            "yaw_deg_abs_median": float(np.degrees(np.median(np.abs(offsets[:, 3])))),
+            "nose_up_deg_median": float(np.median(offsets[:, 4])),
+            "views": int(offsets.shape[0]),
+        },
+        "verdict": retrieval_verdict(
+            {name: v["retrieved"]["power_segment"] for name, v in per_encoder.items()},
+            {
+                name: None if v["swapped"] is None else v["swapped"]["power_segment"]
+                for name, v in per_encoder.items()
+            },
+            {name: v["own_donor_gap"]["share_within"] for name, v in per_encoder.items()},
+        ),
+    }
 
 
 def summarize(study: Study) -> dict[str, Any]:
@@ -1699,25 +2158,7 @@ def summarize(study: Study) -> dict[str, Any]:
     rungs: dict[str, dict[str, Any]] = {}
     ab: dict[str, dict[str, Any]] = {}
     if replayed:
-        segment_ids = [k for k, (ei, _) in enumerate(sets.goal) if ei in replayed]
-        keep = np.isin(sets.segment, segment_ids)
-        sub = SegmentSet(
-            episode=sets.episode[keep],
-            segment=np.searchsorted(segment_ids, sets.segment[keep]).astype(np.int64),
-            index=sets.index[keep],
-            offset=sets.offset[keep],
-            arrived=sets.arrived[keep],
-            excluded=sets.excluded[keep],
-            goal=tuple(sets.goal[k] for k in segment_ids),
-            blocked=tuple(sets.blocked[k] for k in segment_ids),
-            final=tuple(sets.final[k] for k in segment_ids),
-        )
-        # A segment's position among its episode's kept segments (the replay files' order).
-        within: list[int] = []
-        counts: dict[int, int] = {}
-        for ei, _ in sub.goal:
-            within.append(counts.get(ei, 0))
-            counts[ei] = within[-1] + 1
+        sub, within = _subset(sets, replayed)
         for name in names:
             per_rung: dict[str, Any] = {}
             z = {ei: latents[f"{name}/ep{ei}"] for ei in replayed}
@@ -1874,6 +2315,8 @@ def summarize(study: Study) -> dict[str, Any]:
         if supersample
         else "no supersampled views: no verdict"
     )
+    # E1.
+    out["retrieval"] = summarize_retrieval(study, sets, latents, names)
     return out
 
 
@@ -1901,6 +2344,8 @@ def render_summary(summary: dict[str, Any]) -> str:
         _render_channels(summary, lines)
     if summary.get("supersample"):
         _render_supersample(summary, lines)
+    if summary.get("retrieval"):
+        _render_retrieval(summary, lines)
     return "\n".join(lines)
 
 
@@ -2022,6 +2467,73 @@ def _render_supersample(summary: dict[str, Any], lines: list[str]) -> None:
     lines.append(f"  READING A5 (D7): {summary['supersample_verdict']}")
 
 
+_RETRIEVAL_TEXT = {
+    "level": "(i) level at the waypoint's pose, rendered again",
+    "recorded": "(iv) the goal frame's recorded pose and attitude, again",
+    "own": "(v) the vehicle's own goal frame",
+}
+
+
+_OWN_DONOR_TEXT = "control: the segment's own goal frame placed as a donor"
+_SWAPPED_TEXT = "control: another segment's (vii)"
+
+
+def _retrieval_row(text: str, r: dict[str, Any]) -> str:
+    tau = r["tau_range"]
+    power = r["power_segment_range"]
+    return (
+        f"    {text:58s} tau "
+        + ("-" if tau is None else f"{tau[0]:.4g}-{tau[1]:.4g}")
+        + f"; {_f(r['power_decision'], '.3f')}, {_f(r['power_segment'], '.3f')}"
+        + ("" if power is None else f" (slots {power[0]:.3f}-{power[1]:.3f})")
+        + f"; AUROC {_f(r['auroc'], '.3f')}"
+    )
+
+
+def _render_retrieval(summary: dict[str, Any], lines: list[str]) -> None:
+    rec = summary["retrieval"]
+    settings = rec["settings"]
+    lines.append("")
+    lines.append(
+        f"E1, retrieval from an earlier flight (rung (vii), {rec['segments']} segments; "
+        f"{settings['per_segment']} donors per segment from {settings['pool']} goal frames of "
+        "training episodes): tau certified per view; arrival power per decision, per segment; "
+        "AUROC"
+    )
+    for name, views in sorted(rec["encoders"].items()):
+        lines.append(f"  encoder {name}:")
+        for key, text in _RETRIEVAL_TEXT.items():
+            v = views[key]
+            lines.append(
+                f"    {text:58s} tau {_f(v['tau'], '.4g')}; {_f(v['power_decision'], '.3f')}, "
+                f"{_f(v['power_segment'], '.3f')}; AUROC {_f(v['auroc'], '.3f')}"
+            )
+        r = views["retrieved"]
+        lines.append(
+            _retrieval_row(f"(vii) another flight's goal frame, mean of {r['slots']} donors", r)
+        )
+        own, gap = views["own donor"], views["own_donor_gap"]
+        lines.append(
+            f"    {_OWN_DONOR_TEXT:58s} tau "
+            f"{_f(own['tau'], '.4g')}; {_f(own['power_decision'], '.3f')}, "
+            f"{_f(own['power_segment'], '.3f')}; to (iv): median {gap['median_tau']:.3g} tau, "
+            f"largest {gap['max_tau']:.3g} tau, {gap['share_within']:.2f} of segments within "
+            f"{RETRIEVAL_OWN_TAU:g}"
+        )
+        swapped = views["swapped"]
+        if swapped is None:
+            lines.append(f"    {_SWAPPED_TEXT:58s} none: fewer than 2 segments")
+        else:
+            lines.append(_retrieval_row(f"{_SWAPPED_TEXT}, mean of {swapped['slots']}", swapped))
+    d = rec["drawn"]
+    lines.append(
+        f"  donors drawn ({d['views']} views): forward offset median {d['forward_m_median']:+.2f} m,"
+        f" |left| median {d['left_m_abs_median']:.2f} m, |heading offset| median "
+        f"{d['yaw_deg_abs_median']:.1f} deg, nose up median {d['nose_up_deg_median']:+.2f} deg"
+    )
+    lines.append(f"  READING E1 (D10): {rec['verdict']}")
+
+
 def stage_summary(study: Study) -> None:
     summary = summarize(study)
     _write_json(study.out / "summary.json", summary)
@@ -2037,6 +2549,7 @@ STAGE_FUNCTIONS: dict[str, Callable[[Study], None]] = {
     "sensitivity": stage_sensitivity,
     "channels": stage_channels,
     "supersample": stage_supersample,
+    "retrieval": stage_retrieval,
     "summary": stage_summary,
 }
 
@@ -2051,7 +2564,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--stages",
         default=",".join(DEFAULT_STAGES),
-        help=f"comma-separated, of {STAGES} (default: phase A's, without supersample)",
+        help=f"comma-separated, of {STAGES} (default: phase A's, without supersample and "
+        "retrieval)",
     )
     parser.add_argument("--simulator", choices=("script", "fake"), default="script")
     parser.add_argument("--sim-instance", type=int, default=0)
@@ -2086,6 +2600,9 @@ def _parser() -> argparse.ArgumentParser:
         type=int,
         default=SUPERSAMPLE,
         help="A5: sub-pixel orientations per axis of a view's range channel",
+    )
+    parser.add_argument(
+        "--retrieval-k", type=int, default=RETRIEVAL_DONORS, help="E1: donors per segment"
     )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument(
