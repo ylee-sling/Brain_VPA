@@ -28,6 +28,7 @@ import numpy as np
 import numpy.typing as npt
 
 __all__ = [
+    "CochranResult",
     "Interval",
     "McNemarResult",
     "PairedBinary",
@@ -35,7 +36,9 @@ __all__ = [
     "SignTestResult",
     "auroc",
     "binomial_two_sided_p",
+    "chi2_sf",
     "chi2_sf_1df",
+    "cochran_q",
     "holm_adjust",
     "mcnemar",
     "paired_binary",
@@ -105,6 +108,65 @@ def chi2_sf_1df(statistic: float) -> float:
     if statistic < 0.0 or math.isnan(statistic):
         raise ValueError("a chi-square statistic is non-negative")
     return math.erfc(math.sqrt(statistic / 2.0))
+
+
+def chi2_sf(statistic: float, df: int) -> float:
+    """Survival function of the chi-square distribution with ``df`` (a positive integer)
+    degrees of freedom, in closed form. With ``h = x / 2``: for even ``df``,
+    ``exp(-h) sum_{i < df/2} h^i / i!``; for odd ``df``,
+    ``erfc(sqrt(h)) + exp(-h) sum_{i=1}^{(df-1)/2} h^(i - 1/2) / Gamma(i + 1/2)``."""
+    if df < 1:
+        raise ValueError("degrees of freedom must be a positive integer")
+    if statistic < 0.0 or math.isnan(statistic):
+        raise ValueError("a chi-square statistic is non-negative")
+    half = statistic / 2.0
+    if df % 2 == 0:
+        term = total = 1.0
+        for i in range(1, df // 2):
+            term *= half / i
+            total += term
+        return min(1.0, math.exp(-half) * total)
+    total = math.erfc(math.sqrt(half))
+    term = math.sqrt(half) / math.gamma(1.5)
+    for i in range(1, (df - 1) // 2 + 1):
+        if i > 1:
+            term *= half / (i - 0.5)
+        total += math.exp(-half) * term
+    return min(1.0, total)
+
+
+@dataclass(frozen=True, slots=True)
+class CochranResult:
+    """Cochran's Q test (:func:`cochran_q`): ``n`` blocks, ``k`` treatments, the statistic, its
+    degrees of freedom ``k - 1`` and the asymptotic p-value."""
+
+    n: int
+    k: int
+    q: float
+    df: int
+    p_value: float
+
+
+def cochran_q(table: Sequence[Sequence[bool]] | npt.NDArray[Any]) -> CochranResult:
+    """Cochran's Q test that ``k`` paired binary outcomes share one success rate: ``table``
+    ``(n, k)`` bool, a row per block (a world) and a column per treatment (a seed).
+    ``Q = (k - 1) (k sum_j C_j^2 - N^2) / (k N - sum_i R_i^2)`` with column totals ``C_j``,
+    row totals ``R_i`` and ``N`` successes, against chi-square with ``k - 1`` degrees of
+    freedom. Rows that agree throughout carry no information; with none left Q is 0 and the
+    p-value 1. For ``k = 2`` it is McNemar's statistic without the continuity correction."""
+    x = np.asarray(table, dtype=np.bool_)
+    if x.ndim != 2 or x.shape[1] < 2:
+        raise ValueError("Cochran's Q needs a (blocks, treatments >= 2) table")
+    n, k = (int(v) for v in x.shape)
+    columns = x.sum(axis=0).astype(np.int64)
+    rows = x.sum(axis=1).astype(np.int64)
+    total = int(rows.sum())
+    denominator = k * total - int((rows**2).sum())
+    if denominator == 0:
+        return CochranResult(n, k, 0.0, k - 1, 1.0)
+    q = (k - 1) * (k * int((columns**2).sum()) - total**2) / denominator
+    q = max(float(q), 0.0)
+    return CochranResult(n, k, q, k - 1, chi2_sf(q, k - 1))
 
 
 @dataclass(frozen=True, slots=True)

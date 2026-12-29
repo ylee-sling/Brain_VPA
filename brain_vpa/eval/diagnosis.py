@@ -28,6 +28,11 @@ flight without it.
   the gate fired; holds, primitives and the highest ladder level.
 * ``plans``: the D-bus's verdicts on the cortex's packets (time, ACK or the refusal's reason,
   ``D_stale``), and ``interrupts``: the raised interrupts with their origin.
+* ``stalls`` (Milestone 16): the ladder's stall declarations, each entry into L1 from L0 (the
+  ladder's jumps go to L2 or L3, so every such entry is the stall clock's): their time, the
+  distance and yaw error to the waypoint, whether it is the goal, and whether the vehicle was
+  inside the pose test's box and passed the test; ``stalls_declared`` counts them all. Under
+  D13 (c) (progress in metres) a declaration inside the box is a would-stall of C0, flown.
 
 Times are seconds from the first decision; distances metres; angles degrees. A value that does
 not exist (no waypoint, no tick in the window) is ``None``, never NaN, so the record is strict
@@ -44,6 +49,7 @@ from typing import Any
 import numpy as np
 import numpy.typing as npt
 
+from ..basal_ganglia.escalation import Level
 from ..contracts.buses import GoalFeedback
 from .expert import PRIMITIVE_NAMES
 from .missions import pose_test
@@ -352,6 +358,21 @@ def flight_diagnosis(
         "installed": int(d.installed.sum()),
         "last": verdicts,
     }
+    # Every entry into L1 from L0 is a stall declaration: the ladder's jumps go to L2 or L3.
+    level = d.level.astype(np.int64)
+    declared = np.flatnonzero((level[1:] == int(Level.L1)) & (level[:-1] == int(Level.L0))) + 1
+    out["stalls_declared"] = int(declared.size)
+    out["stalls"] = [
+        {
+            "t_s": _num(t_s[i], 2),
+            "waypoint_distance_m": _num(distance[i]) if has_waypoint[i] else None,
+            "waypoint_yaw_error_deg": _num(yaw_error[i], 1) if has_waypoint[i] else None,
+            "waypoint_is_goal": _is_goal(d.waypoint[i], goal4) if has_waypoint[i] else None,
+            "in_box": bool(box[i]),
+            "pose_test": bool(posed[i]),
+        }
+        for i in declared[-max_events:]
+    ]
     raised = [i for i, cause in enumerate(d.cause) if cause is not None]
     out["interrupts"] = [
         {
