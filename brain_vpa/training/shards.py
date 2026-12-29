@@ -45,7 +45,9 @@ __all__ = ["CACHE_DIR_NAME", "CachedEpisode", "ShardCache", "cached_episodes", "
 FORMAT = "brain_vpa.shard_cache"
 # 2 (Milestone 13): the run-time goal route fields (snapshot, pose, waypoint), which a cache
 # of version 1 dropped for its episodes; an older cache is rebuilt once.
-VERSION = 2
+# 3 (Milestone 16, D15): milestone_active, which a cache of version 2 does not hold (it keeps
+# no x_hold to derive it from); an older cache is rebuilt once.
+VERSION = 3
 MANIFEST = "manifest.json"
 CACHE_DIR_NAME = ".brain_vpa_cache"
 PER_EPISODE = frozenset({"c_text"})  # one row per episode instead of one per decision

@@ -26,10 +26,16 @@ key                 shape, dtype            meaning
                                             goal features for training, never a model input)
 ``waypoint``        (T, 4) f4, optional     waypoint of the milestone active at each decision
                                             (NaN without one)
+``milestone_active`` (T,) bool, optional    a milestone was active: a plan, not complete, not
+                                            terminal (the decisions DAgger labels with the
+                                            expert's command; Milestone 16, D15)
 ==================  ======================  ===============================================
 
 Shards written before ``pose`` and ``waypoint`` became fields carry the same arrays as the
-extras ``x_pose`` and ``x_waypoint``; :meth:`Episode.load` reads those.
+extras ``x_pose`` and ``x_waypoint``; :meth:`Episode.load` reads those. Shards written before
+``milestone_active`` carry the fast loop's hold flag ``x_hold``, and :meth:`Episode.load`
+derives it: a decision without an active milestone is one with the hold label that the runtime
+held (:func:`derive_milestone_active`; exact on run 5's shards, J37).
 
 Frames are consecutive decisions at the decision period. The goal latent of a sample is the
 encoding of the milestone frame (hindsight goals), so no goal images need to be stored.
@@ -83,6 +89,7 @@ __all__ = [
     "GoalFeatures",
     "PairSampling",
     "dataset_renderer",
+    "derive_milestone_active",
     "load_episodes",
     "shard_renderer",
     "synthetic_episode",
@@ -99,6 +106,7 @@ OPTIONAL = (
     "snapshot",
     "pose",
     "waypoint",
+    "milestone_active",
 )
 #: Where shards written before a field existed keep the same array.
 LEGACY_NAMES = {"pose": "x_pose", "waypoint": "x_waypoint"}
@@ -122,7 +130,28 @@ DTYPES: dict[str, np.dtype[Any]] = {
     "snapshot": np.dtype(np.int64),
     "pose": np.dtype(np.float32),
     "waypoint": np.dtype(np.float32),
+    "milestone_active": np.dtype(np.bool_),
 }
+#: The primitive label of a decision without an active milestone (``eval.dagger``: the hold).
+HOLD_LABEL = 0
+
+
+def derive_milestone_active(u: npt.ArrayLike, x_hold: npt.ArrayLike) -> npt.NDArray[np.bool_]:
+    """``milestone_active`` of a shard written before Milestone 16, from its labels ``u`` and
+    the fast loop's hold flag ``x_hold`` ``(T,)``: a decision had no active milestone where
+    it carries the hold label and the runtime held it (D15, approved 2026-12-29).
+
+    DAgger labels every decision with an active milestone with the expert's command, also
+    where the fast loop held at L3 (D1), and gives the others the hold. So a decision without
+    an active milestone always has both; the converse fails only at an L3 wait whose expert
+    command is itself a hold, and run 5's shards have none (every hold label there follows
+    the episode's last move label, J37)."""
+    labels = np.asarray(u, dtype=np.int64).reshape(-1)
+    held = np.asarray(x_hold, dtype=np.bool_).reshape(-1)
+    if labels.shape != held.shape:
+        raise ValueError(f"u has {labels.shape[0]} decisions, x_hold {held.shape[0]}")
+    out: npt.NDArray[np.bool_] = ~((labels == HOLD_LABEL) & held)
+    return out
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -142,6 +171,7 @@ class Episode:
     snapshot: npt.NDArray[np.int64] | None = None
     pose: npt.NDArray[np.float32] | None = None
     waypoint: npt.NDArray[np.float32] | None = None
+    milestone_active: npt.NDArray[np.bool_] | None = None
 
     def __len__(self) -> int:
         return int(self.views.shape[0])
@@ -173,6 +203,8 @@ class Episode:
                 raise ValueError(f"{name}: expected shape {(t, width)}, got {value.shape}")
         if self.shield_active is not None and self.shield_active.shape != (t,):
             raise ValueError("shield_active must have one entry per decision")
+        if self.milestone_active is not None and self.milestone_active.shape != (t,):
+            raise ValueError("milestone_active must have one entry per decision")
         if self.task_state is not None and self.task_state.shape[0] != t:
             raise ValueError("task_state must have one row per decision")
         if self.snapshot is not None and (
@@ -269,7 +301,8 @@ class Episode:
     def load(path: str | Path) -> Episode:
         """Read one shard. Every array but ``views`` is cast to its canonical dtype
         (:data:`DTYPES`); ``views`` keeps its own, so that :meth:`check` refuses frames that
-        are not ``uint8`` instead of wrapping them."""
+        are not ``uint8`` instead of wrapping them. A shard without ``milestone_active`` but
+        with ``x_hold`` gets it derived (:func:`derive_milestone_active`)."""
         with np.load(path) as data:
             missing = [name for name in REQUIRED if name not in data.files]
             if missing:
@@ -282,6 +315,8 @@ class Episode:
                 n: data[key] if n == "views" else data[key].astype(DTYPES[n], copy=False)
                 for n, key in present.items()
             }
+            if "milestone_active" not in arrays and "x_hold" in data.files:
+                arrays["milestone_active"] = derive_milestone_active(arrays["u"], data["x_hold"])
         return Episode(**arrays)
 
 
@@ -344,6 +379,9 @@ class Batch:
         chunk: ``(B, H, d_a)`` target chunk (expert commands where available, K3).
         executed: ``(B, H, d_a)`` commands actually executed after ``t``.
         u: ``(B,)`` int64; c_text: ``(B, d_c)``.
+        milestone_active: ``(B,)`` bool, a milestone was active at the sample (``True`` where
+            its episode has no record); Stage 2's ``selector_decisions: active`` trains the
+            selector on these samples only (D15).
         shield: ``(B,)`` bool; geometry: ``(B, 3 + n_sec)`` or ``None``;
         task_state: ``(B, d_y)`` or ``None``.
         views_pair, task_state_pair: the Eq. (30) partner of each sample, from its own
@@ -380,6 +418,7 @@ class Batch:
     views_later: Tensor | None = None
     state_later: Tensor | None = None
     goal_later: Tensor | None = None
+    milestone_active: Tensor | None = None
 
     def _map(self, function: Any) -> Batch:
         values: dict[str, Any] = {}
@@ -446,9 +485,23 @@ class EpisodeSet:
         self._index = np.stack([episode_index, step_index], axis=1)
         self.has_geometry = all(e.geometry is not None for e in self._episodes)
         self.has_task_state = all(e.task_state is not None for e in self._episodes)
+        self.has_milestone_active = all(e.milestone_active is not None for e in self._episodes)
+        self._reach = reach
 
     def __len__(self) -> int:
         return int(self._index.shape[0])
+
+    def active_steps(self) -> int:
+        """Usable steps with an active milestone (``Episode.milestone_active``; a step of an
+        episode without the record counts as active, as in :meth:`batch`)."""
+        total = 0
+        for episode in self._episodes:
+            usable = max(len(episode) - self._reach, 0)
+            if episode.milestone_active is None:
+                total += usable
+            else:
+                total += int(np.count_nonzero(episode.milestone_active[:usable]))
+        return total
 
     @property
     def episodes(self) -> list[Episode]:
@@ -501,6 +554,10 @@ class EpisodeSet:
         )
         shield = [
             bool(e.shield_active[t]) if e.shield_active is not None else False for e, t in samples
+        ]
+        active = [
+            bool(e.milestone_active[t]) if e.milestone_active is not None else True
+            for e, t in samples
         ]
         goal = torch.from_numpy(np.stack([e.views[int(e.milestone[t])] for e, t in samples]))
         views_pair = task_state_pair = pair_near = None
@@ -576,6 +633,7 @@ class EpisodeSet:
             views_later=views_later,
             state_later=state_later,
             goal_later=goal_later,
+            milestone_active=torch.tensor(active, dtype=torch.bool),
         )
 
     def batches(
@@ -646,7 +704,9 @@ def synthetic_episode(spec: InterfaceSpec, length: int, rng: np.random.Generator
     c_text = rng.standard_normal(spec.d_text).astype(np.float32)
     task_state = np.cumsum(rng.standard_normal((t, 3)) * 0.1, axis=0).astype(np.float32)
     # The goal route draws nothing from rng (later episodes stay as they were): one packet,
-    # planned at frame 0, whose one milestone is the last frame's position.
+    # planned at frame 0, whose one milestone is the last frame's position. Nor does
+    # milestone_active: as in DAgger data, a decision without an active milestone carries the
+    # hold label, here every one that does.
     pose = np.column_stack([task_state, np.zeros(t, dtype=np.float32)])
     return Episode(
         views=views,
@@ -662,6 +722,7 @@ def synthetic_episode(spec: InterfaceSpec, length: int, rng: np.random.Generator
         snapshot=np.zeros(t, dtype=np.int64),
         pose=pose,
         waypoint=np.repeat(pose[-1:], t, axis=0),
+        milestone_active=u != HOLD_LABEL,
     )
 
 

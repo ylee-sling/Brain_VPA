@@ -274,7 +274,9 @@ def assemble_episode(
     waypoint = d.waypoint[keep]
     hold = d.hold[keep]
     # A decision with an active milestone is labelled whether or not the fast loop held for
-    # a cortical reply (L3); without one (no plan, plan complete, L4) it keeps the hold.
+    # a cortical reply (L3); without one (no plan, plan complete, L4) it keeps the hold. The
+    # shard records which is which (milestone_active, Milestone 16), so that Stage 2 can
+    # leave the second kind out of the selector's targets (D15).
     labelled = ~np.isnan(waypoint).any(axis=1) & ~d.complete[keep] & ~d.terminal[keep]
     cfg = labels if labels is not None else PrimitiveLabelConfig()
     t_len = int(keep.shape[0])
@@ -316,6 +318,7 @@ def assemble_episode(
         snapshot=snapshot,
         pose=pose.astype(np.float32),
         waypoint=waypoint.astype(np.float32),
+        milestone_active=labelled,
     )
     episode.check(spec)
     extras: dict[str, npt.NDArray[Any]] = {
