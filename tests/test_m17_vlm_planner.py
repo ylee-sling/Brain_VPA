@@ -320,22 +320,27 @@ def test_the_milestone_count_is_bounded() -> None:
             (0.0, -50.001, 1.5),
             AdmissionReason.OUTSIDE_FENCE,
         ),
-        # The altitude band [0.3, 10.0] m.
-        (Pose(np.array([0.0, 0.0, 0.5]), 0.0), (1.0, 0.0, 0.3), None),
-        (Pose(np.array([0.0, 0.0, 0.5]), 0.0), (1.0, 0.0, 0.299), AdmissionReason.OUTSIDE_ALTITUDE),
-        (Pose(np.array([0.0, 0.0, 9.6]), 0.0), (1.0, 0.0, 10.0), None),
+        # The altitude band [0.3, 10.0] m (from 5 cm off it: the climb bound is 0.1 m).
+        (Pose(np.array([0.0, 0.0, 0.35]), 0.0), (1.0, 0.0, 0.3), None),
         (
-            Pose(np.array([0.0, 0.0, 9.6]), 0.0),
+            Pose(np.array([0.0, 0.0, 0.35]), 0.0),
+            (1.0, 0.0, 0.299),
+            AdmissionReason.OUTSIDE_ALTITUDE,
+        ),
+        (Pose(np.array([0.0, 0.0, 9.95]), 0.0), (1.0, 0.0, 10.0), None),
+        (
+            Pose(np.array([0.0, 0.0, 9.95]), 0.0),
             (1.0, 0.0, 10.001),
             AdmissionReason.OUTSIDE_ALTITUDE,
         ),
-        # A leg of 5 m passes, a millimetre more is refused.
-        (ORIGIN, (3.0, 4.0, 1.5), None),
-        (ORIGIN, (3.0, 4.001, 1.5), AdmissionReason.LEG_TOO_LONG),
-        # A climb of 0.5 m passes, a millimetre more is refused; so is the descent.
-        (ORIGIN, (2.0, 0.0, 2.0), None),
-        (ORIGIN, (2.0, 0.0, 2.001), AdmissionReason.CLIMB_TOO_STEEP),
-        (ORIGIN, (2.0, 0.0, 0.999), AdmissionReason.CLIMB_TOO_STEEP),
+        # A leg of 4 m passes, a little more than half a millimetre more is refused.
+        (ORIGIN, (2.4, 3.2, 1.5), None),
+        (ORIGIN, (2.4, 3.2008, 1.5), AdmissionReason.LEG_TOO_LONG),
+        # A climb of 0.1 m passes (1.6 - 1.5 is 0.10000000000000009 in float64), a millimetre
+        # more is refused; so is the descent.
+        (ORIGIN, (2.0, 0.0, 1.6), None),
+        (ORIGIN, (2.0, 0.0, 1.601), AdmissionReason.CLIMB_TOO_STEEP),
+        (ORIGIN, (2.0, 0.0, 1.399), AdmissionReason.CLIMB_TOO_STEEP),
     ],
 )
 def test_each_metric_bound_at_its_boundary(
@@ -477,19 +482,45 @@ def test_long_and_steep_legs_split_only_on_request_and_within_the_bound() -> Non
         "go (part 3 of 3)",
     ]
     assert split.plan.sources == (0, 0, 0) and np.allclose(points[:, 3], 0.0)
-    exact = _admit([(10.0, 0.0, 1.5)], start=ORIGIN, split=True)
-    assert exact.plan is not None and exact.plan.waypoints.shape[0] == 2  # 5 m and 5 m
-    steep = _admit([(1.0, 0.0, 2.7)], start=ORIGIN, split=True)
-    assert steep.plan is not None and steep.plan.waypoints.shape[0] == 3  # 1.2 m in 0.4 m steps
+    exact = _admit([(8.0, 0.0, 1.5)], start=ORIGIN, split=True)
+    assert exact.plan is not None and exact.plan.waypoints.shape[0] == 2  # 4 m and 4 m
+    steep = _admit([(1.0, 0.0, 1.75)], start=ORIGIN, split=True)
+    assert steep.plan is not None and steep.plan.waypoints.shape[0] == 3  # 0.25 m in 3 steps
     legs = np.diff(np.vstack([[0.0, 0.0, 1.5], steep.plan.waypoints[:, :3]]), axis=0)
-    assert np.all(np.abs(legs[:, 2]) <= 0.5 + 1e-12)
-    too_many = _admit([(41.0, 0.0, 1.5)], start=ORIGIN, split=True)
+    assert np.all(np.abs(legs[:, 2]) <= 0.1 + 1e-12)
+    too_many = _admit([(33.0, 0.0, 1.5)], start=ORIGIN, split=True)
     assert _reasons(too_many)[0] == (AdmissionReason.MILESTONE_COUNT, -1)
     assert "gives 9 milestones" in too_many.message()
     fence = _admit(
         [(4.0, 0.0, 1.5), (55.0, 0.0, 1.5)], start=Pose(np.array([0.0, 0.0, 1.5]), 0.0), split=True
     )
     assert not fence.admitted  # outside the fence: no split resolves it
+
+
+def test_a_bound_is_met_within_float64_rounding() -> None:
+    """The calibrated leg of 4.0 m is the mission's own: a stated 4.0 m must pass however
+    anchoring rounds it, and a split must not add a part to a leg it leaves whole."""
+    capture = Pose(
+        np.array([-18.86721315418148, -15.028668940017443, 1.5682497658774521]), 0.9248189764942678
+    )
+    point = anchor_waypoint(capture, [4.0, 0.0, 0.0])
+    raw = math.hypot(point[0] - capture.position_m[0], point[1] - capture.position_m[1])
+    assert raw > 4.0  # the control: float64 puts the stated 4.0 m past the bound
+    verdict = _admit([tuple(point[:3])], start=capture)
+    assert verdict.admitted and verdict.plan is not None and verdict.plan.waypoints.shape[0] == 1
+    level = Pose(np.array([0.3, -0.2, 1.5]), 0.0)
+    up = anchor_waypoint(level, [2.0, 0.0, 0.1])
+    assert float(up[2]) - 1.5 > 0.1  # the control for the climb
+    assert _admit([tuple(up[:3])], start=level).admitted
+    # A long first leg forces the split; the second leg is 4.000000000000001 m in float64.
+    first = np.array([12.0, 0.0, 1.5])
+    second = anchor_waypoint(Pose(first, -3.13), [4.0, 0.0, 0.0])[:3]
+    assert (
+        math.hypot(*(second[:2] - first[:2])) > 4.0
+        and math.ceil(math.hypot(*(second[:2] - first[:2])) / 4.0) == 2
+    )
+    split = _admit([tuple(first), tuple(second)], start=ORIGIN, split=True)
+    assert split.plan is not None and split.plan.sources == (0, 0, 0, 1)  # 3 parts, then 1
 
 
 def test_a_task_narrows_the_bounds_and_never_widens_them() -> None:
@@ -535,7 +566,7 @@ def test_the_request_is_rendered_in_the_snapshots_heading_frame(spec: InterfaceS
     assert not system.images and "Reply with one JSON object" in system.text
     for needle in (
         "at most 8 milestones",
-        "at most 5.0 m long and 0.5 m up or down",
+        "at most 4.0 m long and 0.1 m up or down",
         "within 50 m",
         "between 0.3 m and 10.0 m",
         "below 1.0 m",
@@ -669,7 +700,7 @@ def test_a_refused_plan_is_repaired_with_its_reasons(spec: InterfaceSpec) -> Non
     assert [m.role for m in repair] == ["system", "user", "assistant", "user"]
     assert repair[2].text == turns[0]
     assert "Your plan was refused: milestone 1:" in repair[3].text
-    assert "outside the fence of 50.00 m" in repair[3].text and "more than 5.00 m" in repair[3].text
+    assert "outside the fence of 50.00 m" in repair[3].text and "more than 4.00 m" in repair[3].text
     assert response.milestones[0].waypoint is not None
     trace = planner.last_trace
     assert trace is not None and [a.outcome.split(":")[0] for a in trace.attempts] == [
@@ -831,8 +862,9 @@ def test_without_admission_a_waypoint_30_m_out_is_installed(
     spec: InterfaceSpec, tiny_cfg: ModelConfig
 ) -> None:
     """The text planner parses a waypoint 30 m ahead and the D-bus installs it: the pilot's goal
-    slots read 30 m. With admission the same goal as a subgoal is split into legs of 5 m (the
-    first waypoint 5 m ahead), and a subgoal outside the fence never reaches the D-bus."""
+    slots read 30 m. With admission the same goal as a subgoal is split into eight legs of
+    3.75 m (the first waypoint 3.75 m ahead; eight is the most a plan may have), and a subgoal
+    outside the fence never reaches the D-bus."""
     torch.manual_seed(SEED)
     text_plan = json.dumps(
         {"milestones": [{"description": "far", "waypoint": [30.0, 0.0, 1.5, 0.0]}]}
@@ -857,8 +889,8 @@ def test_without_admission_a_waypoint_30_m_out_is_installed(
     attach_cortex(stack, vlm, instruction=INSTRUCTION, frames=True, require_snapshot=True)
     _goal_slots(stack, 4.0)  # past the modelled deliberation: 0.1 s + tokens / 20 per s
     active = stack.buses.d.active()
-    assert active is not None and active.goal_features is not None and active.n_milestones == 6
-    assert active.goal_features[0, :3] == pytest.approx([5.0, 0.0, 1.5], abs=1e-5)
+    assert active is not None and active.goal_features is not None and active.n_milestones == 8
+    assert active.goal_features[0, :3] == pytest.approx([3.75, 0.0, 1.5], abs=1e-5)
     assert active.goal_features[-1, :3] == pytest.approx([30.0, 0.0, 1.5], abs=1e-5)
     assert vlm.last_trace is not None and vlm.last_trace.outcome == "split"
     torch.manual_seed(SEED)

@@ -17,8 +17,12 @@ Admission
 3. checks what neither the composer nor the D-bus checks (finding 3 of the audit): the count
    of milestones against the specification; the fence and the altitude band (the PX4 envelope's,
    narrowed by the task's); each leg's horizontal length and climb against the lower pilot's
-   training (block 2 measures run 5's held-out goal features; until then the bounds are planning
-   values); and the first leg's sector against ``b_t``, A3's rule at planning time.
+   training (the support of the goal feature in run 5's held-out episodes, the data run 6's
+   weights were calibrated on: block 2, 2026-12-31); and the first leg's sector against
+   ``b_t``, A3's rule at planning time.
+
+A bound is met within ``BOUND_TOLERANCE_M``: the calibrated leg of 4.0 m is the mission's own
+leg, and float64 anchoring puts a stated 4.0 m up to a few 1e-15 m past it.
 
 Every refusal carries a reason, worded for the planner's repair round. An over-long leg (or a
 steep one) is split into equal parts, only when the repairs have run out: every part is an
@@ -46,6 +50,7 @@ from ..contracts.world import Pose, leg_bearing
 from .planner import PlanError
 
 __all__ = [
+    "BOUND_TOLERANCE_M",
     "SPLITTABLE",
     "AdmissionBounds",
     "AdmissionError",
@@ -109,6 +114,12 @@ class AdmissionError(PlanError):
         self.refusals = tuple(refusals)
 
 
+BOUND_TOLERANCE_M: Final = 1e-9
+"""A bound is met within this [m]: far above float64's rounding in anchoring (about 1e-14 m at
+the fence) and far below anything a vehicle does. Without it a stated 4.0 m leg is refused from
+one capture pose in five, and a split adds a part to a leg it leaves whole."""
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class AdmissionBounds:
     """What an admitted plan stays within.
@@ -117,8 +128,15 @@ class AdmissionBounds:
         fence_radius_m: horizontal distance from the odometry origin [m] (the PX4 envelope's
             ``fence_radius_m``).
         altitude_band_m: lowest and highest altitude [m] (the PX4 envelope's).
-        max_leg_m: horizontal length of a leg [m] (planning value until block 2).
-        max_leg_climb_m: climb or descent of a leg [m] (planning value until block 2).
+        max_leg_m: horizontal length of a leg [m]. Block 2 (2026-12-31): the 99th percentile of
+            the goal feature's horizontal length at the leg starts of run 5's held-out episodes,
+            4.01 m (111 legs), rounded down to 0.1 m. A later leg starts where the gate fired,
+            up to the arrival radius short; the held-out legs were seen at most 0.44 m longer
+            than planned, inside both training rounds' support (4.48 and 5.04 m at the 99th
+            percentile), so the bound takes no margin for it.
+        max_leg_climb_m: climb or descent of a leg [m]. Block 2: the 99th percentile of the
+            goal feature's height at the same leg starts, 0.04 m, rounded up to 0.1 m: the
+            pilot was trained at 1.51 m (1.56 m at most) and never climbed.
         min_free_range_m: free range of the first leg's sector in ``b_t`` [m] (A3; the D-bus's
             ``min_free_range_m``).
         max_milestones: milestones of a plan (the specification's ``max_milestones``).
@@ -128,8 +146,8 @@ class AdmissionBounds:
 
     fence_radius_m: float = 50.0
     altitude_band_m: tuple[float, float] = (0.3, 10.0)
-    max_leg_m: float = 5.0
-    max_leg_climb_m: float = 0.5
+    max_leg_m: float = 4.0
+    max_leg_climb_m: float = 0.1
     min_free_range_m: float = 1.0
     max_milestones: int = 8
     reaim_min_leg_m: float = 1.0
@@ -276,12 +294,12 @@ def _split(
         horizontal = math.hypot(float(delta[0]), float(delta[1]))
         parts = max(
             1,
-            math.ceil(horizontal / bounds.max_leg_m),
-            math.ceil(abs(float(delta[2])) / bounds.max_leg_climb_m),
+            math.ceil((horizontal - BOUND_TOLERANCE_M) / bounds.max_leg_m),
+            math.ceil((abs(float(delta[2])) - BOUND_TOLERANCE_M) / bounds.max_leg_climb_m),
         )
         while (
-            horizontal / parts > bounds.max_leg_m
-            or abs(float(delta[2])) / parts > bounds.max_leg_climb_m
+            horizontal / parts > bounds.max_leg_m + BOUND_TOLERANCE_M
+            or abs(float(delta[2])) / parts > bounds.max_leg_climb_m + BOUND_TOLERANCE_M
         ):
             parts += 1  # guards the division's rounding
         for k in range(1, parts + 1):
@@ -369,7 +387,7 @@ def admit(
     for i in range(n):
         x, y, z = (float(v) for v in points[i])
         radius = math.hypot(x, y)
-        if radius > bounds.fence_radius_m:
+        if radius > bounds.fence_radius_m + BOUND_TOLERANCE_M:
             refusals.append(
                 Refusal(
                     AdmissionReason.OUTSIDE_FENCE,
@@ -378,7 +396,7 @@ def admit(
                     f"{bounds.fence_radius_m:.2f} m",
                 )
             )
-        if not low <= z <= high:
+        if not low - BOUND_TOLERANCE_M <= z <= high + BOUND_TOLERANCE_M:
             refusals.append(
                 Refusal(
                     AdmissionReason.OUTSIDE_ALTITUDE,
@@ -387,7 +405,7 @@ def admit(
                 )
             )
         leg = math.hypot(x - float(previous[0]), y - float(previous[1]))
-        if leg > bounds.max_leg_m:
+        if leg > bounds.max_leg_m + BOUND_TOLERANCE_M:
             refusals.append(
                 Refusal(
                     AdmissionReason.LEG_TOO_LONG,
@@ -396,7 +414,7 @@ def admit(
                 )
             )
         climb = z - float(previous[2])
-        if abs(climb) > bounds.max_leg_climb_m:
+        if abs(climb) > bounds.max_leg_climb_m + BOUND_TOLERANCE_M:
             refusals.append(
                 Refusal(
                     AdmissionReason.CLIMB_TOO_STEEP,
@@ -412,7 +430,7 @@ def admit(
         if math.hypot(dx, dy) >= 1e-6:
             bearing = math.atan2(dy, dx) - float(start.yaw_rad)
             free = summary.free_range_at(bearing)
-            if free is not None and free < bounds.min_free_range_m:
+            if free is not None and free < bounds.min_free_range_m - BOUND_TOLERANCE_M:
                 refusals.append(
                     Refusal(
                         AdmissionReason.FIRST_LEG_BLOCKED,
