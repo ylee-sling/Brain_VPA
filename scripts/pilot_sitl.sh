@@ -22,6 +22,11 @@
 # stop the run if the models ran elsewhere or with TF32 on. The depth-shield A/B of D3 runs after
 # this script, as its own block on this run's checkpoints.
 #
+# This script follows the code's defaults, which have moved on since run 5 flew (the depth shield
+# and the 60 ms tail, J33; Stage 2's selector_decisions: active and D13 (c) in the evaluations
+# under the geometric gate, J42). Run 5 itself is replayed from the commit it recorded
+# ($RUN_DIR/commit), with the copy of this script in its directory.
+#
 # Run 5 lives in $WORK_DIR/$RUN_NAME (data, runs, worlds, logs), beside run 4; the clone
 # ($WORK_DIR/Brain_VPA, on BRANCH) and the venv ($WORK_DIR/.venv) are the pilot's. First launch
 # (the script copies itself to $WORK_DIR/$RUN_NAME/pilot_sitl.sh and runs that copy, so pulling

@@ -8,7 +8,9 @@ tables' quantiles, a table worked by hand and McNemar's statistic (controls: bad
 ``eval/run6.py``: R1's rule at its boundaries; R1 end to end on synthetic reports (better, no
 different and worse; invalid pairs left out; a collision more makes D13 (c) less safe); R2-R6
 against hand counts; reports that flew the wrong settings, other worlds or another shield than
-depth are refused; missing reports leave R1 undecided; the command line writes the readings."""
+depth are refused; missing reports leave R1 undecided; the command line writes the readings;
+an evaluation's default record is the D13 (c) arm's, and run 5's named settings the control's
+(J42)."""
 
 from __future__ import annotations
 
@@ -22,6 +24,7 @@ import numpy as np
 import pytest
 from conftest import rng_for
 
+from brain_vpa.app import run_eval
 from brain_vpa.contracts import InterfaceSpec
 from brain_vpa.eval import run6
 from brain_vpa.eval.diagnosis import flight_diagnosis
@@ -431,3 +434,26 @@ def test_the_loaded_flights_keep_what_the_readings_need(tmp_path: Path) -> None:
     path.write_text(json.dumps(unrecorded))
     with pytest.raises(ValueError, match="1 unrecorded"):
         run6.load_evaluation(path, "seed0/d13c", policy="learner", arm="d13c")
+
+
+def test_the_arms_are_read_from_what_an_evaluation_records(tmp_path: Path) -> None:
+    """Since J42 an evaluation under the geometric gate flies D13 (c) unless told otherwise: its
+    report is read as the D13 (c) arm's and refused as the control's, and one flown with run
+    5's settings named (``scripts/run6_sitl.sh``'s control arm) the other way round."""
+
+    def recorded(*argv: str) -> dict[str, Any]:
+        args = run_eval._parser().parse_args(["--gate", "geometric", "--out", "x", *argv])
+        cfg = run_eval.apply_shared_options(run_eval.load_eval_config(None), args)
+        return dict(cfg.stack_overrides)
+
+    flown = {
+        "d13c": recorded(),
+        "control": recorded("--progress", "latent", "--t-det-us", "60000000"),
+    }
+    assert flown["d13c"] == D13C and flown["control"] == {**CONTROL, "fast.progress": "latent"}
+    for arm, other in (("d13c", "control"), ("control", "d13c")):
+        path = tmp_path / f"{arm}.json"
+        path.write_text(json.dumps(_report("learner", {w: True for w in WORLDS}, flown[arm])))
+        assert len(run6.load_evaluation(path, arm, policy="learner", arm=arm).flights) == 200
+        with pytest.raises(ValueError, match=f"not {other}'s"):
+            run6.load_evaluation(path, other, policy="learner", arm=other)

@@ -986,7 +986,8 @@ def test_eval_cli_lists_the_registry_and_writes_the_report(
     )
     report = json.loads((out / "report.json").read_text())
     assert set(report["arms"]) == {"A1.fixed", "A1.surprise"} and report["policy"] == "expert"
-    assert report["stack_overrides"] == BOOTSTRAP_STACK
+    # An evaluation under the geometric gate flies D13 (c) on the collection's stack (J42).
+    assert report["stack_overrides"] == {**BOOTSTRAP_STACK, **run_eval.GEOMETRIC_EVAL_STACK}
     with pytest.raises(ValueError, match="cannot be flown"):
         run_paired(EvalConfig(arms=("A3.gated",)), StackConfig())
     with pytest.raises(ValueError, match="needs a checkpoint"):

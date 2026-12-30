@@ -80,10 +80,14 @@ def _train_policy(
     data: EpisodeSet, spec: InterfaceSpec, model: ModelConfig, path: Path
 ) -> SubcorticalModels:
     """Stage 2 on a frozen, untrained first stage (the solver reads the goal offset from
-    ``S_t``), saved as the runtime loads it."""
+    ``S_t``), saved as the runtime loads it. The selector trains on every sampled decision, as
+    Milestone 10 trained it (``selector_decisions: all``): these tests are about the routing,
+    and a policy this small flies differently from one training seed to the next under either
+    setting (J42)."""
     torch.manual_seed(SEED)
     optim = OptimConfig(batch_size=BATCH, lr=2e-3, warmup_steps=20, max_steps=STEPS, seed=0)
-    trainer = Stage2Trainer(spec, Stage2Config(model=model, optim=optim), torch.device("cpu"))
+    cfg = Stage2Config(model=model, optim=optim, selector_decisions="all")
+    trainer = Stage2Trainer(spec, cfg, torch.device("cpu"))
     trainer.calibrate_innovation_scale(data)
     for batch in itertools.islice(data.batches(BATCH, np.random.default_rng(0)), STEPS):
         trainer.step(batch)

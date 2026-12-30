@@ -286,7 +286,7 @@ def test_validation_scores_the_selector_on_the_active_samples(
 
 
 def test_stage2_config_names_the_two_settings() -> None:
-    assert Stage2Config().selector_decisions == "all"
+    assert Stage2Config().selector_decisions == "active"  # the default since J42 (was "all")
     assert SELECTOR_DECISIONS == ("all", "active")
     with pytest.raises(ValueError, match="selector_decisions"):
         Stage2Config(selector_decisions="labelled")
@@ -324,8 +324,10 @@ def test_stage2_refuses_active_on_shards_without_the_flag(
     spec: InterfaceSpec, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """Shards with neither the flag nor ``x_hold`` would make every decision a target: Stage 2
-    refuses ``active`` on them. Controls: the same shards train under ``all``, and shards with the
-    derived flag train under ``active``, whose checkpoint records it."""
+    refuses ``active`` on them, by default (J42) as when the configuration names it, and the
+    refusal names the setting that trains them. Controls: the same shards train under ``all``,
+    and shards with the derived flag train under the default, whose checkpoint records
+    ``active``."""
     stage1 = tmp_path / "stage1.pt"
     torch.manual_seed(16)
     save_models(SubcorticalModels(spec, ModelConfig(**TINY_MODEL)), stage1)
@@ -336,8 +338,9 @@ def test_stage2_refuses_active_on_shards_without_the_flag(
         episode.save(plain / f"episode-{i}.npz")
         held = episode.u == HOLD_LABEL
         _save_with_extras(run5 / f"dagger-it0-{i}.npz", episode, x_hold=held)
-    active = tmp_path / "active.yaml"
+    active, every = tmp_path / "active.yaml", tmp_path / "all.yaml"
     active.write_text("selector_decisions: active\n")
+    every.write_text("selector_decisions: all\n")
     small = ["--tiny", "--max-steps", "1", "--batch-size", "8", "--stage1", str(stage1)]
 
     def train(data: Path, out: str, *extra: str) -> int:
@@ -345,11 +348,13 @@ def test_stage2_refuses_active_on_shards_without_the_flag(
             ["--data", str(data), "--out", str(tmp_path / out), *small, *extra]
         )
 
-    with pytest.raises(SystemExit, match="needs milestone_active on every episode"):
-        train(plain, "refused", "--config", str(active))
-    assert train(plain, "all") == 0
+    for extra in ((), ("--config", str(active))):  # the default, and the setting named
+        with pytest.raises(SystemExit, match="needs milestone_active on every episode") as refused:
+            train(plain, "refused", *extra)
+        assert "selector_decisions: all in the Stage 2 configuration" in str(refused.value)
+    assert train(plain, "all", "--config", str(every)) == 0
     assert "selector decisions: all " in capsys.readouterr().out
-    assert train(run5, "active", "--config", str(active)) == 0
+    assert train(run5, "active") == 0  # the default
     out = capsys.readouterr().out
     assert "selector decisions: active, " in out and "have an active milestone (D15)" in out
     for name, expected in (("all", "all"), ("active", "active")):

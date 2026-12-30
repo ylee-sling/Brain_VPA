@@ -24,6 +24,12 @@ Milestone gates and goal routes (Milestone 13): ``--gate geometric`` (the waypoi
 retrieval`` replaces goals outside the calibrated latent support by retrieval (G1) and
 reports the fallback rate.
 
+Under the geometric gate an evaluation flies D13 (c) (Milestone 16, J41 and J42): the escalation
+ladder's progress is a new best horizontal distance in metres to the milestone's waypoint and
+a stall is declared after the stack's 2 s, for every policy (``GEOMETRIC_EVAL_STACK``).
+``--progress latent --t-det-us 60000000`` flies the collection's settings instead (runs 1-5 and
+run 6's control arm), which the wake calibration and the collection keep.
+
 Missions fly in parallel with ``--workers N`` (spawned processes; ``N x threads`` never exceeds
 the CPUs, ``--threads`` sets the torch threads per worker) and come back in seed order, with
 the episodes one process flies at the same thread count. ``--settle-us T`` turns on the
@@ -61,6 +67,7 @@ from .realtime_options import add_inference_arguments, inference_placement
 
 __all__ = [
     "GATES",
+    "GEOMETRIC_EVAL_STACK",
     "add_goal_arguments",
     "add_parallel_arguments",
     "add_renderer_argument",
@@ -133,6 +140,9 @@ def _parser() -> argparse.ArgumentParser:
     )
     add_uncertainty_sustain_argument(parser)
     add_ladder_arguments(parser)
+    # An evaluation under the geometric gate flies D13 (c) (J42); the wake calibration's parser
+    # does not set this, so its flights keep the collection's settings.
+    parser.set_defaults(evaluation_ladder=True)
     add_renderer_argument(parser)
     add_goal_arguments(parser)
     add_plant_arguments(parser, plants=("mock", "px4_gazebo"))
@@ -142,6 +152,12 @@ def _parser() -> argparse.ArgumentParser:
 #: Gate modes of ``--gate``: the stack overrides they set and the runtime options.
 GATES = ("geometric", "latent", "combined")
 
+#: What an evaluation adds to the collection's stack (``BOOTSTRAP_STACK``) under the geometric
+#: gate: D13 (c), the ladder's progress in metres with the stack's own stall budget of 2 s
+#: (int64 us). Run 6's better arm (R1, J41), the default since J42; ``--progress`` and
+#: ``--t-det-us`` come after it. The wake calibration and the collection do not take it.
+GEOMETRIC_EVAL_STACK: dict[str, Any] = {"fast.progress": "metres", "ladder.t_det_us": 2_000_000}
+
 
 def add_goal_arguments(parser: argparse.ArgumentParser) -> None:
     """``--gate``, ``--combined-radius-m``, ``--goal`` and ``--goal-support`` (shared with
@@ -150,8 +166,10 @@ def add_goal_arguments(parser: argparse.ArgumentParser) -> None:
         "--gate",
         choices=GATES,
         help="milestone gate: geometric (the pose test: the waypoint within 0.5 m and its yaw "
-        "within --gate-yaw-deg; = --bootstrap), latent (calibrated tau; = --no-bootstrap) or "
-        "combined (tau and the waypoint within --combined-radius-m and --gate-yaw-deg)",
+        "within --gate-yaw-deg; = --bootstrap; an evaluation then counts the ladder's progress "
+        "in metres with a 2 s stall budget, see --progress), latent (calibrated tau; = "
+        "--no-bootstrap) or combined (tau and the waypoint within --combined-radius-m and "
+        "--gate-yaw-deg)",
     )
     parser.add_argument(
         "--combined-radius-m",
@@ -187,22 +205,25 @@ def add_goal_arguments(parser: argparse.ArgumentParser) -> None:
 def add_ladder_arguments(parser: argparse.ArgumentParser) -> None:
     """``--progress`` and ``--t-det-us`` (shared with ``brain-vpa-calibrate-wake``): the
     escalation ladder's progress distance and stall budget, applied after the gate's settings,
-    so that they hold under ``--gate geometric`` too (whose bootstrap sets ``T_det`` to the
-    collection's 60 s; D13 (c), Milestone 16)."""
+    so that they hold under ``--gate geometric`` too. There an evaluation flies metres and 2 s
+    (D13 (c), ``GEOMETRIC_EVAL_STACK``) and the wake calibration the collection's latent
+    progress and 60 s (``BOOTSTRAP_STACK``, E18) unless these options say otherwise."""
     parser.add_argument(
         "--progress",
         choices=PROGRESS_SPACES,
         help="the distance of the ladder's progress events (fast.progress): latent (the "
-        "latent distance to the milestone, the default) or metres (the horizontal distance to "
-        "the milestone's waypoint, delta_p = fast.progress_m, D13 (c))",
+        "latent distance to the milestone) or metres (the horizontal distance to the "
+        "milestone's waypoint, delta_p = fast.progress_m, D13 (c)); the default is the "
+        "stack's, and metres in an evaluation under the geometric gate",
     )
     parser.add_argument(
         "--t-det-us",
         type=int,
         metavar="US",
         help="microseconds without progress before the ladder declares a stall "
-        "(ladder.t_det_us), after the gate's settings: 2000000 is the stack's own, 60000000 "
-        "the geometric gate's (the collection's, E18)",
+        "(ladder.t_det_us), after the gate's settings: 2000000 is the stack's own and an "
+        "evaluation's under the geometric gate, 60000000 the collection's and the wake "
+        "calibration's there (E18; with --progress latent: runs 1-5)",
     )
 
 
@@ -282,8 +303,10 @@ def add_parallel_arguments(parser: argparse.ArgumentParser) -> None:
 
 def apply_shared_options(cfg: EvalConfig, args: argparse.Namespace) -> EvalConfig:
     """The options that ``brain-vpa-eval`` and ``brain-vpa-calibrate-wake`` share: policy,
-    checkpoint, calibration, the bootstrap gate, the stop-then-snapshot, the UNCERTAINTY
-    sustain, the renderer, the plant and where the models run."""
+    checkpoint, calibration, the bootstrap gate, the stop-then-snapshot, the ladder's progress
+    and stall budget, the UNCERTAINTY sustain, the renderer, the plant and where the models
+    run. ``args.evaluation_ladder`` (set by ``brain-vpa-eval``'s parser) adds D13 (c) to the
+    geometric gate's settings; without it they are the collection's."""
     changes: dict[str, Any] = {}
     placement = inference_placement(args, cfg.inference)
     if placement is not None:
@@ -309,6 +332,8 @@ def apply_shared_options(cfg: EvalConfig, args: argparse.Namespace) -> EvalConfi
         gate = implied
     if gate == "geometric":
         overrides.update(BOOTSTRAP_STACK)
+        if getattr(args, "evaluation_ladder", False):  # an evaluation flies D13 (c) (J42)
+            overrides.update(GEOMETRIC_EVAL_STACK)
         runtime.update(BOOTSTRAP_RUNTIME)
     elif gate in ("latent", "combined"):
         overrides = {k: v for k, v in overrides.items() if k not in BOOTSTRAP_STACK}

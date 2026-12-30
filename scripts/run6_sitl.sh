@@ -10,13 +10,15 @@
 # kappa_stale on held-out flights on the projected route at run 5's settings (one calibration per
 # seed serves both arms). Then 200 paired test worlds (run 5's 50 and 150 new): the expert once
 # (with seed 0's models and calibration loaded, as run 5's expert flew with its round's), and per
-# seed the learner in two arms, run 5's settings (control: the geometric gate's 60 s T_det, latent
+# seed the learner in two arms, run 5's settings (control: the collection's 60 s T_det, latent
 # progress) and D13 (c) (progress in metres, the stack's 2 s T_det), with the arm order
-# alternating by seed (the first seed control first, the second D13 (c) first, ...). Every
-# flight: the geometric gate, P_down's goals with C7's fallback, the depth shield (the default
-# since J22). Last, the readings R1-R6, registered before the run in python -m
-# brain_vpa.eval.run6's docstring (approved 2026-12-29), which refuses a report that did not fly
-# its arm's settings and the depth shield.
+# alternating by seed (the first seed control first, the second D13 (c) first, ...). Both arms'
+# settings are named (CONTROL_ARGS, which the expert flies too, and D13C_ARGS): since J42 an
+# evaluation under the geometric gate flies D13 (c) unless told otherwise. Every flight: the
+# geometric gate, P_down's goals with C7's fallback, the depth shield (the default since J22).
+# Last, the readings R1-R6, registered before the run in python -m brain_vpa.eval.run6's
+# docstring (approved 2026-12-29), which refuses a report that did not fly its arm's settings
+# and the depth shield.
 #
 # The setup (preflight, the clone at a recorded commit, the environment, the test suite, the
 # training smoke test and the smoke flights) is pilot_sitl.sh's. Run 6 lives in $WORK_DIR/$RUN_NAME
@@ -59,6 +61,7 @@
 : "${WAKE_FLIGHTS:=50}"                  # held-out flights that calibrate theta_0, tau and kappa_stale per seed
 : "${EVAL_EPISODES:=200}"                # paired test worlds per evaluation (test seeds 1000000 onward)
 : "${D13C_ARGS:=--progress metres --t-det-us 2000000}"  # D13 (c)'s arm, after the geometric gate's settings
+: "${CONTROL_ARGS:=--progress latent --t-det-us 60000000}"  # run 5's settings: the control arm and the expert
 : "${SETTLE_US:=}"                       # "" = the stack's default (2 s); 0 turns it off
 : "${GOAL_SUPPORT:=retrieval}"           # projected goals outside the support: retrieval (C7) or none
 : "${GAZEBO_SMOKE:=2}"                   # expert flights on the simulator before training (0 skips)
@@ -97,6 +100,7 @@ if [ -n "$SETTLE_US" ]; then SETTLE_ARGS=(--settle-us "$SETTLE_US"); fi
 TINY_ARGS=()
 if [ "$TINY" = "1" ]; then TINY_ARGS=(--tiny); fi
 read -r -a D13C <<< "$D13C_ARGS"
+read -r -a CONTROL <<< "$CONTROL_ARGS"
 read -r -a REALTIME <<< "$REALTIME_ARGS"
 PLANT_ARGS=(--plant px4_gazebo --simulator "$SIMULATOR" --px4 "$PX4" --sim-dir "$SIM_DIR"
   --gz-python "$GZ_PYTHON" --worlds "$WORLDS" "${REALTIME[@]}"
@@ -159,7 +163,7 @@ if [ "$NEEDS_GPU" = "1" ]; then
   command -v nvidia-smi >/dev/null 2>&1 || { echo "nvidia-smi not found: no NVIDIA driver"; exit 1; }
   nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader
 fi
-echo "CPUs: $(nproc); seeds: ${SEED_LIST[*]}; simulators: $SIMS ($SIMULATOR, instances $SIM_INSTANCE0..$((SIM_INSTANCE0 + SIMS - 1))); torch threads per flight: $FLIGHT_THREADS; interpreter: ${REALTIME_ARGS:-defaults}; fast loop: $FLY_DEVICE $FLY_PRECISION; training: $DEVICE; D13 (c): $D13C_ARGS; data from $SOURCE_RUN"
+echo "CPUs: $(nproc); seeds: ${SEED_LIST[*]}; simulators: $SIMS ($SIMULATOR, instances $SIM_INSTANCE0..$((SIM_INSTANCE0 + SIMS - 1))); torch threads per flight: $FLIGHT_THREADS; interpreter: ${REALTIME_ARGS:-defaults}; fast loop: $FLY_DEVICE $FLY_PRECISION; training: $DEVICE; control: $CONTROL_ARGS; D13 (c): $D13C_ARGS; data from $SOURCE_RUN"
 if [ $((SIMS * 2 + 1)) -gt "$(nproc)" ]; then
   echo "warning: $SIMS simulators need about $((SIMS * 2 + 1)) CPUs (each flight takes about two); timing may fail"
 fi
@@ -456,16 +460,16 @@ evaluate() {  # name policy seed [extra brain-vpa-eval args...]: one evaluation 
 
 for s in "${SEED_LIST[@]}"; do train_seed "$s"; done
 
-evaluate eval-expert expert "${SEED_LIST[0]}"
+evaluate eval-expert expert "${SEED_LIST[0]}" "${CONTROL[@]}"
 i=0
 for s in "${SEED_LIST[@]}"; do
   # The arm order alternates by seed, so drift over the night does not side with one arm.
   if [ $((i % 2)) -eq 0 ]; then
-    evaluate "seed$s/eval-control" learner "$s"
+    evaluate "seed$s/eval-control" learner "$s" "${CONTROL[@]}"
     evaluate "seed$s/eval-d13c" learner "$s" "${D13C[@]}"
   else
     evaluate "seed$s/eval-d13c" learner "$s" "${D13C[@]}"
-    evaluate "seed$s/eval-control" learner "$s"
+    evaluate "seed$s/eval-control" learner "$s" "${CONTROL[@]}"
   fi
   i=$((i + 1))
 done

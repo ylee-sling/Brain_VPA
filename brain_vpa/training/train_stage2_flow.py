@@ -29,11 +29,13 @@ Launch::
 ``--resume auto`` continues an interrupted run from ``runs/stage2/stage2.pt`` (the frozen
 first stage and the K2 scale come from the state; ``--stage1`` is then not needed).
 
-Selector decisions (Milestone 16, D15). ``selector_decisions: active`` trains and validates the
-selector's cross-entropy on the decisions with an active milestone only: DAgger gives a decision
-without one (no plan, the plan complete, L4) the hold label, and the runtime holds there itself
-(``Episode.milestone_active``, J37-J38). The solver's losses are unchanged; the checkpoints
-record the choice (:func:`brain_vpa.models.checkpoint_selector_decisions`).
+Selector decisions (Milestone 16, D15). ``selector_decisions: active``, the default since J42,
+trains and validates the selector's cross-entropy on the decisions with an active milestone
+only: DAgger gives a decision without one (no plan, the plan complete, L4) the hold label, and
+the runtime holds there itself (``Episode.milestone_active``, J37-J39). ``selector_decisions:
+all`` counts every sampled decision, as runs 1-5 did, and is what episodes without the flag
+need. The solver's losses are unchanged; the checkpoints record the choice
+(:func:`brain_vpa.models.checkpoint_selector_decisions`).
 
 Goal latents (Milestone 13). With a ``--stage1`` checkpoint that carries ``P_down`` (written by
 ``brain-vpa-train-pdown``), the selector is trained on the goal the runtime composes,
@@ -86,7 +88,10 @@ def active_cross_entropy(logits: Tensor, u: Tensor, active: Tensor | None) -> Te
     with ``active`` ``(B,)`` bool set (D15). A batch with none gives zero, whose gradient is
     zero: no sample without an active milestone is a target."""
     if active is None:
-        raise ValueError("selector_decisions 'active' needs batches with milestone_active")
+        raise ValueError(
+            "selector_decisions 'active' needs batches with milestone_active (EpisodeSet's "
+            "batches carry it; selector_decisions 'all' counts every sample)"
+        )
     each = F.cross_entropy(logits, u, reduction="none")
     weight = active.to(each.dtype)
     return (each * weight).sum() / weight.sum().clamp(min=1.0)
@@ -100,7 +105,8 @@ def require_milestone_active(episodes: Iterable[EpisodeSet], *, name: str = "--d
         raise SystemExit(
             f"selector_decisions 'active' needs milestone_active on every episode, and {missing} "
             f"episodes of {name} have neither it nor the x_hold flag it is derived from "
-            "(shards written by eval.dagger have both)"
+            "(shards written by eval.dagger have both). Train these with selector_decisions: "
+            "all in the Stage 2 configuration: every sampled decision, as runs 1-5"
         )
 
 

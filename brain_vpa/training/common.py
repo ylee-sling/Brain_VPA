@@ -283,10 +283,11 @@ class Stage2Config:
             ``"milestone"``: the encoded milestone frame (hindsight, Milestones 1-12);
             ``"auto"``: ``pdown`` when the checkpoint carries a ``P_down``, else ``milestone``.
         selector_decisions: the decisions the selector cross-entropy is trained and validated
-            on. ``"all"``: every sampled decision (runs 1-5); ``"active"``: those with an
-            active milestone (``Episode.milestone_active``), so the hold that DAgger gives a
-            decision without one, which the runtime holds itself, is no target (D15, J38).
-            The solver's losses are the same either way.
+            on. ``"active"`` (the default since J42; run 6): those with an active milestone
+            (``Episode.milestone_active``), so the hold that DAgger gives a decision without
+            one, which the runtime holds itself, is no target (D15, J38-J39). ``"all"``: every
+            sampled decision (runs 1-5), also for episodes that carry neither the flag nor
+            ``x_hold``, which ``"active"`` refuses. The solver's losses are the same either way.
     """
 
     embodiment: str = "quadrotor_px4_sitl"
@@ -304,7 +305,7 @@ class Stage2Config:
     ell_max_us: int = 60_000
     scale_batches: int = 8
     goal_source: str = "auto"
-    selector_decisions: str = "all"
+    selector_decisions: str = "active"
 
     def __post_init__(self) -> None:
         if self.goal_source not in ("auto", "pdown", "milestone"):
