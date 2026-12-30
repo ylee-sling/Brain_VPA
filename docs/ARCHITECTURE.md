@@ -191,10 +191,14 @@ of the D-bus.
    calibrated scale; NOVEL after five consecutive decisions above 1).
 2. A pending goal packet is validated and swapped in, or refused with a reason (staleness
    against `kappa_stale`, calibrated on held-out flights).
-3. The milestone gate (Eq. 28) advances the pointer; progress resets the ladder. Its latent
-   term uses `tau`, calibrated on held-out flights on the run-time goal route (Lemma 1); the
-   geometric gate (random weights) and the combined gate add the waypoint precondition, a
-   pose test since Milestone 14 (position and yaw).
+3. The milestone gate (Eq. 28) advances the pointer; progress resets the ladder. A progress
+   event (A5) is a new best distance to the milestone by `delta_p`: the latent distance
+   (`fast.progress: latent`), or the horizontal distance in metres to the milestone's waypoint
+   (`metres`, 5 cm; D13 (c)), which evaluations under the geometric gate use with the stack's
+   `T_det` of 2 s since run 6 (J41, J42); `D_0` and `delta_p` share the units, as Proposition
+   10's bound needs. The gate's latent term uses `tau`, calibrated on held-out flights on the
+   run-time goal route (Lemma 1); the geometric gate (random weights) and the combined gate
+   add the waypoint precondition, a pose test since Milestone 14 (position and yaw).
 4. The selector picks `u_t` under the mask; `P_omega` predicts `z_hat` and its dispersion,
    which the filter of Eq. (5) turns into `sigma_bar` (the statistic `sigma_lo` and
    `sigma_crit` are calibrated on); the solver integrates `K` Euler steps to a chunk (absolute
@@ -222,7 +226,8 @@ snapshot than their own segment. Training follows the same route: shards record 
 decision's snapshot frame, pose and waypoint, `brain-vpa-train-pdown` learns `P_down` on
 (instruction, current latent, later milestone latent) triples, and Stage 2 trains the selector
 on the goal the frozen `P_down` composes from each decision's recorded snapshot
-(`training.data.Episode.route_goals`). The calibration's support scale and the flight
+(`training.data.Episode.route_goals`), on the decisions with an active milestone
+(`selector_decisions: active`, D15: where there is none the runtime holds itself; J39, J42). The calibration's support scale and the flight
 calibration of `tau` use the same goals. `P_down` lives in the model checkpoint next to the
 fast loop's state (not in its `state_dict` or memory budget) and is read by the composer only.
 

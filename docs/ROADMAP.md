@@ -83,6 +83,18 @@ reaches about half of the goal frame's own power (J36); the round-0 selector's e
 follow the goal feature, and every hold label the selector trains on is a decision the runtime
 holds itself (J37). Run 6's design is J38.
 
+M16, run 6 (2026-12-29 and 30; on the L4 two checks without a flight, then the run): Stage 2 can
+train its selector on the decisions with an active milestone only (D15), which removed the
+round-0 selector's early holds offline (J39); the ladder's progress can be counted in metres to
+the milestone's waypoint with the stack's `T_det` of 2 s (D13 (c)), which replayed on run 5's
+recorded flights declares no stall in the expert's and one in 25 of the learner's 30 timeouts
+(C0, J40). Run 6 trained three seeds on run 5's 800 episodes and flew 200 paired test worlds by
+readings registered before it: no collision, contact or timing-invalid flight in 1,400; the
+expert 194 of 200; the learner 464 of 600 at run 5's settings and 509 with D13 (c), better by
+0.075 per world (p = 1.1e-05) and no less safe, with no failure a selector's hold (J41). Both
+are the code's defaults: evaluations under the geometric gate fly D13 (c), and Stage 2 trains
+the selector on active decisions (J42).
+
 ## Next: from pre-training to Stage S1
 
 0. **Run 4: the M13 pilot** (`scripts/pilot.sh` in a new `WORK_DIR`: renderer-2 data from
@@ -105,17 +117,23 @@ holds itself (J37). Run 6's design is J38.
      (`eval-*-geometric-sustain5`).
    - The clocked cortex arm (A1.clocked) can fall behind when a replan takes longer than its
      period; its M8 test flies a world without a blocker.
-1. **Run 6** (Milestone 16; designed in Milestone 15, `docs/DECISIONS.md` J38, read with
-   J22-J37). One round on run 5's 800 training episodes with three seeds, each with Stage 1,
-   `P_down`, Stage 2 and its calibration; 200 paired test worlds (run 5's 50 and 150 new); the
-   expert once; the learner per seed with run 5's settings and with progress measured in metres
-   under the geometric gate at the stack's `T_det` of 2 s (D13); readings registered before the
-   run; about 13 h 16 min on the L4. Before it, D15's check: run 5's round-0 Stage 2 retrained
-   with the selector's loss on decisions with an active milestone only, read with E2's study
-   (`eval/hold_study.py`); run 6's Stage 2 takes the option if its rule holds. Not in run 6: a
-   retrieval arm (J36; back as A10 once an attitude remedy is measured) and a Stage 1 change
-   (levelling the frames or attitude augmentation, Eq. (30)'s targets from (M3)'s estimates),
-   which wait for a Stage 1 study.
+1. **The flights that stall** (after run 6: `docs/DECISIONS.md` J41 and J42; the follow-up
+   there is exploratory). With D13 (c) the learner flies 84.8 % of 200 test worlds over three
+   seeds and the expert 97.0 %. The learner's flights that declare no stall succeed like the
+   expert's (96.1 %); those that declare one, a quarter of them, succeed in half, and they are
+   73 of its 91 failures. The stalls come on the goal's milestone, about 1.35 m from its
+   waypoint, about when a successful flight ends; 38 of the 91 failures end in an L3 replan with
+   the subcortex holding. To measure before the next run is designed, from J27's record and the
+   recorded flights: what stops the approach there (the solver's command, the speed cap, the
+   selector's primitive), and what the L3 waits wait for. Open with it:
+   - collection and the wake calibration under D13 (c), which J42 left at the collection's
+     settings because run 6 did not fly them otherwise;
+   - a second DAgger round on the new defaults (round 1 never beat round 0, J26), and whether
+     D15 raises success, which run 6 had no arm to show (on the mock plant at test scale a tiny
+     policy flew 17 of 25 with it and 21 without, J42);
+   - as before run 6: a retrieval arm (J36; back as A10 once an attitude remedy is measured)
+     and a Stage 1 change (levelling the frames or attitude augmentation, Eq. (30)'s targets
+     from (M3)'s estimates), which wait for a Stage 1 study.
 2. **Data.** Collect expert and on-policy episodes with `brain-vpa-collect` (M8): iteration 0
    with the expert driving, then DAgger iterations with trained checkpoints; on PX4 SITL in
    Gazebo with `--plant px4_gazebo` (or `brain-vpa-sitl --record` on a running world).
