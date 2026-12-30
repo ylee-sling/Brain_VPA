@@ -143,6 +143,12 @@ class EscalationLadder:
     def config(self) -> LadderConfig:
         return self._cfg
 
+    @property
+    def t_progress_us(self) -> int:
+        """Time of the last progress event, or of the ladder's start before one [us]: the
+        instant ``T_det`` and with it ``T_esc`` are counted from (Proposition 10)."""
+        return self._t_progress
+
     def _terminal(self) -> bool:
         return int(self.level) == int(Level.L4)
 

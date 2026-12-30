@@ -44,6 +44,7 @@ from ..contracts.buses import (
     LatestValue,
     SpscRing,
 )
+from ..contracts.cortical import CortexSnapshot, SnapshotWindow, TaskSpec
 from ..contracts.packets import InterruptPacket
 from ..contracts.rules import CorticalTrace, EncodedPlan, PlanRequest
 from ..contracts.world import GovernorSettings, Pose
@@ -71,7 +72,9 @@ class CortexStats:
     fixed goal packet); ``unsolicited`` counts clocked re-plans that answered no interrupt.
     ``composed`` counts the milestones composed into goal packets and ``retrieved`` those of
     them whose projected goal fell outside the latent support and was replaced by retrieval
-    (G1): their ratio is the retrieval fallback rate.
+    (G1): their ratio is the retrieval fallback rate. ``unpaired`` counts the requests for an
+    interrupt whose context the snapshot window did not hold (Milestone 17): such a request
+    carries no snapshot.
     """
 
     requests: int = 0
@@ -85,6 +88,7 @@ class CortexStats:
     retrieved: int = 0
     ignored: int = 0
     unsolicited: int = 0
+    unpaired: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,6 +164,23 @@ class CortexService:
         pose: latest pose (read only).
         snapshot: latest latent published by the fast loop, for the initial plan.
         traces: ring towards the hippocampus for cortical traces.
+        snapshots: the fast loop's snapshot window (the cortical contract, Milestone 17). With
+            it a request carries the snapshot it is made from (one read of one mailbox, so its
+            latent, pose, state and frame belong to one decision) and the snapshots of the
+            interrupt's keyframes. ``None``: requests as before Milestone 17.
+        task: the task beside its instruction; passed on in every request.
+        frames: pass the snapshots' frames on. Off, a request carries its snapshots without
+            their ``views``, which is what a planner that reads no images needs and keeps the
+            frames out of the pipe to a worker process.
+        require_snapshot: a request that answers no interrupt waits for the window's first
+            snapshot (for a planner that plans from the snapshot; implied by ``frames``). Off,
+            such a request is made from the latent mailbox until the window holds a snapshot,
+            as before Milestone 17: the fast loop publishes its latent at the start of a
+            decision and its window at the end.
+
+    The request's own fields are those of Milestone 16 either way: ``pose`` stays the newest
+    pose when the request is built, which is what the goal composer and the mock planner read.
+    Where the snapshot was taken is ``request.snapshot.pose``.
     """
 
     def __init__(
@@ -172,7 +193,15 @@ class CortexService:
         pose: LatestValue[Pose | None],
         snapshot: Snapshot,
         traces: SpscRing[CorticalTrace] | None = None,
+        snapshots: LatestValue[SnapshotWindow] | None = None,
+        task: TaskSpec | None = None,
+        frames: bool = False,
+        require_snapshot: bool = False,
     ) -> None:
+        if task is not None and task.instruction != instruction:
+            raise ValueError("the task's instruction differs from the service's instruction")
+        if (frames or require_snapshot) and snapshots is None:
+            raise ValueError("frames and require_snapshot need the snapshot window")
         self._composer = composer
         self._dbus = dbus
         self._inbox = inbox
@@ -180,10 +209,18 @@ class CortexService:
         self._pose = pose
         self._snapshot = snapshot
         self._traces = traces
+        self._snapshots = snapshots
+        self._task = task
+        self._frames = frames
+        self._require_snapshot = require_snapshot or frames
         self._k = 0
         self._epoch = 0
         self.stats = CortexStats()
         self.feedback: deque[GoalFeedback] = deque(maxlen=64)
+
+    def _shown(self, snapshot: CortexSnapshot) -> CortexSnapshot:
+        """``snapshot`` as a planner receives it: with its frame only if frames are passed on."""
+        return snapshot if self._frames else snapshot.without_views()
 
     def keep_alive(self, now_us: int) -> None:
         self._dbus.keep_alive(now_us)
@@ -208,11 +245,23 @@ class CortexService:
     def snapshot_request(self, epoch: int | None = None) -> PlanRequest | None:
         """Request that answers no interrupt: plan from the latest published latent, with
         ``ack`` = ``epoch`` (default: the newest epoch received, which epoch fencing accepts
-        while no newer interrupt is outstanding). ``None`` until a latent is published."""
-        snap = self._snapshot.read()
-        if snap is None:
+        while no newer interrupt is outstanding). ``None`` until a latent is published.
+
+        With a snapshot window the request is made from its newest snapshot: capture time,
+        latent and snapshot come from one read. Before the window holds one, the request is
+        made from the latent mailbox, without a snapshot, or waits (``require_snapshot``).
+        """
+        shown: CortexSnapshot | None = None
+        newest = None if self._snapshots is None else self._snapshots.read().newest
+        if newest is not None:
+            t_cap_us, z, shown = newest.t_cap_us, newest.z, self._shown(newest)
+        elif self._require_snapshot:
             return None
-        t_cap_us, z = snap
+        else:
+            snap = self._snapshot.read()
+            if snap is None:
+                return None
+            t_cap_us, z = snap
         self.stats.requests += 1
         return PlanRequest(
             instruction=self.instruction,
@@ -220,6 +269,8 @@ class CortexService:
             t_us=t_cap_us,
             z_snap=z,
             pose=self._pose.read(),
+            snapshot=shown,
+            task=self._task,
         )
 
     def pending_interrupt(self) -> InterruptPacket | None:
@@ -240,8 +291,19 @@ class CortexService:
         return len(pending)
 
     def request_for(self, interrupt: InterruptPacket) -> PlanRequest:
-        """Request that answers ``interrupt`` (``ack = j``)."""
+        """Request that answers ``interrupt`` (``ack = j``).
+
+        With a snapshot window it carries the context of the decision that raised the
+        interrupt: that decision's snapshot, the snapshots of the interrupt's keyframes and why
+        it was requested. A context the window no longer holds, or one that does not match the
+        interrupt, is counted (``stats.unpaired``) and the request carries no snapshot.
+        """
         self.stats.requests += 1
+        context = None
+        if self._snapshots is not None:
+            context = self._snapshots.read().context_for(interrupt)
+            if context is None:
+                self.stats.unpaired += 1
         return PlanRequest(
             instruction=self.instruction,
             epoch=interrupt.j,
@@ -249,6 +311,12 @@ class CortexService:
             z_snap=interrupt.z,
             interrupt=interrupt,
             pose=self._pose.read(),
+            snapshot=None if context is None else self._shown(context.snapshot),
+            keyframes=()
+            if context is None
+            else tuple(self._shown(frame) for frame in context.keyframes),
+            task=self._task,
+            origin="" if context is None else context.origin,
         )
 
     def next_request(self) -> PlanRequest | None:
