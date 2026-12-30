@@ -38,3 +38,6 @@ ell_max_us: 60000           # the stack's chunk.ell_max_us (J25): T_tail from kn
 scale_batches: 8            # batches used to estimate the K2 innovation scale
 goal_source: auto           # selector goal: pdown (the run-time P_down goal; M13), milestone
                             # (hindsight frame), auto (pdown when --stage1 carries a P_down)
+selector_decisions: active  # selector targets: active (the decisions with an active milestone;
+                            # D15, docs/DECISIONS.md J39 and J42) or all (every sampled
+                            # decision, runs 1-5; for shards without milestone_active or x_hold)

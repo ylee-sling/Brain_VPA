@@ -51,8 +51,24 @@ or a flight hold rate there below ``MIN_RATE``. Hold rates are also tabled by di
 expert labels' hold rate and the share of the flight's holds each variant releases: a swap can
 move holds from one decision to another and keep the rate, which the rule reads as no change.
 
-``python -m brain_vpa.eval.hold_study --out DIR --run5 RUN5 [--stages ...]`` runs ``goals
-decide summary`` in order (each resumes: finished units are kept) and prints the summary.
+**D15's reading** (Milestone 16, J38, approved 2026-12-29). ``--checkpoint NAME=PATH`` adds a
+Stage 2 beside run 5's rounds (``--rounds``), such as run 5's round 0 retrained with
+``selector_decisions: active``, and ``--compare BASE:CAND`` reads D15 on the same decisions:
+every Stage 2 of run 6 takes the option if, on the learner set in the rule's band, ``CAND``'s
+hold rate as in flight is at most ``D15_HOLD_SHARE`` of ``BASE``'s, and its agreement with the
+expert's labels on the held-out set's counted decisions (:func:`label_agreement`, as in flight)
+is lower by at most ``D15_AGREEMENT_DROP``; otherwise run 6's Stage 2 is run 5's. The
+reproduction guard above applies to run 5's round 0, and ``CAND`` must have been trained with
+the option (its checkpoint's record). E2's own reading needs both of run 5's rounds.
+
+The ``audit`` stage (with ``--training-data``, the candidate's training shards) checks D15's flag
+where it was derived from ``x_hold`` (:func:`flag_audit`): the runtime holds at every decision
+without an active milestone and otherwise only at an L3 wait, so the derived decisions held at L3
+bound the ones it can have got wrong (an L3 wait whose expert label is the hold).
+
+``python -m brain_vpa.eval.hold_study --out DIR --run5 RUN5 [--stages ...]`` runs ``audit goals
+decide summary`` in order (each resumes: finished units are kept; a directory refuses other
+models than its first start's) and prints the summary.
 """
 
 from __future__ import annotations
@@ -60,6 +76,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
 import traceback
@@ -72,15 +89,19 @@ import numpy.typing as npt
 import torch
 
 from ..association.projectors import on_the_bus
+from ..basal_ganglia.escalation import Level
 from ..contracts.packets import InterfaceSpec
 from ..embodiments.rendering import GAZEBO_RENDERER
-from ..models import SubcorticalModels
+from ..models import ModelConfig, SubcorticalModels
 from ..runtime.placement import InferencePlacement
-from ..training.common import resolve_goal_features
+from ..training.common import resolve_goal_features, resolve_spec
+from ..training.data import HOLD_LABEL, derive_milestone_active
 from . import camera_study as cs
 from .expert import PRIMITIVE_NAMES
 
 __all__ = [
+    "D15_AGREEMENT_DROP",
+    "D15_HOLD_SHARE",
     "DRIVES",
     "HOLD",
     "MIN_DECISIONS",
@@ -92,10 +113,14 @@ __all__ = [
     "STAGES",
     "VARIANTS",
     "band_index",
+    "d15_verdict",
+    "flag_audit",
     "hold_rates",
     "hold_verdict",
     "kept_decisions",
+    "label_agreement",
     "main",
+    "model_names",
     "packet_keys",
     "swap_partners",
     "variant_choices",
@@ -106,7 +131,7 @@ F64 = npt.NDArray[np.float64]
 I64 = npt.NDArray[np.int64]
 B = npt.NDArray[np.bool_]
 
-STAGES = ("goals", "decide", "summary")
+STAGES = ("audit", "goals", "decide", "summary")
 ROUNDS = ("it0", "it1")
 SETS = ("learner", "held-out")
 VARIANTS = ("flight", "swapped", "frozen")
@@ -124,6 +149,23 @@ DRIVES = 0.5
 MIN_DECISIONS = 100
 MIN_RATE = 0.05
 REPRODUCE = 0.9
+#: D15's bars (J38): the candidate's hold rate in the rule's band at most this share of the
+#: base's, and its held-out agreement with the expert's labels lower by at most this much.
+D15_HOLD_SHARE = 0.5
+D15_AGREEMENT_DROP = 0.01
+#: The embodiment of run 5's flights.
+EMBODIMENT = "quadrotor_px4_sitl"
+#: The counts of :func:`flag_audit`, in its order.
+AUDIT_KEYS = (
+    "decisions",
+    "hold_labels",
+    "derived_inactive",
+    "derived_inactive_at_l3",
+    "unheld_hold_labels",
+    "recorded_differs",
+)
+#: A model's name: a key prefix of the study's files.
+NAME = re.compile(r"[A-Za-z0-9_-]+")
 #: The seed word of the swap (after ``--seed``).
 SWAP_STREAM = 30
 #: ``S_t``'s velocity slots [m/s] (I1).
@@ -329,6 +371,128 @@ def hold_verdict(rule: Mapping[str, Mapping[str, Any] | None], reproduction: flo
     return "; ".join(readings) + f" ({text})"
 
 
+def label_agreement(u: I64, label: I64) -> dict[str, Any]:
+    """The share of decisions whose choice as in flight (``u`` ``(K, 3)``, variant 0) is the
+    expert's label ``label`` ``(K,)``, and their number (the share is None without one)."""
+    choice = np.asarray(u, dtype=np.int64).reshape(-1, len(VARIANTS))[:, 0]
+    labels = np.asarray(label, dtype=np.int64).reshape(-1)
+    n = int(labels.shape[0])
+    return {"n": n, "share": float(np.mean(choice == labels)) if n else None}
+
+
+def d15_verdict(
+    base: str,
+    cand: str,
+    rule: Mapping[str, Mapping[str, Any] | None],
+    agreement: Mapping[str, Mapping[str, Any] | None],
+    reproduction: float | None,
+    trained_on: str | None,
+) -> str:
+    """D15's rule (J38; module docstring): ``rule[name]`` holds ``n`` and the hold rate
+    ``flight`` on the learner set's rule band, ``agreement[name]`` the held-out set's
+    :func:`label_agreement`, for ``base`` and ``cand``; ``reproduction`` is the round-0
+    guard's share and ``trained_on`` the candidate's ``selector_decisions`` record."""
+    if reproduction is None:
+        return "undecided: no learner decision to reproduce the flight's choices on"
+    if reproduction < REPRODUCE:
+        return (
+            f"no verdict: offline the round-0 selector repeats only {reproduction:.3f} of its "
+            f"choices in flight (needs {REPRODUCE:g})"
+        )
+    if trained_on != "active":
+        return (
+            f"no verdict: {cand}'s selector was trained on {trained_on!r} decisions, not "
+            "selector_decisions 'active'"
+        )
+    rates: dict[str, float] = {}
+    for name in (base, cand):
+        rec = rule.get(name)
+        if rec is None or rec.get("flight") is None:
+            return f"undecided: no learner decision in the rule's band for {name}"
+        rates[name] = float(rec["flight"])
+    shares: dict[str, float] = {}
+    for name in (base, cand):
+        rec = agreement.get(name)
+        if rec is None or rec.get("share") is None:
+            return f"undecided: no held-out decision to compare {name}'s choices with the labels"
+        shares[name] = float(rec["share"])
+    bar = D15_HOLD_SHARE * rates[base]
+    holds = rates[cand] <= bar + 1e-12
+    drop = shares[base] - shares[cand]
+    agrees = drop <= D15_AGREEMENT_DROP + 1e-12
+    text = (
+        f"hold rate {RULE_BAND_M[0]:g}-{RULE_BAND_M[1]:g} m {rates[cand]:.3f} against "
+        f"{rates[base]:.3f} (bar {bar:.3f}); held-out agreement {shares[cand]:.3f} against "
+        f"{shares[base]:.3f} (drop {drop:+.3f}, bar {D15_AGREEMENT_DROP:g})"
+    )
+    if holds and agrees:
+        return f"adopt: every Stage 2 of run 6 takes selector_decisions 'active' ({text})"
+    failed = [
+        reason
+        for reason, ok in (
+            (f"the hold rate is above {D15_HOLD_SHARE:g} of {base}'s", holds),
+            ("the agreement drops by more than the bar", agrees),
+        )
+        if not ok
+    ]
+    return f"keep run 5's Stage 2 ({'; '.join(failed)}; {text})"
+
+
+def flag_audit(arrays: Mapping[str, npt.NDArray[Any]], reach: int) -> dict[str, dict[str, int]]:
+    """D15's flag on one training episode, over all its decisions and over the sampled ones
+    (``t < T - reach``): the hold labels; those the runtime held, the decisions derived to have
+    no active milestone (:func:`~brain_vpa.training.data.derive_milestone_active`); those of
+    them held at L3 (``x_level``), the only ones the derivation can have got wrong; the hold
+    labels the runtime did not hold (targets under both settings); and, where the shard records
+    ``milestone_active``, the decisions where the record and the derivation differ. Empty
+    without ``x_hold``."""
+    if "x_hold" not in arrays:
+        return {}
+    u = np.asarray(arrays["u"], dtype=np.int64).reshape(-1)
+    held = np.asarray(arrays["x_hold"], dtype=np.bool_).reshape(-1)
+    inactive = ~derive_milestone_active(u, held)
+    level = np.asarray(arrays.get("x_level", np.zeros(u.shape[0])), dtype=np.int64).reshape(-1)
+    hold = u == HOLD_LABEL
+    recorded = arrays.get("milestone_active")
+    differs = (
+        np.zeros(u.shape[0], dtype=np.bool_)
+        if recorded is None
+        else np.asarray(recorded, dtype=np.bool_).reshape(-1) == inactive
+    )
+    columns = (hold, inactive, inactive & (level == int(Level.L3)), hold & ~held, differs)
+    out: dict[str, dict[str, int]] = {}
+    for scope, end in (("all", u.shape[0]), ("sampled", max(u.shape[0] - reach, 0))):
+        out[scope] = {
+            "decisions": int(end),
+            **{
+                key: int(np.count_nonzero(column[:end]))
+                for key, column in zip(AUDIT_KEYS[1:], columns, strict=True)
+            },
+        }
+    return out
+
+
+def model_names(rounds: Sequence[str], checkpoints: Sequence[str]) -> dict[str, Path | None]:
+    """The study's models in order: run 5's ``rounds`` (``None``: ``runs/<round>/stage2``),
+    then each ``NAME=PATH`` of ``checkpoints``; names are distinct key prefixes."""
+    out: dict[str, Path | None] = {}
+    entries: list[tuple[str, Path | None]] = [(r, None) for r in rounds]
+    for item in checkpoints:
+        given, sep, text = item.partition("=")
+        if not sep or not text:
+            raise ValueError(f"--checkpoint {item!r}: expected NAME=PATH")
+        entries.append((given, Path(text).expanduser()))
+    for name, where in entries:
+        if NAME.fullmatch(name) is None:
+            raise ValueError(f"model name {name!r}: use letters, digits, '_' and '-'")
+        if name in out:
+            raise ValueError(f"model name {name!r} given twice")
+        out[name] = where
+    if not out:
+        raise ValueError("no model: give --rounds or --checkpoint")
+    return out
+
+
 # -- the study --------------------------------------------------------------------------------
 def _write_json(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -372,8 +536,47 @@ class Study:
         self.out: Path = args.out
         self.out.mkdir(parents=True, exist_ok=True)
         self.placement = InferencePlacement(device=args.device, precision="fp32")
-        self.features = resolve_goal_features("quadrotor_px4_sitl")
+        self.features = resolve_goal_features(EMBODIMENT)
+        self.checkpoints: dict[str, Path] = {
+            name: (
+                _checkpoint(args.run5 / "runs" / name / "stage2")
+                if given is None
+                else _checkpoint(given)
+                if given.is_dir()
+                else given
+            )
+            for name, given in args.models.items()
+        }
+        #: The models' names, in order.
+        self.names: tuple[str, ...] = tuple(self.checkpoints)
+        #: Each model's ``selector_decisions`` record (set when the models load).
+        self.trained_on: dict[str, str | None] = {}
         self._models: dict[str, SubcorticalModels] | None = None
+
+    def check_models(self) -> None:
+        """Record the models (name, checkpoint, size, mtime) at the directory's first start;
+        later starts must name the same, unchanged ones, or the kept units would mix them."""
+        missing = [f"{n} ({p})" for n, p in self.checkpoints.items() if not p.is_file()]
+        if missing:
+            raise SystemExit(f"no Stage 2 checkpoint for {', '.join(missing)}")
+        record = self.out / "models.json"
+        now = {
+            name: {
+                "path": str(path),
+                "size": path.stat().st_size,
+                "mtime_ns": path.stat().st_mtime_ns,
+            }
+            for name, path in self.checkpoints.items()
+        }
+        if record.is_file():
+            before = _read_json(record)
+            if before != now:
+                raise SystemExit(
+                    "the models differ from this directory's first start, or a checkpoint changed "
+                    f"since ({before} against {now}): use another --out"
+                )
+        else:
+            _write_json(record, now)
 
     def say(self, text: str) -> None:
         """Print a line and append it to ``study.log`` at once (a stopped start keeps it)."""
@@ -393,11 +596,11 @@ class Study:
         return paths
 
     def models(self) -> dict[str, SubcorticalModels]:
-        """Run 5's Stage 2 models of both rounds, with their ``P_down`` (left on the CPU)."""
+        """The study's Stage 2 models (run 5's rounds, then ``--checkpoint``s), with their
+        ``P_down`` (left on the CPU)."""
         if self._models is None:
             self._models = {}
-            for name in ROUNDS:
-                checkpoint = _checkpoint(self.args.run5 / "runs" / name / "stage2")
+            for name, checkpoint in self.checkpoints.items():
                 if not checkpoint.is_file():
                     raise SystemExit(f"no Stage 2 checkpoint for {name} at {checkpoint}")
                 models, size = cs.load_encoder(checkpoint, self.placement)
@@ -408,7 +611,11 @@ class Study:
                 if models.goal_projector is None:
                     raise SystemExit(f"{checkpoint} holds no P_down: its selector's goals")
                 self._models[name] = models
-                self.say(f"round {name}: {checkpoint} ({size}, {self.placement.device})")
+                self.trained_on[name] = models.selector_decisions
+                self.say(
+                    f"model {name}: {checkpoint} ({size}, {self.placement.device}; selector "
+                    f"trained on {models.selector_decisions} decisions)"
+                )
         return self._models
 
     def encode(self, models: SubcorticalModels, views: npt.NDArray[Any]) -> F32:
@@ -472,6 +679,49 @@ def selector_of(models: SubcorticalModels) -> Select:
     return select
 
 
+def stage_audit(study: Study) -> None:
+    """:func:`flag_audit` summed over ``--training-data``'s shards (``audit.json``); skipped
+    without it."""
+    source: Path | None = study.args.training_data
+    if source is None:
+        study.say("audit: no --training-data (D15's training shards): skipped")
+        return
+    paths = sorted(source.glob("*.npz"))
+    if not paths:
+        raise SystemExit(f"audit: no shards in {source}")
+    spec = resolve_spec(EMBODIMENT)
+    reach = max(ModelConfig().nu, spec.horizon_knots)
+    totals = {scope: dict.fromkeys(AUDIT_KEYS, 0) for scope in ("all", "sampled")}
+    without = 0
+    for path in paths:
+        with np.load(path) as z:
+            names = ("u", "x_hold", "x_level", "milestone_active")
+            counts = flag_audit({k: z[k] for k in names if k in z.files}, reach)
+        if not counts:
+            without += 1
+            continue
+        for scope, record in counts.items():
+            for key, value in record.items():
+                totals[scope][key] += value
+    audit = {"source": str(source), "episodes": len(paths), "without_x_hold": without, **totals}
+    _write_json(study.out / "audit.json", audit)
+    study.say(render_audit(audit))
+
+
+def render_audit(audit: Mapping[str, Any]) -> str:
+    """One paragraph on :func:`stage_audit`'s counts."""
+    s = audit["sampled"]
+    return (
+        f"  D15's flag on the training shards ({audit['episodes']} episodes, "
+        f"{audit['without_x_hold']} without x_hold): of {s['decisions']} sampled decisions, "
+        f"{s['hold_labels']} carry the hold label and {s['derived_inactive']} are derived to have "
+        f"no active milestone (held by the runtime); {s['derived_inactive_at_l3']} of those were "
+        f"held at L3 (the most the derivation can have got wrong), {s['unheld_hold_labels']} hold "
+        f"labels were not held (targets either way), {s['recorded_differs']} differ from a "
+        "recorded flag"
+    )
+
+
 def stage_goals(study: Study) -> None:
     """Per set and episode, the counted decisions, their goal packets and each packet's goal
     latent for both rounds (``goals/<set>/<episode>.npz``)."""
@@ -517,14 +767,15 @@ def _goal_table(study: Study, name: str) -> tuple[list[Path], dict[str, F32], I6
         raise SystemExit(
             f"decide: the goals stage has not finished {name} ({len(missing)} episodes left)"
         )
-    goals: dict[str, list[F32]] = {r: [] for r in ROUNDS}
+    goals: dict[str, list[F32]] = {r: [] for r in study.names}
     first = np.zeros(len(paths) + 1, dtype=np.int64)
     for i, path in enumerate(paths):
         with np.load(study.out / "goals" / name / f"{path.stem}.npz") as z:
-            for r in ROUNDS:
+            for r in study.names:
                 goals[r].append(np.asarray(z[f"{r}/goal"], dtype=np.float32))
             first[i + 1] = first[i] + int(z["snap"].shape[0])
-    d = 0 if not goals[ROUNDS[0]] else goals[ROUNDS[0]][0].shape[-1]
+    lead = study.names[0]
+    d = 0 if not goals[lead] else goals[lead][0].shape[-1]
     table = {
         r: np.concatenate(parts) if parts else np.zeros((0, d), np.float32)
         for r, parts in goals.items()
@@ -607,8 +858,15 @@ def stage_decide(study: Study) -> None:
 
 
 def summarize(study: Study) -> dict[str, Any]:
-    """The tables, the reproduction check and D13's reading (module docstring)."""
-    out: dict[str, Any] = {"sets": {}, "tables": {r: {} for r in ROUNDS}}
+    """The tables, the label agreement, the reproduction check, D13's reading (with both of
+    run 5's rounds) and D15's (with ``--compare``; module docstring)."""
+    names = study.names
+    out: dict[str, Any] = {
+        "models": {n: {"checkpoint": str(study.checkpoints[n])} for n in names},
+        "sets": {},
+        "tables": {r: {} for r in names},
+        "agreement": {r: {} for r in names},
+    }
     rows: dict[str, dict[str, npt.NDArray[Any]]] = {}
     for name in SETS:
         files = [
@@ -631,7 +889,7 @@ def summarize(study: Study) -> dict[str, Any]:
             "decisions": int(merged["rows"].shape[0]),
             "swap": bool(all(bool(p["swapped"]) for p in parts)),
         }
-        for r in ROUNDS:
+        for r in names:
             out["tables"][r][name] = hold_tables(
                 {
                     "offset_m": merged["offset_m"],
@@ -641,9 +899,16 @@ def summarize(study: Study) -> dict[str, Any]:
                     "p_hold": merged[f"{r}/p_hold"],
                 }
             )
+            out["agreement"][r][name] = label_agreement(merged[f"{r}/u"], merged["label"])
+    audit_path = study.out / "audit.json"
+    if audit_path.is_file():
+        out["audit"] = _read_json(audit_path)
+    study.models()  # the checkpoints' records
+    for n in names:
+        out["models"][n]["selector_decisions"] = study.trained_on.get(n)
     reproduction = None
     learner = rows.get("learner")
-    if learner is not None:
+    if learner is not None and ROUNDS[0] in names:
         flown = learner["x_u_learner"] >= 0
         if bool(flown.any()):
             same = learner[f"{ROUNDS[0]}/u"][flown, 0] == learner["x_u_learner"][flown]
@@ -656,9 +921,24 @@ def summarize(study: Study) -> dict[str, Any]:
             }
     rule = {
         r: out["tables"][r]["learner"]["rule"] if "learner" in out["tables"][r] else None
-        for r in ROUNDS
+        for r in names
     }
-    out["verdict"] = hold_verdict(rule, reproduction)
+    both = all(r in names for r in ROUNDS)
+    out["verdict"] = hold_verdict(rule, reproduction) if both else None
+    compare = study.args.compare
+    if compare is not None:
+        base, cand = compare
+        held_out = {r: out["agreement"][r].get("held-out") for r in names}
+        base_rule = rule.get(base)
+        flight = None if base_rule is None else base_rule.get("flight")
+        out["d15"] = {
+            "base": base,
+            "candidate": cand,
+            "bar_hold": None if flight is None else D15_HOLD_SHARE * float(flight),
+            "verdict": d15_verdict(
+                base, cand, rule, held_out, reproduction, study.trained_on.get(cand)
+            ),
+        }
     return out
 
 
@@ -677,6 +957,12 @@ def _rate_line(rec: Mapping[str, Any]) -> str:
 
 def render_summary(summary: Mapping[str, Any]) -> str:
     lines = ["M15 E2: why the selector holds early (run 5's Stage 2 selectors, offline)"]
+    names = list(summary["tables"])
+    for n, rec in summary.get("models", {}).items():
+        lines.append(
+            f"  model {n}: {rec['checkpoint']} (selector trained on "
+            f"{rec.get('selector_decisions')} decisions)"
+        )
     sets = summary["sets"]
     lines.append(
         "  sets: learner = the round-1 collection where the round-0 learner drove "
@@ -692,13 +978,13 @@ def render_summary(summary: Mapping[str, Any]) -> str:
             f"flight at {rep['share']:.3f} of the learner set's {rep['decisions']} decisions "
             f"(holds: {rep['flight_holds']:.3f} in flight, {rep['offline_holds']:.3f} offline)"
         )
-    for r in ROUNDS:
+    for r in names:
         for name in SETS:
             table = summary["tables"][r].get(name)
             if table is None:
                 continue
             lines.append(
-                f"  round {r}, {name} set: hold rate by distance to the waypoint as in flight, "
+                f"  model {r}, {name} set: hold rate by distance to the waypoint as in flight, "
                 "with the goal latent swapped and with the goal feature frozen (and the share of "
                 "the flight's holds each releases); the expert labels' hold rate"
             )
@@ -708,7 +994,24 @@ def render_summary(summary: Mapping[str, Any]) -> str:
             lines.append(f"    by speed, {table['rule']['band']} from the waypoint:")
             for rec in table["speed_in_rule"]:
                 lines.append(_rate_line(rec))
-    lines.append(f"  READING E2 (D13): {summary['verdict']}")
+            agree = summary.get("agreement", {}).get(r, {}).get(name)
+            if agree is not None:
+                lines.append(
+                    f"    agreement with the expert's labels as in flight: "
+                    f"{_f(agree['share'])} of {agree['n']} counted decisions"
+                )
+    audit = summary.get("audit")
+    if audit is not None:
+        lines.append(render_audit(audit))
+    verdict = summary.get("verdict")
+    lines.append(
+        f"  READING E2 (D13): {verdict}"
+        if verdict is not None
+        else f"  READING E2 (D13): not read here (needs run 5's rounds {', '.join(ROUNDS)})"
+    )
+    d15 = summary.get("d15")
+    if d15 is not None:
+        lines.append(f"  READING D15 ({d15['candidate']} against {d15['base']}): {d15['verdict']}")
     return "\n".join(lines)
 
 
@@ -722,6 +1025,7 @@ def stage_summary(study: Study) -> None:
 
 
 STAGE_FUNCTIONS: dict[str, Callable[[Study], None]] = {
+    "audit": stage_audit,
     "goals": stage_goals,
     "decide": stage_decide,
     "summary": stage_summary,
@@ -743,6 +1047,28 @@ def _parser() -> argparse.ArgumentParser:
         "--max-episodes", type=int, default=0, help="at most this many episodes per set (0: all)"
     )
     parser.add_argument("--seed", type=int, default=0, help="the swap's seed")
+    parser.add_argument(
+        "--rounds",
+        default=",".join(ROUNDS),
+        help=f"run 5's rounds to read, comma-separated (default: {','.join(ROUNDS)}; '' none)",
+    )
+    parser.add_argument(
+        "--checkpoint",
+        action="append",
+        default=[],
+        metavar="NAME=PATH",
+        help="another Stage 2 checkpoint (a file, or a run directory: best.pt, else models.pt)",
+    )
+    parser.add_argument(
+        "--training-data",
+        type=Path,
+        help="the candidate's training shards, for the audit stage (D15's flag)",
+    )
+    parser.add_argument(
+        "--compare",
+        metavar="BASE:CAND",
+        help="read D15 for model CAND against model BASE (module docstring)",
+    )
     return parser
 
 
@@ -754,10 +1080,26 @@ def main(argv: Sequence[str] | None = None) -> int:
         raise SystemExit(f"unknown stages {unknown} (of {STAGES})")
     args.out = args.out.expanduser()
     args.run5 = args.run5.expanduser()
+    if args.training_data is not None:
+        args.training_data = args.training_data.expanduser()
+    rounds = [r.strip() for r in args.rounds.split(",") if r.strip()]
+    try:
+        args.models = model_names(rounds, args.checkpoint)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
+    if args.compare is not None:
+        base, sep, cand = args.compare.partition(":")
+        if not sep or base not in args.models or cand not in args.models or base == cand:
+            raise SystemExit(
+                f"--compare {args.compare!r}: expected BASE:CAND, two of {list(args.models)}"
+            )
+        args.compare = (base, cand)
     torch.set_num_threads(args.threads)
     study = Study(args)
     status = 0
     try:
+        if any(s != "audit" for s in stages):  # the audit reads no model
+            study.check_models()
         for stage in STAGES:
             if stage not in stages:
                 continue

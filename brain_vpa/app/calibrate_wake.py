@@ -15,7 +15,10 @@ Eq. (27) by ``--alpha`` (see :mod:`brain_vpa.eval.wake`)::
 The expert drives and the geometric milestone gate is used unless ``--policy learner`` or
 ``--gate`` / ``--no-bootstrap`` is given. Pass the same ``--settle-us``,
 ``--uncertainty-sustain``, ``--renderer``, ``--goal`` and ``--goal-support`` as the
-evaluations that will use the calibration.
+evaluations that will use the calibration. Under the geometric gate its flights keep the
+collection's ladder settings (latent progress and a ``T_det`` of 60 s), as the calibrations of
+runs 1-6 flew, while an evaluation there flies D13 (c) (J42); ``--progress`` and ``--t-det-us``
+change them.
 
 The same flights calibrate ``tau`` of the milestone gate (``fast.gate_threshold``, Lemma 1:
 latent distances of the decisions farther than ``--tolerance-m`` from their milestone's
@@ -52,6 +55,7 @@ from ..eval.wake import (
 from .gazebo_plant import add_plant_arguments
 from .run_eval import (
     add_goal_arguments,
+    add_ladder_arguments,
     add_parallel_arguments,
     add_renderer_argument,
     add_uncertainty_sustain_argument,
@@ -139,6 +143,7 @@ def _parser() -> argparse.ArgumentParser:
         "default, 0 turns it off)",
     )
     add_uncertainty_sustain_argument(parser)
+    add_ladder_arguments(parser)
     add_renderer_argument(parser)
     add_goal_arguments(parser)
     add_plant_arguments(parser, plants=("mock", "px4_gazebo"))
@@ -147,7 +152,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--tiny", action="store_true", help="tiny random models (smoke runs)")
     parser.add_argument("--allow-untrained", action="store_true", help="plumbing runs only")
     add_parallel_arguments(parser)
-    # Without --gate or --bootstrap: the geometric gate, as the expert and geometric evaluations.
+    # Without --gate or --bootstrap: the geometric gate, as the expert and geometric evaluations;
+    # its ladder settings stay the collection's (no ``evaluation_ladder``: J42).
     parser.set_defaults(default_gate="geometric")
     return parser
 

@@ -689,6 +689,8 @@ def test_training_losses_stay_on_the_device_under_fake_tensors(
             views_pair=zeros(*frames, dtype=torch.uint8),  # Eq. (30) partners (M13)
             task_state_pair=zeros(size, 3),
             pair_near=zeros(size, dtype=torch.bool),
+            # Stage 2's default counts the selector's loss on these (D15, J42).
+            milestone_active=fake(mode, torch.ones(size, dtype=torch.bool)),
         )
 
     cpu = torch.device("cpu")

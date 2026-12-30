@@ -43,6 +43,7 @@ __all__ = [
     "LEGACY_CHUNK_TAIL_US",
     "LEGACY_ROUTING",
     "ROUTING_KEYS",
+    "SELECTOR_DECISIONS",
     "TINY_MODEL",
     "ActOutput",
     "ChunkTail",
@@ -51,6 +52,7 @@ __all__ = [
     "checkpoint_chunk_tail",
     "checkpoint_renderer",
     "checkpoint_routing",
+    "checkpoint_selector_decisions",
     "count_parameters",
     "require_chunk_tail",
 ]
@@ -149,6 +151,27 @@ def checkpoint_renderer(payload: Mapping[str, Any]) -> int | None:
     if int(value) not in RECORDED_RENDERERS:
         raise ValueError(f"unknown renderer {value!r} in the checkpoint")
     return int(value)
+
+
+#: The decisions a selector can be trained on (``Stage2Config.selector_decisions``, D15).
+SELECTOR_DECISIONS: tuple[str, ...] = ("all", "active")
+
+
+def checkpoint_selector_decisions(payload: Mapping[str, Any]) -> str | None:
+    """The decisions a checkpoint's selector was trained on (Milestone 16, D15).
+
+    ``"all"``: every sampled decision; ``"active"``: those with an active milestone. ``None``
+    means the selector was not trained by Stage 2 (Stage 1, ``P_down``, untrained weights). A
+    checkpoint without a record predates it and was trained on ``"all"`` (runs 1-5).
+    """
+    if "selector_decisions" not in payload:
+        return "all"
+    value = payload["selector_decisions"]
+    if value is None:
+        return None
+    if value not in SELECTOR_DECISIONS:
+        raise ValueError(f"unknown selector_decisions {value!r} in the checkpoint")
+    return str(value)
 
 
 def checkpoint_routing(payload: Mapping[str, Any]) -> dict[str, bool]:
@@ -321,6 +344,9 @@ class SubcorticalModels(nn.Module):
         #: The ``L_swap`` tail the solver was trained with (``None``: not trained by Stage 2);
         #: set by Stage 2 and by :meth:`load_checkpoint` (Milestone 15, D9).
         self.chunk_tail: ChunkTail | None = None
+        #: The decisions the selector was trained on (``None``: not trained by Stage 2); set
+        #: by Stage 2 and by :meth:`load_checkpoint` (Milestone 16, D15).
+        self.selector_decisions: str | None = None
         # P_down (Milestone 13) travels with the models but is no submodule: the stages'
         # optimisers, the state dict and the parameter budget of the fast loop leave it out.
         self._goal: dict[str, GoalProjector] = {}
@@ -508,6 +534,7 @@ class SubcorticalModels(nn.Module):
             "routing": self.routing,
             "renderer": self.renderer,
             "chunk_tail": None if self.chunk_tail is None else self.chunk_tail.record(),
+            "selector_decisions": self.selector_decisions,
         }
         if self.goal_projector is not None:
             payload["p_down"] = goal_projector_payload(self.goal_projector)
@@ -527,7 +554,8 @@ class SubcorticalModels(nn.Module):
         flies the models compares it with its plant's renderer
         (:func:`~brain_vpa.embodiments.rendering.require_renderer`). So is the chunk tail
         (:func:`checkpoint_chunk_tail`), which the stack compares with its own
-        (:func:`require_chunk_tail`).
+        (:func:`require_chunk_tail`), and the selector's decisions
+        (:func:`checkpoint_selector_decisions`).
         """
         if check_routing:
             trained, built = checkpoint_routing(payload), self.routing
@@ -543,5 +571,6 @@ class SubcorticalModels(nn.Module):
         self.load_state_dict(payload["state"])
         self.renderer = checkpoint_renderer(payload)
         self.chunk_tail = checkpoint_chunk_tail(payload, self.spec.knot_spacing_us)
+        self.selector_decisions = checkpoint_selector_decisions(payload)
         p_down = payload.get("p_down")
         self.goal_projector = None if p_down is None else goal_projector_from_payload(p_down)

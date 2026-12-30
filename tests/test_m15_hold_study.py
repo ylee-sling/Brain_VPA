@@ -1,6 +1,7 @@
 # Copyright (C) 2026 SLING AI Inc.
 # SPDX-License-Identifier: GPL-3.0-only
-"""Milestone 15, E2: why the selector holds early (``brain_vpa.eval.hold_study``).
+"""Milestone 15, E2: why the selector holds early (``brain_vpa.eval.hold_study``), and
+Milestone 16's D15 reading on the same study.
 
 Seeded tests with controls: which decisions count and how they group into goal packets; the
 three ways of choosing on stub selectors whose answer is known (one driven by the goal latent,
@@ -8,7 +9,9 @@ one by the goal feature, one by neither); the bands; the reading rule at each of
 boundaries; and the whole study on synthetic shards with tiny models, whose flight choices,
 computed here decision by decision as the fast loop makes them, the study repeats. Control:
 flight choices that the selector did not make are not repeated, and the study gives no
-verdict."""
+verdict. For D15: its rule at each boundary, the models' names, the label agreement, and the
+study with run 5's round 0 beside a candidate that never holds (control: one trained on every
+decision gets no verdict), with the audit of the training shards' flag."""
 
 from __future__ import annotations
 
@@ -379,3 +382,181 @@ def test_e2_on_synthetic_shards_repeats_the_flight_choices(
         control["tables"]["it0"]["learner"]["rule"]["flight"] or 0.0,
         summary["tables"]["it0"]["learner"]["rule"]["flight"] or 0.0,
     )
+
+
+# -- D15 (Milestone 16) -------------------------------------------------------------------------
+def test_the_d15_rule_at_its_boundaries() -> None:
+    """Half of the base's hold rate and an agreement drop of 0.01, both inclusive; the round-0
+    reproduction guard; the candidate's record. Controls: just past either bar keeps run 5's
+    Stage 2, and a candidate trained on every decision gets no verdict."""
+
+    def rule(base: float, cand: float) -> Any:
+        return {"it0": {"n": 300, "flight": base}, "d15": {"n": 300, "flight": cand}}
+
+    def agree(base: float, cand: float) -> Any:
+        return {"it0": {"n": 500, "share": base}, "d15": {"n": 500, "share": cand}}
+
+    def read(
+        r: Any, a: Any, reproduction: float | None = 1.0, trained: str | None = "active"
+    ) -> str:
+        return hs.d15_verdict("it0", "d15", r, a, reproduction, trained)
+
+    assert hs.D15_HOLD_SHARE == 0.5 and hs.D15_AGREEMENT_DROP == 0.01
+    assert read(rule(0.119, 0.0595), agree(0.80, 0.79)).startswith("adopt: ")
+    assert read(rule(0.119, 0.0596), agree(0.80, 0.79)).startswith("keep run 5's Stage 2 (the hold")
+    assert read(rule(0.119, 0.03), agree(0.80, 0.7899)).startswith(
+        "keep run 5's Stage 2 (the agreement"
+    )
+    both = read(rule(0.119, 0.07), agree(0.80, 0.70))
+    assert both.startswith("keep") and "hold rate is above" in both and "agreement drops" in both
+    assert read(rule(0.119, 0.0), agree(0.80, 0.85)).startswith("adopt")  # agreement may rise
+    assert read(rule(0.119, 0.0), agree(0.8, 0.8), reproduction=0.9).startswith("adopt")
+    assert read(rule(0.119, 0.0), agree(0.8, 0.8), reproduction=0.8999).startswith("no verdict")
+    assert read(rule(0.119, 0.0), agree(0.8, 0.8), reproduction=None).startswith("undecided")
+    assert read(rule(0.119, 0.0), agree(0.8, 0.8), trained="all").startswith(
+        "no verdict: d15's selector was trained on 'all'"
+    )
+    assert read({"it0": {"n": 0, "flight": None}, "d15": None}, agree(0.8, 0.8)).startswith(
+        "undecided: no learner decision in the rule's band for it0"
+    )
+    assert read(rule(0.1, 0.0), {"it0": {"n": 0, "share": None}}).startswith(
+        "undecided: no held-out decision"
+    )
+
+
+def test_the_flag_audit_counts_where_the_derivation_can_be_wrong() -> None:
+    """Over all decisions and the sampled ones: the hold labels, those the runtime held (derived
+    to have no active milestone), those of them held at L3 (the derivation's only possible
+    errors), the hold labels the runtime did not hold, and the disagreements with a recorded
+    flag. Control: a shard without ``x_hold`` has nothing to audit."""
+    u = np.array([1, 0, 0, 1, 0, 0, 0, 2])
+    arrays: dict[str, Any] = {
+        "u": u,
+        "x_hold": np.array([0, 1, 1, 1, 0, 1, 1, 0], dtype=bool),
+        "x_level": np.array([0, 3, 0, 3, 0, 0, 4, 0]),
+        "milestone_active": np.array([1, 1, 0, 1, 1, 0, 0, 1], dtype=bool),
+    }
+    audit = hs.flag_audit(arrays, reach=3)
+    assert audit["all"] == {
+        "decisions": 8,
+        "hold_labels": 5,
+        "derived_inactive": 4,
+        "derived_inactive_at_l3": 1,
+        "unheld_hold_labels": 1,
+        "recorded_differs": 1,
+    }
+    assert audit["sampled"] == {
+        "decisions": 5,
+        "hold_labels": 3,
+        "derived_inactive": 2,
+        "derived_inactive_at_l3": 1,
+        "unheld_hold_labels": 1,
+        "recorded_differs": 1,
+    }
+    del arrays["milestone_active"]
+    assert hs.flag_audit(arrays, reach=3)["all"]["recorded_differs"] == 0
+    assert hs.flag_audit({"u": u}, reach=3) == {}
+
+
+def test_model_names_and_the_label_agreement() -> None:
+    names = hs.model_names(["it0"], ["d15=/runs/d15/stage2"])
+    assert list(names) == ["it0", "d15"] and names["it0"] is None
+    assert names["d15"] == Path("/runs/d15/stage2")
+    assert list(hs.model_names(["it0", "it1"], [])) == ["it0", "it1"]
+    for bad, message in (
+        ((["it0"], ["it0=/x"]), "twice"),
+        ((["it0"], ["d/15=/x"]), "letters"),
+        ((["it0"], ["d15"]), "NAME=PATH"),
+        (([], []), "no model"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            hs.model_names(*bad)
+    u = np.array([[0, 1, 1], [2, 0, 0], [3, 3, 3], [4, 4, 0]])
+    assert hs.label_agreement(u, np.array([0, 2, 1, 4])) == {"n": 4, "share": 0.75}
+    assert hs.label_agreement(np.zeros((0, 3), dtype=np.int64), np.zeros(0)) == {
+        "n": 0,
+        "share": None,
+    }
+
+
+def _candidate(run5: Path, target: Path, *, record: str, never_hold: bool) -> Path:
+    """Run 5's round-0 models saved as a retrain would be: the same encoder and ``P_down``, the
+    record ``record`` and, with ``never_hold``, a hold logit far below the others."""
+    models, _ = cs.load_encoder(run5 / "runs" / "it0" / "stage2" / "best.pt", _cpu())
+    if never_hold:
+        with torch.no_grad():
+            models.selector.head.bias[hs.HOLD] -= 1.0e4
+    models.selector_decisions = record
+    target.mkdir(parents=True)
+    save_models(models, target / "models.pt")
+    return target
+
+
+def test_d15_reads_a_candidate_beside_run5s_round_0(
+    tmp_path: Path, spec: InterfaceSpec, tiny_cfg: ModelConfig
+) -> None:
+    """With run 5's round 0 and a candidate on the same decisions: round 0 repeats its flight
+    choices, the candidate's tables show it never holds, its label agreement is tabled, and the
+    reading is D15's rule on these numbers (E2's own reading needs both rounds). The audit counts
+    the training shards' derived flag. A start with other models in the same directory is
+    refused. Control: a candidate trained on every decision gets no verdict."""
+    run5 = _layout(tmp_path, spec, tiny_cfg)
+    training = tmp_path / "d15-data"
+    training.mkdir()
+    for path in sorted((run5 / "data" / "dagger").glob("dagger-it0-*.npz")):
+        (training / path.name).symlink_to(path)
+    # The block audits before the candidate exists: that start records no models.
+    early = _args(tmp_path, run5, "study", "--rounds", "it0", "--stages", "audit")
+    assert hs.main([*early, "--training-data", str(training)]) == 0
+    assert (tmp_path / "study" / "audit.json").is_file()
+    assert not (tmp_path / "study" / "models.json").exists()
+    cand = _candidate(run5, tmp_path / "d15" / "stage2", record="active", never_hold=True)
+    extra = ["--rounds", "it0", "--checkpoint", f"d15={cand}", "--compare", "it0:d15"]
+    args = _args(tmp_path, run5, "study", *extra, "--training-data", str(training))
+    assert hs.main(args) == 0, (tmp_path / "study" / "study.log").read_text()
+    out = tmp_path / "study"
+    summary = json.loads((out / "summary.json").read_text())
+    assert list(summary["tables"]) == ["it0", "d15"]
+    assert summary["models"]["d15"]["selector_decisions"] == "active"
+    # This layout's round 0 is untrained (no Stage 2 record); run 5's carry none and read "all".
+    assert summary["models"]["it0"]["selector_decisions"] is None
+    assert summary["reproduction"]["share"] == 1.0
+    for name in hs.SETS:
+        table = summary["tables"]["d15"][name]
+        assert all(rec["flight"] in (0.0, None) for rec in table["offset"])
+        assert summary["agreement"]["d15"][name]["n"] == summary["sets"][name]["decisions"]
+    assert summary["verdict"] is None
+    rule = {r: summary["tables"][r]["learner"]["rule"] for r in ("it0", "d15")}
+    held_out = {r: summary["agreement"][r]["held-out"] for r in ("it0", "d15")}
+    assert summary["d15"]["verdict"] == hs.d15_verdict("it0", "d15", rule, held_out, 1.0, "active")
+    assert summary["d15"]["bar_hold"] == pytest.approx(0.5 * rule["it0"]["flight"])
+    # The audit: the derived flag of the round-0 shards, counted by hand.
+    expected = dict.fromkeys(("decisions", "hold_labels", "derived_inactive"), 0)
+    for path in sorted(training.glob("*.npz")):
+        with np.load(path) as z:
+            u, held = z["u"][: len(z["u"]) - 16], z["x_hold"][: len(z["u"]) - 16]
+        expected["decisions"] += len(u)
+        expected["hold_labels"] += int(np.sum(u == 0))
+        expected["derived_inactive"] += int(np.sum((u == 0) & held))
+    audit = summary["audit"]
+    assert audit["episodes"] == 3 and audit["without_x_hold"] == 0
+    assert {k: audit["sampled"][k] for k in expected} == expected
+    assert audit["sampled"]["derived_inactive_at_l3"] == 0  # no x_level: no level recorded
+    text = (out / "summary.txt").read_text()
+    assert "READING E2 (D13): not read here" in text and "READING D15 (d15 against it0): " in text
+    assert "D15's flag on the training shards (3 episodes" in text
+    # The same directory with another candidate is refused; its units stay as they were.
+    other = _candidate(run5, tmp_path / "other" / "stage2", record="active", never_hold=False)
+    moved = _args(tmp_path, run5, "study", "--rounds", "it0", "--checkpoint", f"d15={other}")
+    assert hs.main([*moved, "--compare", "it0:d15"]) == 2
+    assert "differ from this directory's first start" in (out / "study.log").read_text()
+    with pytest.raises(SystemExit, match="--compare"):
+        hs.main(_args(tmp_path, run5, "study", "--rounds", "it0", "--compare", "it0:d15"))
+    # Control: a candidate whose selector trained on every decision.
+    plain = _candidate(run5, tmp_path / "plain" / "stage2", record="all", never_hold=True)
+    control = ["--rounds", "it0", "--checkpoint", f"d15={plain}", "--compare", "it0:d15"]
+    assert (
+        hs.main(_args(tmp_path, run5, "control", *control, "--stages", "goals,decide,summary")) == 0
+    )
+    verdict = json.loads((tmp_path / "control" / "summary.json").read_text())["d15"]["verdict"]
+    assert verdict.startswith("no verdict: d15's selector was trained on 'all'")

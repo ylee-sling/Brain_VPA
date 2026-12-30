@@ -29,6 +29,14 @@ Launch::
 ``--resume auto`` continues an interrupted run from ``runs/stage2/stage2.pt`` (the frozen
 first stage and the K2 scale come from the state; ``--stage1`` is then not needed).
 
+Selector decisions (Milestone 16, D15). ``selector_decisions: active``, the default since J42,
+trains and validates the selector's cross-entropy on the decisions with an active milestone
+only: DAgger gives a decision without one (no plan, the plan complete, L4) the hold label, and
+the runtime holds there itself (``Episode.milestone_active``, J37-J39). ``selector_decisions:
+all`` counts every sampled decision, as runs 1-5 did, and is what episodes without the flag
+need. The solver's losses are unchanged; the checkpoints record the choice
+(:func:`brain_vpa.models.checkpoint_selector_decisions`).
+
 Goal latents (Milestone 13). With a ``--stage1`` checkpoint that carries ``P_down`` (written by
 ``brain-vpa-train-pdown``), the selector is trained on the goal the runtime composes,
 ``P_down(c_text, g, z_snap)`` with the snapshot of the goal packet that was active at each step
@@ -72,7 +80,34 @@ from .data import Batch, EpisodeSet
 from .loader import SCALE_STREAM
 from .losses import fel_loss, flow_matching_loss, innovation_scale, swap_loss, tail_start_knot
 
-__all__ = ["Stage2Terms", "Stage2Trainer", "main"]
+__all__ = ["Stage2Terms", "Stage2Trainer", "active_cross_entropy", "main"]
+
+
+def active_cross_entropy(logits: Tensor, u: Tensor, active: Tensor | None) -> Tensor:
+    """Mean cross-entropy of ``logits`` ``(B, N_u)`` against ``u`` ``(B,)`` over the samples
+    with ``active`` ``(B,)`` bool set (D15). A batch with none gives zero, whose gradient is
+    zero: no sample without an active milestone is a target."""
+    if active is None:
+        raise ValueError(
+            "selector_decisions 'active' needs batches with milestone_active (EpisodeSet's "
+            "batches carry it; selector_decisions 'all' counts every sample)"
+        )
+    each = F.cross_entropy(logits, u, reduction="none")
+    weight = active.to(each.dtype)
+    return (each * weight).sum() / weight.sum().clamp(min=1.0)
+
+
+def require_milestone_active(episodes: Iterable[EpisodeSet], *, name: str = "--data") -> None:
+    """Refuse ``selector_decisions: active`` on episodes without ``milestone_active``: their
+    decisions would all be targets, the hold after a completed plan among them (D15)."""
+    missing = sum(1 for data in episodes for e in data.episodes if e.milestone_active is None)
+    if missing:
+        raise SystemExit(
+            f"selector_decisions 'active' needs milestone_active on every episode, and {missing} "
+            f"episodes of {name} have neither it nor the x_hold flag it is derived from "
+            "(shards written by eval.dagger have both). Train these with selector_decisions: "
+            "all in the Stage 2 configuration: every sampled decision, as runs 1-5"
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,6 +165,7 @@ class Stage2Trainer(TrainerCore):
         # The checkpoints record the tail L_swap penalises, which a flying stack checks against
         # its own ell_max (Milestone 15, D9).
         self.models.chunk_tail = self.trained_tail()
+        self.models.selector_decisions = cfg.selector_decisions
         self.stage1_source = None if stage1 is None else str(stage1)
         self._goal_idx = list(spec.goal_state_idx)
         self.goal_route = False
@@ -210,8 +246,13 @@ class Stage2Trainer(TrainerCore):
             "c_text": batch.c_text,
             "generator": stream,
         }
+        selector = (
+            active_cross_entropy(logits, batch.u, batch.milestone_active)
+            if cfg.selector_decisions == "active"
+            else F.cross_entropy(logits, batch.u)
+        )
         out = {
-            "selector": F.cross_entropy(logits, batch.u),
+            "selector": selector,
             "flow": flow_matching_loss(models, chunk=batch.chunk, **common),
         }
         total = out["flow"] + cfg.lambda_sel * out["selector"]
@@ -255,7 +296,8 @@ class Stage2Trainer(TrainerCore):
     @torch.no_grad()
     def validate(self, batches: Iterable[Batch]) -> dict[str, float]:
         """Mean loss terms on held-out batches with fixed noise, and the selector's top-1
-        accuracy; no state of the run changes."""
+        accuracy (under ``selector_decisions: active``, on the samples with an active
+        milestone); no state of the run changes."""
         generator = self.validation_generator()
         self._modes(training=False)
         sums: dict[str, float] = {}
@@ -266,8 +308,13 @@ class Stage2Trainer(TrainerCore):
                 terms = self.losses(moved, generator=generator)
                 for key, value in terms.losses.items():
                     sums[key] = sums.get(key, 0.0) + float(value)
-                hits += int((terms.logits.argmax(dim=-1) == moved.u).sum())
-                samples += int(moved.u.shape[0])
+                correct = terms.logits.argmax(dim=-1) == moved.u
+                if self.cfg.selector_decisions == "active":
+                    if moved.milestone_active is None:
+                        raise ValueError("selector_decisions 'active' needs milestone_active")
+                    correct = correct[moved.milestone_active]
+                hits += int(correct.sum())
+                samples += int(correct.shape[0])
                 count += 1
         finally:
             self._modes(training=True)
@@ -280,8 +327,10 @@ class Stage2Trainer(TrainerCore):
 
     def _load_extra_state(self, state: dict[str, Any]) -> None:
         self.stage1_source = state.get("stage1_source")
-        # A continuation trains this configuration's tail, whatever its models carried.
+        # A continuation trains this configuration's tail and selector decisions, whatever its
+        # models carried.
         self.models.chunk_tail = self.trained_tail()
+        self.models.selector_decisions = self.cfg.selector_decisions
 
     def trained_tail(self) -> ChunkTail:
         """The tail ``L_swap`` penalises under this configuration (the models' record)."""
@@ -326,6 +375,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     if data.val is not None:
         require_metric(cfg.validation.metric, trainer.validation_metrics(data.val.episode_set))
+    if cfg.selector_decisions == "active":
+        held_out = [] if data.val is None else [data.val.episode_set]
+        require_milestone_active([data.train.episode_set, *held_out])
     adopt_renderer(
         trainer.models,
         data.renderer,
@@ -356,6 +408,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     for line in data.lines:
         print(line)
+    train_set = data.train.episode_set
+    print(
+        "selector decisions: "
+        + (
+            f"active, {train_set.active_steps()} of {len(train_set)} usable steps have an "
+            "active milestone (D15)"
+            if cfg.selector_decisions == "active"
+            else f"all {len(train_set)} usable steps"
+        )
+    )
     if cfg.lambda_fel > 0.0:
         tagged = sum(
             int(np.count_nonzero(e.shield_active))

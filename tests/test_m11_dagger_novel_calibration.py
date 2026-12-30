@@ -219,10 +219,13 @@ def _pilot_labels(episode: Episode, hold: np.ndarray) -> Episode:
 
 def _train(data: EpisodeSet, spec: InterfaceSpec, model: ModelConfig, path: Path) -> None:
     """Stage 2 on a frozen, untrained first stage (the solver reads the goal offset from
-    ``S_t``), saved as the runtime loads it."""
+    ``S_t``), saved as the runtime loads it. The selector trains on every sampled decision, as
+    Milestone 11 trained it (``selector_decisions: all``): the test is about the labels of held
+    decisions, which have an active milestone under either setting (J42)."""
     torch.manual_seed(SEED)
     optim = OptimConfig(batch_size=32, lr=2e-3, warmup_steps=20, max_steps=ROUND1_STEPS, seed=0)
-    trainer = Stage2Trainer(spec, Stage2Config(model=model, optim=optim), torch.device("cpu"))
+    cfg = Stage2Config(model=model, optim=optim, selector_decisions="all")
+    trainer = Stage2Trainer(spec, cfg, torch.device("cpu"))
     trainer.calibrate_innovation_scale(data)
     for batch in itertools.islice(data.batches(32, np.random.default_rng(0)), ROUND1_STEPS):
         trainer.step(batch)

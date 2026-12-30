@@ -35,7 +35,7 @@ and read data sets larger than host RAM. `brain-vpa-eval` runs the paired ablati
 |---|---|
 | Code for all eight parts, three buses, training, calibration, consolidation, runtime | complete, no stubs |
 | Tests | 579 passing (`pytest`), strict `mypy`, `ruff` |
-| Trained weights | **none in this repository**: five pilot runs trained Stage 1 and Stage 2 at pilot scale on one GPU, runs 4 and 5 also `P_down` (`docs/DECISIONS.md`); their weights are not published |
+| Trained weights | **none in this repository**: six pilot runs trained Stage 1 and Stage 2 at pilot scale on one GPU, runs 4 to 6 also `P_down` and run 6 three seeds (`docs/DECISIONS.md`); their weights are not published |
 | Closed-loop results, latency, power, memory on a Jetson | **not measured**: budget figures below are analytic or planning values |
 | Plant | kinematic mock quadrotor (Stage S0); PX4 SITL adapter (MAVLink offboard), tested against a built-in fake PX4 and flown against PX4 v1.17.0, with its SIH simulator and in Gazebo Harmonic, on Gazebo's camera in generated worlds, through pilot run 5 in real time (`docs/DECISIONS.md`, J22-J26); the C++ reflex tier is Stage S1 work |
 | `llama.cpp`, TensorRT-LLM and CLIP adapters, Jetson sysfs sensor | written; exercised against test doubles only, not against real weights or a board |
@@ -131,7 +131,7 @@ python -m pip install -e ".[px4]"          # optional: PX4 SITL adapter (pymavli
 ## Verification
 
 ```bash
-pytest                                     # 648 tests: gates P1-P10, L1, C1, V1-V5, PX4 adapter, eval and DAgger, training infrastructure, closed loop, smoke runs
+pytest                                     # 694 tests: gates P1-P10, L1, C1, V1-V5, PX4 adapter, eval and DAgger, training infrastructure, closed loop, smoke runs
 mypy                                       # strict typing of brain_vpa/
 ruff check brain_vpa tests && ruff format --check brain_vpa tests
 python -m brain_vpa.verification.report    # parameter counts, traffic, memory plans, source scans, harness checks
@@ -163,7 +163,10 @@ What the tests cover, by milestone:
 | `tests/test_m15_diagnosis.py`, `tests/test_m15_repeat.py` | 7, 5 | What held a flight, from the recorder's logs (flights unchanged with it), and repeatability pairing with its refusals |
 | `tests/test_m15_camera_study.py` | 22 | The probe-camera study: the encoder path against the fast loop's (control: unscaled frames), the sign check, fidelity, replay, sensitivity, channel swaps, supersampled depth, retrieval from an earlier flight with its own-donor and swapped controls |
 | `tests/test_m15_chunk_tail.py`, `tests/test_m15_defaults.py` | 6, 7 | The chunk tail recorded in checkpoints and checked against the stack's; the depth shield and `ell_max` 60 ms as the defaults, equal in the stack and Stage 2 |
-| `tests/test_m15_pdown_study.py`, `tests/test_m15_hold_study.py` | 12, 9 | `P_down`'s learning curve, ceilings and probe; why the selector holds, on stub selectors and on flight choices repeated decision by decision (control: choices it did not make) |
+| `tests/test_m15_pdown_study.py`, `tests/test_m15_hold_study.py` | 12, 13 | `P_down`'s learning curve, ceilings and probe; why the selector holds, on stub selectors and on flight choices repeated decision by decision (control: choices it did not make), a retrained checkpoint beside run 5's and D15's rule at its bars |
+| `tests/test_m16_selector_decisions.py`, `tests/test_m16_progress_metres.py` | 12, 8 | D15: the selector's cross-entropy on the decisions with an active milestone (control: under `all` the others carry gradient; the solver's losses bit for bit), the flag recorded and derived, its cache and refusal; D13 (c): the ladder's progress in metres, a stall after 2 s short of a waypoint (control: latent progress at 60 s declares none), Proposition 10 in metres |
+| `tests/test_m16_eval_options.py`, `tests/test_m16_stall_audit.py` | 2, 7 | `--progress` and `--t-det-us` after the gate's settings; the would-stall audit on recorded flights (a stop short of a waypoint, a slow turn in the box against a fast one, the 2 s boundary) |
+| `tests/test_m16_run6.py`, `tests/test_m16_defaults.py` | 9, 4 | Run 6's registered readings R1-R6 at their rules' boundaries and against hand counts, Cochran's Q, the reports they refuse; the defaults run 6 decided (J42): D13 (c) in evaluations under the geometric gate (controls: run 5's options, the other gates, the wake calibration and the collection), `selector_decisions: active`, and run 6's script naming both arms |
 | `tests/test_configs.py` | 4 | The YAML files state the defaults |
 
 The source scan asserts that the reflex and fast paths contain no lock, wait or sleep, that no
@@ -216,7 +219,8 @@ Missions in real time (Milestone 14, phase C): `brain-vpa-collect`, `brain-vpa-e
 stopped by the tool; `--simulator fake` for a dry run without PX4 or Gazebo), with a world
 swapped in for each mission, the outcome from Gazebo's true pose and a timing-validity record
 per flight; `brain-vpa-sitl --gazebo-world DIR --engage --record OUT` writes the shard of a
-running world's mission, and `scripts/pilot_sitl.sh` is run 5 (`docs/PX4_SITL.md`).
+running world's mission, `scripts/pilot_sitl.sh` is run 5's protocol (`docs/PX4_SITL.md`) and
+`scripts/run6_sitl.sh` run 6's (J41).
 Real-time behaviour (phase D): `--gc`, `--switch-interval-us`, `--affinity-reserve` and
 `--shadow-every` set the flying process's interpreter, every flight's record holds the reflex
 period, the garbage collector's pauses and the command gaps they cover, and
@@ -230,7 +234,13 @@ run without the depth shadow), `ell_max` is 60 ms (J25), and a stack refuses a c
 `L_swap` tail starts after its own (D9; run 5's checkpoints fly, with a note). Results
 (`docs/DECISIONS.md`, J22-J26): no collision or contact in 2,050 real-time flights; with the
 geometric milestone gate the pilot-scale learner flew 47 and 44 of 50 test worlds (the expert 50
-and 49); the latent gate is not usable yet; the shield on depth met its A/B's rule.
+and 49); the latent gate is not usable yet; the shield on depth met its A/B's rule. Run 6
+(Milestone 16; J39-J42) trained three seeds on run 5's data and flew 200 paired test worlds by
+readings registered before it: no collision, contact or timing-invalid flight in 1,400; the
+expert flew 194 of 200 and the learner 464 of 600 at run 5's settings and 509 with the ladder's
+progress counted in metres and a 2 s stall budget (D13 (c)), better by 0.075 per world and no
+less safe. Since then an evaluation under the geometric gate flies D13 (c), and Stage 2 trains
+the selector on the decisions with an active milestone (`selector_decisions: active`, D15).
 
 ## Evaluation and data collection
 
@@ -278,7 +288,9 @@ brain-vpa-eval --out runs/eval-s0 --tiny --policy expert --gate geometric --epis
 
 The milestone gate is chosen with `--gate`: `geometric` (the pose test: the waypoint within
 0.5 m along both body axes and its yaw within `--gate-yaw-deg` of the vehicle's, for random
-weights; `--bootstrap`), `latent` (`||z_t - z_g|| < tau` with the calibrated `tau`;
+weights; `--bootstrap`; an evaluation then counts the ladder's progress in metres to the
+waypoint with a 2 s stall budget, D13 (c), and `--progress latent --t-det-us 60000000` gives the
+collection's settings of runs 1-5), `latent` (`||z_t - z_g|| < tau` with the calibrated `tau`;
 `--no-bootstrap`) or `combined` (both terms of Eq. 28: `tau` and the waypoint within
 `--combined-radius-m`, 1 m by default, with the same yaw test). Milestones are poses (Milestone
 14): a waypoint's yaw is the bearing of the leg that approaches it, `--gate-yaw-deg off` drops
@@ -366,7 +378,9 @@ brain-vpa-train-pdown --config configs/train_pdown.yaml \
 
 # Stage 2: selector and flow-matching solver on the frozen first stage; with P_down in the
 #   --stage1 checkpoint the selector trains on the goal P_down composes at run time
-#   (goal_source), and P_down travels on in every checkpoint
+#   (goal_source), and P_down travels on in every checkpoint; the selector's targets are the
+#   decisions with an active milestone (selector_decisions: active, D15; all for shards with
+#   neither milestone_active nor x_hold)
 #   K1 routing, K3 L_swap (Eq. 33); K2 innovation targets (model.k2: true) and K5 L_FEL
 #   (Eq. 34, lambda_fel: 0.05) are A7 ablation arms, off by default (docs/DECISIONS.md N1, D5)
 brain-vpa-train-stage2 --config configs/train_stage2.yaml \

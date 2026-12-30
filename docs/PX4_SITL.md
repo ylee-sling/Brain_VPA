@@ -200,7 +200,13 @@ brain-vpa-calibrate-wake --checkpoint runs/it0/stage2/best.pt --calibration runs
 of the plumbing; its frames are renderer 2's look). On a world started by hand,
 `brain-vpa-sitl --gazebo-world DIR --engage --record OUT` flies that world's mission once and
 writes its DAgger shard. `scripts/pilot_sitl.sh` is run 5: run 4's protocol (`pilot.sh`) with
-every flight on `SIMS` simulators (run 5's settings below).
+every flight on `SIMS` simulators (run 5's settings below). `scripts/run6_sitl.sh` is run 6
+(Milestone 16, `docs/DECISIONS.md` J38 and J41): no collection, run 5's shards linked into its
+own data directories, three seeds trained and calibrated, the expert and each seed's learner
+evaluated on 200 paired worlds in two arms whose ladder settings it names (`CONTROL_ARGS`,
+`D13C_ARGS`), and the registered readings (`python -m brain_vpa.eval.run6`) at its end. An
+evaluation under the geometric gate otherwise flies D13 (c) (J42): the ladder's progress in
+metres with a 2 s stall budget.
 
 ### Real-time behaviour (Milestone 14, phase D)
 
