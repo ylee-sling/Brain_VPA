@@ -115,6 +115,7 @@ from .missions import (
     mission_base_stack,
     mission_precondition,
     mission_stack,
+    mission_task,
     mock_plant,
 )
 from .recorder import RunLog, RunRecorder
@@ -1257,6 +1258,7 @@ def realtime_mission_stack(
         instruction=scenario.instruction,
         support=support if options.goal_support == "retrieval" else None,
         oracle=oracle if options.goal == "oracle" else None,
+        task=mission_task(scenario),
     )
     stack.cortex = ProcessCortexLink(
         service,

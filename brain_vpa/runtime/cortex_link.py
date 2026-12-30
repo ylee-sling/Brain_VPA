@@ -48,9 +48,9 @@ from ..contracts.cortical import CortexSnapshot, SnapshotWindow, TaskSpec
 from ..contracts.packets import InterruptPacket
 from ..contracts.rules import CorticalTrace, EncodedPlan, PlanRequest
 from ..contracts.world import GovernorSettings, Pose
-from ..cortex.planner import PlanError, Planner
+from ..cortex.planner import PlanError, Planner, requires_frames, requires_snapshot
 from ..cortex.text import TextEncoder
-from ..cortex.worker import plan_and_encode, serve
+from ..cortex.worker import plan_and_encode, resolve, serve
 
 __all__ = [
     "CortexInvocation",
@@ -221,6 +221,29 @@ class CortexService:
     def _shown(self, snapshot: CortexSnapshot) -> CortexSnapshot:
         """``snapshot`` as a planner receives it: with its frame only if frames are passed on."""
         return snapshot if self._frames else snapshot.without_views()
+
+    @property
+    def requires_snapshot(self) -> bool:
+        """A request that answers no interrupt waits for the window's first snapshot."""
+        return self._require_snapshot
+
+    @property
+    def passes_frames(self) -> bool:
+        """Requests carry the snapshots' frames."""
+        return self._frames
+
+    def check_planner(self, planner: object) -> None:
+        """Refuse a planner (an instance, a class or a factory) whose needs this service does
+        not meet: one that reads frames without ``frames``, one that plans from the snapshot
+        without ``require_snapshot`` (Milestone 17)."""
+        if requires_frames(planner) and not self._frames:
+            raise ValueError(
+                "this planner reads the snapshot's frames: build the service with frames=True"
+            )
+        if requires_snapshot(planner) and not self._require_snapshot:
+            raise ValueError(
+                "this planner plans from the snapshot: build the service with require_snapshot=True"
+            )
 
     def keep_alive(self, now_us: int) -> None:
         self._dbus.keep_alive(now_us)
@@ -486,7 +509,10 @@ class ProcessCortexLink:
             None submits a plan as soon as it comes back.
 
     A plan the composer cannot compose (an oracle that cannot render, a malformed plan) is
-    counted as a plan error and kept in ``errors``; the bridge thread goes on.
+    counted as a plan error and kept in ``errors``; the bridge thread goes on. A planner whose
+    factory says it plans from the snapshot or reads its frames
+    (:func:`~brain_vpa.cortex.planner.planner_requirements`) is refused here, before the worker
+    starts, unless the service provides them (:meth:`CortexService.check_planner`).
     """
 
     def __init__(
@@ -502,6 +528,7 @@ class ProcessCortexLink:
         liveness_us: int = 1_000_000,
         deliberation: Deliberation | None = None,
     ) -> None:
+        service.check_planner(resolve(planner_path))
         self._service = service
         self._clock = clock_us
         self._poll_s = poll_s

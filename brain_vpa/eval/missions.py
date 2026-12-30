@@ -41,10 +41,17 @@ from ..association.composer import GoalOracle
 from ..association.projectors import LatentSupport
 from ..config import StackConfig
 from ..contracts.clock import ManualClock, SystemMonotonicClock
+from ..contracts.cortical import TaskSpec
 from ..contracts.packets import InterfaceSpec, SymbolicPrecondition
 from ..contracts.rules import MilestoneSpec, PlanRequest
 from ..contracts.world import F64, ComputeConfig
-from ..cortex.planner import MockCortex, Planner, PreconditionPlanner
+from ..cortex.planner import (
+    MockCortex,
+    Planner,
+    PreconditionPlanner,
+    requires_frames,
+    requires_snapshot,
+)
 from ..cortex.text import HashTextEncoder, TextEncoder
 from ..diencephalon.hypothalamus.governor import ConfigProfile, Governor
 from ..diencephalon.hypothalamus.profiles import planning_profiles
@@ -87,6 +94,7 @@ __all__ = [
     "mission_precondition",
     "mission_profiles",
     "mission_stack",
+    "mission_task",
     "mock_plant",
     "pose_test",
     "scene_goal_oracle",
@@ -369,12 +377,17 @@ def mission_stack(
     ood: OodMonitor | None = None,
     device: DeviceProfile = ORIN_NANO_SUPER_8GB,
     base_latency_us: int = 100_000,
+    cortex: Planner | None = None,
 ) -> Stack:
     """Assemble the stack of one mission with an arm's runtime options.
 
     ``support`` is required when the options use the latent support (A10). ``ood`` is the
     thalamic OOD monitor (G2) of the mission, a fresh one per mission (it counts
     consecutive novel decisions); without it the OOD score is 0.
+
+    ``cortex`` replaces the mock planner (a VLM on a double, Milestone 17); it is attached with
+    what it says it needs (the snapshot, its frames) and gets the arm's precondition. Every
+    request carries the mission's task: the instruction and the scenario's waypoints.
     """
     opts = options if options is not None else RuntimeOptions()
     stack = mission_base_stack(
@@ -387,8 +400,10 @@ def mission_stack(
         ood=ood,
         device=device,
     )
-    planner: Planner = MockCortex(
-        list(scenario.waypoints), min_free_range_m=cfg.bus.min_free_range_m
+    planner: Planner = (
+        MockCortex(list(scenario.waypoints), min_free_range_m=cfg.bus.min_free_range_m)
+        if cortex is None
+        else cortex
     )
     oracle = scene_goal_oracle(models, plant, scenario) if opts.goal == "oracle" else None
     precondition = mission_precondition(opts, stack.spec.d_state)
@@ -403,8 +418,20 @@ def mission_stack(
         base_latency_us=base_latency_us,
         invocation=CortexInvocation(opts.cortex, opts.cortex_period_us),
         oracle=oracle,
+        task=mission_task(scenario),
+        frames=requires_frames(planner),
+        require_snapshot=requires_snapshot(planner),
     )
     return stack
+
+
+def mission_task(scenario: Scenario) -> TaskSpec:
+    """The task of a mission beside its instruction: the scenario's waypoints, in order
+    (Milestone 17). Its fence and altitude band are the platform's."""
+    return TaskSpec(
+        instruction=scenario.instruction,
+        goals=np.asarray(scenario.waypoints, dtype=np.float64).reshape(-1, 4),
+    )
 
 
 def scene_goal_oracle(models: SubcorticalModels, plant: Plant, scenario: Scenario) -> GoalOracle:

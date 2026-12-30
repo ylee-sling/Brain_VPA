@@ -39,7 +39,7 @@ from ..contracts.cortical import SnapshotWindow, TaskSpec
 from ..contracts.packets import EnergyThermalState, InterfaceSpec
 from ..contracts.rules import CorticalTrace
 from ..contracts.world import ComputeConfig, GovernorSettings, Pose, Shield, StepRecord
-from ..cortex.planner import Planner
+from ..cortex.planner import Planner, requires_frames, requires_snapshot
 from ..cortex.text import HashTextEncoder, TextEncoder
 from ..diencephalon.hypothalamus.barriers import ThermalBarrier
 from ..diencephalon.hypothalamus.governor import ConfigProfile, Governor, GovernorConfig
@@ -468,7 +468,18 @@ def attach_cortex(
 ) -> InlineCortexLink:
     """Attach an in-process cortex for lockstep runs (Stage S0); ``invocation`` selects when
     it answers (ablation A1; default: every interrupt, at once). ``oracle``, ``task``,
-    ``frames`` and ``require_snapshot``: see :func:`cortex_service`."""
+    ``frames`` and ``require_snapshot``: see :func:`cortex_service`.
+
+    A planner that plans from the snapshot (``requires_snapshot``, a VLM) is attached only with
+    ``require_snapshot=True``, and one that reads its frames only with ``frames=True``, stated
+    here: the service's own ``frames`` implies the snapshot, the attachment does not (Milestone
+    17). Both raise ``ValueError`` otherwise."""
+    if requires_frames(planner) and not frames:
+        raise ValueError("this planner reads the snapshot's frames: attach it with frames=True")
+    if requires_snapshot(planner) and not require_snapshot:
+        raise ValueError(
+            "this planner plans from the snapshot: attach it with require_snapshot=True"
+        )
     service = cortex_service(
         stack,
         instruction=instruction,
