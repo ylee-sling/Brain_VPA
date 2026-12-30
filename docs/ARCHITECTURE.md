@@ -12,13 +12,15 @@ brain_vpa/
                             (NumPy only; timing.py: run-time histograms, one writer each)
   numerics.py           L1  k-NN score, small geometry helpers
   threads.py            L1  thread pools: one BLAS thread in k-NN queries, worker plans
+  torch_utils.py        L1  typed wrappers of PyTorch calls that lack annotations
   platform/             L1  traffic.py (Eq. 1, Prop. 1), jetson.py (profiles, memory plans),
                             resources.py (Eqs. 19-20, power and thermal sensors)
   embodiments/          L1  quadrotor.py (state layout, goal features, mock plant), rendering.py
     px4/                    adapter.py (PX4SITLPlantAdapter), link.py (offboard state machine),
                             mavlink.py (typed codec), frames.py, ports.py, perception.py,
                             supervisor.py, clock.py (PX4's clock on ours, TIMESYNC),
-                            fake.py (fake PX4, lockstep loopback)
+                            config.py (link, safety envelope, perception), fake.py (fake PX4,
+                            lockstep loopback)
     gazebo/                 textures.py, world.py (worlds from scenarios), camera.py (views,
                             depth to points, voxel memory, simulation clock), wire.py (the
                             camera bridge's format; standard library only)
@@ -54,7 +56,8 @@ brain_vpa/
                             --calibration), run_brain_vpa.py, run_px4_sitl.py,
                             consolidate.py, collect_dagger.py, run_eval.py, calibrate_wake.py,
                             gz_world.py (brain-vpa-gz-world), gazebo_plant.py (--plant
-                            px4_gazebo of the mission tools)
+                            px4_gazebo of the mission tools), realtime_options.py (the flying
+                            tools' interpreter, device and precision options)
   eval/                 L4  stats.py, scenarios.py, registry.py (Table 6), missions.py,
                             runner.py (paired runner, worker processes), report.py,
                             recorder.py, dagger.py, baselines.py, wake.py (theta_0 of
@@ -65,18 +68,29 @@ brain_vpa/
                             pose, timing validity), timing_sweep.py (phase D's and E0's sweep
                             summary), inference_check.py (the models on each device and
                             precision beside the CPU in FP32), shield_ab.py (D3's A/B: the
-                            shield on depth against the known map, world by world);
+                            shield on depth against the known map, world by world),
+                            diagnosis.py (what held a flight, from its recording),
+                            repeat.py (two flights of one evaluation, paired by world),
+                            camera_study.py (the probe camera against the vehicle's, through
+                            run 5's encoders), pdown_study.py (what limits P_down),
+                            hold_study.py (why the selector holds early; D15's rule),
+                            stall_audit.py (C0: where D13 (c) would declare stalls on
+                            recorded flights), run6.py (run 6's registered readings, R1-R6);
                             probe.py and expert.py run inside the brainstem tick
   verification/         L4  source_scan.py, suites.py, report.py
 configs/                    quadrotor_px4_sitl.yaml, sitl_px4.yaml, train_stage1.yaml,
                             train_pdown.yaml, train_stage2.yaml, consolidation.yaml,
-                            dagger.yaml, eval_ablations.yaml
+                            dagger.yaml, eval_ablations.yaml, stack_run5_timing.yaml (runs
+                            1-5's ell_max of 45 ms, for flights that replay run 5)
 scripts/                    run_px4_sitl.py, sitl_sim.sh (one PX4 simulator: Gazebo or SIH),
                             gz_bridge.py (Gazebo's camera to a Unix socket; its own process,
                             under Gazebo's Python), pilot.sh (the one-day GPU pilot),
                             pilot_sitl.sh (run 5: the pilot on PX4 SITL in Gazebo, one
-                            simulator, the fast loop on CUDA in FP32)
-tests/                      one file per milestone, test_px4_adapter.py
+                            simulator, the fast loop on CUDA in FP32), run6_sitl.sh (run 6:
+                            three seeds on run 5's data, the expert and the learner's two
+                            arms on 200 worlds), timing_sweep.sh (M14's timing sweeps)
+tests/                      test_mN_*.py per milestone (several each from M13 on),
+                            test_px4_adapter.py (M7), test_configs.py, conftest.py
 ```
 
 ## Dependency rules
@@ -227,9 +241,10 @@ decision's snapshot frame, pose and waypoint, `brain-vpa-train-pdown` learns `P_
 (instruction, current latent, later milestone latent) triples, and Stage 2 trains the selector
 on the goal the frozen `P_down` composes from each decision's recorded snapshot
 (`training.data.Episode.route_goals`), on the decisions with an active milestone
-(`selector_decisions: active`, D15: where there is none the runtime holds itself; J39, J42). The calibration's support scale and the flight
-calibration of `tau` use the same goals. `P_down` lives in the model checkpoint next to the
-fast loop's state (not in its `state_dict` or memory budget) and is read by the composer only.
+(`selector_decisions: active`, D15: where there is none the runtime holds itself; J39, J42).
+The calibration's support scale and the flight calibration of `tau` use the same goals.
+`P_down` lives in the model checkpoint next to the fast loop's state (not in its `state_dict`
+or memory budget) and is read by the composer only.
 
 ## Memory lifecycle
 
