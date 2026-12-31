@@ -13,6 +13,9 @@ This repository is the official open-source implementation of
 > Yeonseok Lee (SLING AI Inc.), *Brain-VPA: A Unified Eight-Part Cortico-Cerebellar Architecture
 > for Multi-Rate Embodied Control*, [arXiv:2612.16461v1](https://arxiv.org/abs/2612.16461v1) [cs.RO], 2026.
 
+Paper: [arXiv:2612.16461](https://doi.org/10.48550/arXiv.2612.16461) · Code: [https://github.com/ylee-sling/Brain_VPA](https://github.com/ylee-sling/Brain_VPA) · Weights (run 6's three seeds, with
+their calibrations and evaluation reports): [https://huggingface.co/ylee-sling/Brain-VPA](https://huggingface.co/ylee-sling/Brain-VPA)
+
 Brain-VPA is a control stack for embodied agents that runs **entirely on the device**: a small,
 fast subcortical loop (encoder, forward predictor, flow-matching solver, deterministic shield)
 keeps the vehicle moving at 50 Hz, while a local language-model planner is woken only when the
@@ -26,7 +29,8 @@ every equation and bound; the code cites them by number.
 
 ## Status
 
-The repository is **pre-training ready**. Milestones M1-M14 are implemented, typed and tested.
+Milestones M1-M17 are implemented, typed and tested, and six pilot runs have trained and flown
+on them; run 6's weights are published.
 `brain-vpa-collect` writes DAgger episodes in the training format, and the training commands
 below launch as written on them, resume after an interruption, validate on held-out episodes
 and read data sets larger than host RAM. `brain-vpa-eval` runs the paired ablations of Table 6.
@@ -34,11 +38,11 @@ and read data sets larger than host RAM. `brain-vpa-eval` runs the paired ablati
 | | State |
 |---|---|
 | Code for all eight parts, three buses, training, calibration, consolidation, runtime | complete, no stubs |
-| Tests | 579 passing (`pytest`), strict `mypy`, `ruff` |
-| Trained weights | **none in this repository**: six pilot runs trained Stage 1 and Stage 2 at pilot scale on one GPU, runs 4 to 6 also `P_down` and run 6 three seeds (`docs/DECISIONS.md`); their weights are not published |
+| Tests | 867 (`pytest`), strict `mypy` on 154 source files, `ruff` |
+| Trained weights | run 6's three seeds (Stage 1, `P_down` and Stage 2, with their calibrations and evaluation reports) at [https://huggingface.co/ylee-sling/Brain-VPA](https://huggingface.co/ylee-sling/Brain-VPA); six pilot runs trained Stage 1 and Stage 2 at pilot scale on one GPU, runs 4 to 6 also `P_down` (`docs/DECISIONS.md`) |
 | Closed-loop results, latency, power, memory on a Jetson | **not measured**: budget figures below are analytic or planning values |
 | Plant | kinematic mock quadrotor (Stage S0); PX4 SITL adapter (MAVLink offboard), tested against a built-in fake PX4 and flown against PX4 v1.17.0, with its SIH simulator and in Gazebo Harmonic, on Gazebo's camera in generated worlds, through pilot run 5 in real time (`docs/DECISIONS.md`, J22-J26); the C++ reflex tier is Stage S1 work |
-| `llama.cpp`, TensorRT-LLM and CLIP adapters, Jetson sysfs sensor | written; exercised against test doubles only, not against real weights or a board |
+| `llama.cpp`, TensorRT-LLM and CLIP adapters, the VLM planner on the OpenAI-compatible chat wire (Milestone 17), Jetson sysfs sensor | written; exercised against test doubles only (the chat wire against a local fake server), not against real weights or a board; a live VLM is Milestone 18 |
 
 ## Architecture
 
@@ -61,7 +65,7 @@ wait for the cortex or the governor.
 
 | # | Part | Package | What it implements |
 |---|---|---|---|
-| 1 | Cerebral cortex | `brain_vpa/cortex/` | Black-box planner interface, mock cortex, prompt and strict plan parsing, `llama.cpp` and loopback OpenAI-compatible backends, token throttle, worker process |
+| 1 | Cerebral cortex | `brain_vpa/cortex/` | Black-box planner interface, mock cortex, prompt and strict plan parsing, `llama.cpp` and loopback OpenAI-compatible backends, token throttle, worker process; a VLM planner on an OpenAI-compatible chat wire with images and metric admission of its subgoals (Milestone 17) |
 | 2 | Basal ganglia | `brain_vpa/basal_ganglia/` | Masked selector (Eq. 3), debounced conjunctive gate (Eq. 28), split-conformal thresholds (Lemma 1), stop line, escalation ladder L0-L4 (Prop. 10), rule engine |
 | 3 | Association tracts, callosum | `brain_vpa/association/` | `W_cc` fusion (Eq. 2), `P_down`, `P_up`, k-NN support test with retrieval fallback (G1), goal composer |
 | 4 | Hippocampus | `brain_vpa/hippocampus/` | FP16 episodic store, episodes and salience (Eq. 13); `swr/`: replay (Eq. 14), novelty (Eq. 15), skill-gated LoRA installation (Eqs. 16-17, Prop. 2), Z3 rule checks V1-V5, promotion gate, versioned registry |
@@ -131,7 +135,7 @@ python -m pip install -e ".[px4]"          # optional: PX4 SITL adapter (pymavli
 ## Verification
 
 ```bash
-pytest                                     # 694 tests: gates P1-P10, L1, C1, V1-V5, PX4 adapter, eval and DAgger, training infrastructure, closed loop, smoke runs
+pytest                                     # 867 tests: gates P1-P10, L1, C1, V1-V5, PX4 adapter, eval and DAgger, training infrastructure, closed loop, smoke runs
 mypy                                       # strict typing of brain_vpa/
 ruff check brain_vpa tests && ruff format --check brain_vpa tests
 python -m brain_vpa.verification.report    # parameter counts, traffic, memory plans, source scans, harness checks
@@ -167,6 +171,11 @@ What the tests cover, by milestone:
 | `tests/test_m16_selector_decisions.py`, `tests/test_m16_progress_metres.py` | 12, 8 | D15: the selector's cross-entropy on the decisions with an active milestone (control: under `all` the others carry gradient; the solver's losses bit for bit), the flag recorded and derived, its cache and refusal; D13 (c): the ladder's progress in metres, a stall after 2 s short of a waypoint (control: latent progress at 60 s declares none), Proposition 10 in metres |
 | `tests/test_m16_eval_options.py`, `tests/test_m16_stall_audit.py` | 2, 7 | `--progress` and `--t-det-us` after the gate's settings; the would-stall audit on recorded flights (a stop short of a waypoint, a slow turn in the box against a fast one, the 2 s boundary) |
 | `tests/test_m16_run6.py`, `tests/test_m16_defaults.py` | 9, 4 | Run 6's registered readings R1-R6 at their rules' boundaries and against hand counts, Cochran's Q, the reports they refuse; the defaults run 6 decided (J42): D13 (c) in evaluations under the geometric gate (controls: run 5's options, the other gates, the wake calibration and the collection), `selector_decisions: active`, and run 6's script naming both arms |
+| `tests/test_m17_cortical_contract.py` | 54 | The cortical contract's types at their bounds (read-only arrays, frames never copied); the anchoring transform against the embodiment's goal feature (control: anchored at a later pose); one snapshot window per decision, a context before its interrupt and none after a suppressed raise; a request carries the raising decision's pose (control: the two-mailbox read); flights equal with and without the window |
+| `tests/test_m17_chat_wire.py` | 40 | The chat wire against a local fake server: one request body for every endpoint setting, streamed and whole replies, a deadline and a cancellation during prefill ending the call on time (control: without the cancellation), a remote host refused without its opt-in and https, the key never in a report; frames as PNG |
+| `tests/test_m17_vlm_planner.py` | 49 | Admission's reasons at their boundaries and block 2's bounds within 1 nm; anchored subgoals, the approach yaw (Y2), the split; the VLM planner's repair, fallback and token bucket (Prop. 1); a lockstep mission on a VLM double (control: without admission a waypoint 30 m out is installed) |
+| `tests/test_m17_link.py` | 12 | The failure reply: a superseded call cancelled (control: the worker in order), a hung call handed off at its deadline (control: the heartbeat alone), a hand-off at L4 within one decision, a failed first plan tried again, a lost link before a first plan terminal; verdicts in the next request; the TTL clamp; the pass budget through the pipe; tapes |
+| `tests/test_m17_closed_loop.py` | 18 | The closed loop at 0.2-20 s by seven faults in open and blocked worlds: named outcomes, verdicts at the planner's time, chunks and commands equal to the flight without cortical traffic until the D-bus judged (controls: the token model, supersession); Props. 9 and 10 against a silent, lying and flooding cortex (control: without `M_max` no L4) and a burst; out-of-range waypoints and the D-bus's opt-in fence and band (control: off); the real-time path on the fake simulator |
 | `tests/test_configs.py` | 4 | The YAML files state the defaults |
 
 The source scan asserts that the reflex and fast paths contain no lock, wait or sleep, that no
@@ -467,7 +476,21 @@ brain-vpa-run ... --cortex llama --cortex-model planner-q4_k_m.gguf   # in-proce
 brain-vpa-run ... --cortex server --cortex-url http://127.0.0.1:8080  # llama-server or trtllm-serve
 ```
 
-Non-loopback planner URLs are refused: the stack has no cloud dependency at run time.
+The text backends refuse non-loopback URLs: the stack has no cloud dependency at run time.
+
+A VLM (Milestone 17, `docs/DECISIONS.md` J43-J53) plans from the snapshot window's frames on
+the OpenAI-compatible `chat/completions` wire (`brain_vpa.cortex.vlm.VlmPlanner` on
+`brain_vpa.cortex.chat.ChatCompletionsBackend`; `vlm_mission_planner` adds the mock as its
+fallback).
+- **The endpoint** is a setting: the URL, the model, the token-limit field, streaming, and
+  the API key by environment variable. It is loopback by default; another host needs the
+  endpoint's own `allow_remote` and https.
+- **Admission** refuses subgoals outside the fence, the altitude band or the leg bounds, with
+  reasons for one repair.
+- **The deadline.** Every request is answered within `T_C^max` (15 s), with a plan or with
+  the hand-off that takes the fast loop to L4.
+- **Not yet flown:** no real model has flown. Milestone 18 first names Gemma 4's variant and
+  passes block 3's timing gate.
 
 ## Citation
 

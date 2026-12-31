@@ -1,8 +1,11 @@
 # Brain-VPA: roadmap
 
-Reference: arXiv:2612.16461v1. Milestones M1 to M6 are complete; the repository is at the
-verified pre-training state. M7, the PX4 SITL plant adapter, is implemented and tested against
-a fake PX4; it has not yet run against a PX4 binary. M8, the evaluation harness and the DAgger
+Reference: arXiv:2612.16461v1 (https://doi.org/10.48550/arXiv.2612.16461); the code is at
+https://github.com/ylee-sling/Brain_VPA, and run 6's weights at
+https://huggingface.co/ylee-sling/Brain-VPA.
+Milestones M1 to M6 built the verified pre-training state. M7, the PX4 SITL plant adapter, was
+tested against a fake PX4 and, since Milestone 14, has flown PX4 v1.17.0 with SIH and in
+Gazebo. M8, the evaluation harness and the DAgger
 collector, is implemented and tested in Stage S0 (mock plant, PX4 loopback); no ablation has
 been run with trained weights. M9 hardens the training infrastructure for GPU runs (resume,
 validation, a bounded-memory data path, one meaning of `--calibration`, device safety). The
@@ -20,6 +23,8 @@ renderer-2 imagery, the stop-then-snapshot by default, same-episode Eq. (30) pai
 trained `P_down` on the runtime's goal route with a split-conformal support scale, Stage 2 on
 its goal, and `tau` and `kappa_stale` calibrated on held-out flights (F5-F9). At CPU scale the
 latent gate's arrival power is the open number (`docs/DECISIONS.md`, Milestone 13).
+Milestones 14 to 17 are summarised after the table: PX4 SITL in Gazebo and runs 4 and 5 (M14),
+the latent near arrival (M15), run 6 (M16), and the cortical VLM interface (M17).
 Gate labels (P1-P10, L1, C1, V1-V5) follow the paper and its verification script.
 
 ## Completed
@@ -42,8 +47,9 @@ Gate labels (P1-P10, L1, C1, V1-V5) follow the paper and its verification script
 | M14 Gazebo and PX4 SITL in the loop | `embodiments/px4/`, `embodiments/gazebo/`, `drivers/`, `runtime/interpreter.py`, `runtime/placement.py`, `runtime/fast_loop.py`, `amygdala/shield.py`, `eval/realtime.py`, `eval/imagery.py`, `eval/timing_sweep.py`, `eval/inference_check.py`, `eval/shield_ab.py`, `eval/report.py`, `eval/wake.py`, `app/`, `scripts/sitl_sim.sh`, `scripts/gz_bridge.py`, `scripts/pilot_sitl.sh`, `scripts/timing_sweep.sh` | milestones as poses and the clamped per-flight sustain (control: a waypoint yaw 90 degrees off never passes); arming readiness, PX4's status texts, the clock map and `TIMESYNC` against a fake PX4 (controls: a denied arming fails at once, delayed packets do not move the map); worlds bitwise equal across processes, the wire format with corrupt packets dropped, frames paired with the pose of their capture time (control: the newest pose is off by speed times latency), a decision per new frame, depth points against the known map; missions in real time with hand-overs inside the command timeout (control: without the hold writer the link hovers, then lands) and timing validity per flight (control: an injected stall); the interpreter's settings and the records that tell a late tick from a stopped process; the fast loop on its models' device with every host read through `.cpu()` (controls: CPU noise on a device raises, a planted host read is found), strict FP32, the `T_age` floor; where each flight's models ran; the depth shield's points (height band, one point per column), the shield's memory walk against the walk as it was (control: skipping a repeated observation differs), and the A/B's pairing (control: a mismatched pair is refused) | 131 |
 | M15 The latent near arrival and the next run's settings | `eval/diagnosis.py`, `eval/repeat.py`, `eval/camera_study.py`, `eval/pdown_study.py`, `eval/hold_study.py`, `contracts/clock.py`, `models.py`, `training/train_stage2_flow.py`, `embodiments/px4/`, `app/`, `scripts/sitl_sim.sh` | the post-flight record leaves flights unchanged (equal digests with and without it); the repeatability pairing refuses pairs whose settings, shields or worlds differ; the camera study's encoder path bit for bit against the fast loop's float path (control: unscaled frames), its sign check (control: mirrored attitudes stop it), fidelity, replay, sensitivity, channel swaps and supersampled depth on the fake simulator; `P_down`'s learning curve from scratch, its ceilings and its probe (control: a projector on another device and type); the chunk tail recorded in checkpoints and refused when it starts after the stack's; the depth shield and `ell_max` 60 ms as the defaults, equal in the stack and Stage 2; the camera bridge without the user's site-packages (control: a Python without the bindings is refused before Gazebo starts); retrieval from an earlier flight with its own-donor and swapped controls (control: a placement 2 m off voids the verdict); why the selector holds, on stub selectors driven by the goal latent, the goal feature and neither, with flight choices repeated decision by decision (control: choices the selector did not make give no verdict) | 69 |
 | M16 Run 6, the selector's training decisions and progress in metres | `training/data.py`, `training/shards.py`, `training/common.py`, `training/train_stage2_flow.py`, `models.py`, `basal_ganglia/milestone_fsm.py`, `runtime/fast_loop.py`, `eval/dagger.py`, `eval/diagnosis.py`, `eval/hold_study.py`, `eval/stall_audit.py`, `eval/run6.py`, `eval/stats.py`, `app/run_eval.py`, `app/calibrate_wake.py`, `scripts/run6_sitl.sh` | the selector's cross-entropy on the decisions with an active milestone only, the solver's losses and gradients the same bit for bit under both settings (control: under `all` the other decisions carry gradient); the flag of those decisions recorded by DAgger, derived for run 5's shards and kept by the cache, which is rebuilt once for it (control: the same stripped cache labelled current is served without it), and data without it refused; a tiny Stage 2 on shards whose only holds follow a completed plan learns to hold near a waypoint under `all` and not under `active`; D15's rule at its bars; progress in metres at every 5 cm gain and at no smaller one, a stop 0.8 m short declared stalled after 2 s (control: latent progress at 60 s declares nothing in 20 s), Proposition 10's bound in metres, and latent progress still the stack's own default, report for report; C0's would-stalls on synthetic recordings (controls: a steady approach and a fast turn make none); run 6's readings R1-R6 at their rules' boundaries and against hand counts, Cochran's Q against a table worked by hand, and reports that flew other settings, other worlds or another shield refused; the defaults run 6 decided (controls: run 5's settings by name, the other gates, the wake calibration and the collection) | 46 |
+| M17 The cortical VLM interface and its multi-rate contract | `contracts/cortical.py`, `contracts/buses.py`, `contracts/rules.py`, `cortex/chat.py`, `cortex/vlm.py`, `cortex/admission.py`, `cortex/worker.py`, `cortex/tape.py`, `cortex/doubles.py`, `cortex/fake_server.py`, `runtime/cortex_link.py`, `runtime/fast_loop.py`, `eval/missions.py`, `eval/realtime.py`, `app/assembly.py` | the contract's types at their bounds, with read-only arrays and frames never copied; the anchoring transform against the embodiment's goal feature (control: anchored at a later pose, off by the travel); one snapshot window per decision, a context before its interrupt and none after a suppressed raise (control: the two-mailbox read takes the newest pose), flights equal with and without it; the chat wire against a local fake server, one body for every endpoint setting, a deadline and a cancellation during prefill ending the call on time (control: without the cancellation), a remote host refused without its opt-in; admission's eight reasons at their boundaries and block 2's bounds within 1 nm (control: without admission a waypoint 30 m out is installed); the failure reply, a superseded call cancelled (control: in order), a hung call handed off at its deadline (control: the heartbeat alone), a hand-off at L4 within one decision; the closed loop at 0.2-20 s by seven faults, every proposal a named outcome and the fast loop chunk for chunk the flight without cortical traffic until the D-bus judged (controls: the token model, supersession); Propositions 9 and 10 against a silent, lying and flooding cortex (control: without `M_max` no L4 in five `T_esc`) and the D-bus's fence and altitude band (control: off, a waypoint 60 m out is flown); the real-time path on the fake simulator | 173 |
 
-Total: 694 tests (four of them check that the YAML files state the defaults), strict `mypy` on 147 source files, `ruff` clean, readiness report 12/12.
+Total: 867 tests (four of them check that the YAML files state the defaults), strict `mypy` on 154 source files, `ruff` clean, readiness report 12/12.
 
 M14, Gazebo and PX4 SITL in the loop, by phase: phase 0 (milestones as poses, the
 per-flight UNCERTAINTY sustain by default; `docs/DECISIONS.md` Y1-Y6, 14 tests), phase A
@@ -96,28 +102,41 @@ expert 194 of 200; the learner 464 of 600 at run 5's settings and 509 with D13 (
 are the code's defaults: evaluations under the geometric gate fly D13 (c), and Stage 2 trains
 the selector on active decisions (J42).
 
+M17, the cortical VLM interface and its multi-rate contract (2026-12-30 and 31; on the L4 two
+read-only blocks and no flight). What was built:
+- the contract a cortex receives and may emit (J43), and one snapshot window per decision that
+  ties a request's snapshot to its latent (J44);
+- a backend-agnostic chat wire for multimodal Gemma 4, loopback by default (J45);
+- admission of a VLM's metric subgoals, with repair and split (J46), at bounds from run 5's
+  held-out goal features, 4.0 m and 0.1 m (J48);
+- a link that answers every request within `T_C^max`, with a plan or an explicit hand-off
+  to L4 (J49).
+
+Run 6's L3 episodes were read (J47): a third of the learners' L3 interrupts got no judged
+reply. Doubles prove the link in closed loop (J50): 70 lockstep flights at 0.2-20 s of
+latency by seven faults, each verdict when the planner's time said, and the fast loop chunk
+for chunk the flight without cortical traffic until the D-bus judged.
+
+Against an adversarial cortex, Propositions 9 and 10 hold, with one exception (J51): a
+cortex that re-issues its plan can keep a mission from L4, because Proposition 10's mission
+bound assumes `M_max`. The D-bus can now enforce `M_max`, and admission's fence and altitude
+band too (J52); all three are opt-in, for live VLM flights and run 7. Default flights are
+unchanged: the 13 arm digests equal `main`'s. Block 3, the load double and its timing
+sweep, is the entry gate for a live Gemma 4 (J53).
+
 ## Next: from pre-training to Stage S1
 
-0. **Run 4: the M13 pilot** (`scripts/pilot.sh` in a new `WORK_DIR`: renderer-2 data from
-   scratch, then Stage 1, `P_down` and Stage 2 per round, the support scale, and `theta_0`,
-   `tau` and `kappa_stale` from held-out flights on the projected and the oracle route).
-   Read in the pilot summary and `docs/DECISIONS.md` (F5-F9):
-   - *Arrival power* of the latent gate at the segment-certified `tau`, on the oracle route
-     (how well the full-size latent resolves places) and the projected route (how close
-     `P_down` comes to it). At CPU scale: 0.28 and 0.00 per segment. The latent and combined
-     gates replace the geometric one only if both hold up.
-   - *False passes after replans* near a waypoint (F8's findings): if they remain, calibrate
-     `tau` on flights that replan along the approach, or keep the combined gate's radius.
-   - *`kappa_stale`* against `D_stale` between held-out worlds: written only below their 5 %
-     quantile (CPU: 0.843 against 0.738, so it stayed 0.5).
-   - *Fallback rate* of `P_down`'s goals (certified 5 %; CPU 3-5 %), and the stop-then-snapshot
-     waits (F1).
-   - *The per-flight UNCERTAINTY sustain* (F2): run 4 took the expert from 49/50 to 50/50 with
-     it, and since Milestone 14 `brain-vpa-calibrate` writes it by default, clamped to 5-25
-     decisions (Y1). The pilot keeps a control arm at the stack's 5
-     (`eval-*-geometric-sustain5`).
-   - The clocked cortex arm (A1.clocked) can fall behind when a replan takes longer than its
-     period; its M8 test flies a world without a blocker.
+0. **Milestone 18: a live VLM.**
+   - Name Gemma 4's variant (E2B or E4B) and its quantisation, and set `cortex_params` from
+     them (J45).
+   - **The entry gate: block 3** on the L4, the load double and its timing-sweep cell (J53).
+     With the planner capped by Proposition 1, the fast loop's 99th-percentile latency may
+     rise by at most 10 % (to 19.1-20.2 ms from run 6's 17.4-18.4 ms), and the timing gates
+     must pass.
+   - Then each server (llama-server, Ollama, vLLM) is checked with Gemma 4 on the chat wire,
+     and the prompt meets a real model.
+   - The first live arm flies in lockstep on the mock plant, then in SITL, with the D-bus's
+     fence, altitude band and `M_max` on (J51, J52).
 1. **The flights that stall** (after run 6: `docs/DECISIONS.md` J41 and J42; the follow-up
    there is exploratory). With D13 (c) the learner flies 84.8 % of 200 test worlds over three
    seeds and the expert 97.0 %. The learner's flights that declare no stall succeed like the
@@ -134,7 +153,14 @@ the selector on active decisions (J42).
      policy flew 17 of 25 with it and 21 without, J42);
    - as before run 6: a retrieval arm (J36; back as A10 once an attitude remedy is measured)
      and a Stage 1 change (levelling the frames or attitude augmentation, Eq. (30)'s targets
-     from (M3)'s estimates), which wait for a Stage 1 study.
+     from (M3)'s estimates), which wait for a Stage 1 study;
+   - from Milestone 17, for run 7:
+     - `M_max` on, above the most milestones any of run 6's flights installed, A1.clocked
+       included (J51);
+     - the D-bus's fence and altitude band on (J52);
+     - the composer at the snapshot's pose, with `t_snap` on the capture time (J43, J44);
+     - a turn bound for admission once live proposals exist (J48);
+     - and why each L1 attempt's 0.5 to the wake gate sends D13 (c)'s flights to L3 (J47).
 2. **Data.** Collect expert and on-policy episodes with `brain-vpa-collect` (M8): iteration 0
    with the expert driving, then DAgger iterations with trained checkpoints; on PX4 SITL in
    Gazebo with `--plant px4_gazebo` (or `brain-vpa-sitl --record` on a running world).
@@ -158,11 +184,12 @@ the selector on active decisions (J42).
 9. **Hypothesis tests H1-H7** of the paper's evaluation plan, paired by seed, with
    `brain-vpa-eval` (M8) once checkpoints and calibration exist.
 
-## Evaluation plan (not yet run)
+## Evaluation plan
 
 The hypotheses H1-H7 and the ablations A1-A10 of the paper are decided by Stage S0 and S1 runs
-with trained models; none has been run. Proposition gates are analytic and are the ones the
-tests above cover.
+with trained models. Runs 4 to 6 flew trained checkpoints in paired evaluations of a few arms,
+which set the code's defaults (J22-J26, J41, J42). None of them decides a hypothesis or a full
+ablation of Table 6. Proposition gates are analytic and are the ones the tests above cover.
 
 M8 provides the harness: a registry of 49 arms covering every variant of Table 6, a paired
 runner, the statistics and the DAgger collector. Arms by what they need:
@@ -183,5 +210,7 @@ episode runs exist since M12.)
 
 ## Out of scope for this release
 
-Trained weights, hardware results, the 7-DoF manipulator preset beyond its `InterfaceSpec`
-(`contracts.manipulator_spec`), and multi-agent operation.
+Hardware results, a live VLM (Milestone 18), the 7-DoF manipulator preset beyond its
+`InterfaceSpec` (`contracts.manipulator_spec`), and multi-agent operation. Run 6's trained
+weights (three seeds, with their calibrations and evaluation reports) are published at
+https://huggingface.co/ylee-sling/Brain-VPA.
