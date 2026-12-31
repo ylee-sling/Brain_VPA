@@ -8,8 +8,9 @@ wired. Design choices that the paper leaves open are listed in `DECISIONS.md`.
 
 ```
 brain_vpa/
-  contracts/            L0  clock.py, packets.py, buses.py, world.py, rules.py, timing.py
-                            (NumPy only; timing.py: run-time histograms, one writer each)
+  contracts/            L0  clock.py, packets.py, buses.py, world.py, rules.py, timing.py,
+                            cortical.py (NumPy only; timing.py: run-time histograms, one
+                            writer each; cortical.py: the cortical contract, Milestone 17)
   numerics.py           L1  k-NN score, small geometry helpers
   threads.py            L1  thread pools: one BLAS thread in k-NN queries, worker plans
   torch_utils.py        L1  typed wrappers of PyTorch calls that lack annotations
@@ -24,7 +25,12 @@ brain_vpa/
     gazebo/                 textures.py, world.py (worlds from scenarios), camera.py (views,
                             depth to points, voxel memory, simulation clock), wire.py (the
                             camera bridge's format; standard library only)
-  cortex/               L2  planner.py, prompt.py, backends.py, text.py, worker.py
+  cortex/               L2  planner.py, prompt.py, backends.py, text.py, worker.py (drains to
+                            the newest request, cancels a superseded call), chat.py (the
+                            OpenAI-compatible chat wire with images), vlm.py (the VLM
+                            planner), admission.py (metric admission of its subgoals),
+                            tape.py (record and replay of chat calls), doubles.py
+                            (planners for drills), fake_server.py (a local chat server)
   basal_ganglia/        L2  selector.py, milestone_fsm.py, escalation.py
   association/          L2  callosum.py, projectors.py, composer.py
   hippocampus/          L2  store.py, episodes.py
@@ -119,11 +125,11 @@ party.
 | Tier | Rate | Code | Owns (single writer) |
 |---|---|---|---|
 | Reflex | `f_b` = 100 Hz | `runtime/reflex_loop.py`, `brainstem/executor.py`, `amygdala/shield.py` | actuator port, efference copy, shield summary `b_t`, "shield active" |
-| Fast loop | `f_d` = 50 Hz | `runtime/fast_loop.py` | X-bus publisher, I-bus raiser, D-bus swap, milestone pointer, ladder, "recover", shield index, pose and latent snapshots, episodic log ring |
+| Fast loop | `f_d` = 50 Hz | `runtime/fast_loop.py` | X-bus publisher, I-bus raiser, D-bus swap, milestone pointer, ladder, "recover", shield index, pose and latent snapshots, the snapshot window, episodic log ring |
 | Governor | `f_g` = 2 Hz | `runtime/governor_loop.py` | governor settings, energy and thermal state, governor source of the stop line |
-| Cortex side | event-driven | `runtime/cortex_link.py` | D-bus submit and keep-alive, cortex subscription of the I-bus, cortical-trace ring |
+| Cortex side | event-driven | `runtime/cortex_link.py` | D-bus submit, keep-alive and hand-off, cortex subscription of the I-bus, cortical-trace ring, plan ledger (deadlines, retries, verdicts) |
 | Hippocampus writer | background | `hippocampus/episodes.py` | episodic store, episode book, sleep pressure |
-| Cortex worker | own process | `cortex/worker.py` | the planner and the text encoder |
+| Cortex worker | own process | `cortex/worker.py` | the planner and the text encoder; the newest request only, a superseded call cancelled |
 | Consolidation | offline, docked | `hippocampus/swr/daemon.py` | registry versions |
 | Slow thread (threaded runs) | `T_d`, governor every `T_g` | `runtime/lockstep.py` (`ThreadedRunner`) | the governor's outputs above; plant supervisor (`supervisor_fallback`) |
 | PX4 link (I/O thread) | 1 ms poll and every datagram | `drivers/mavlink_udp.py`, `embodiments/px4/link.py` | the MAVLink socket; PX4 telemetry, telemetry history and link status mailboxes; the clock map of PX4's time and the link's timing histograms |
@@ -184,13 +190,15 @@ collector can be frozen after the warm-up and kept off while a stack flies.
 
 | Bus | Payload | Sender ensures | Receiver guarantees |
 |---|---|---|---|
-| D-bus, cortex to subcortex | `GoalPacket` (Eq. 11) | typed packet, monotone `k`, `ack` of the interrupt answered, milestones inside the latent support, keep-alive within `T_C^max` | validation of epoch, TTL, staleness (Eq. 37), admissibility and shield feasibility; atomic swap at a chunk boundary; ACK or NACK; the fast loop never blocks |
+| D-bus, cortex to subcortex | `GoalPacket` (Eq. 11) | typed packet, monotone `k`, `ack` of the interrupt answered, milestones inside the latent support, keep-alive within `T_C^max` | validation of epoch, TTL, staleness (Eq. 37), admissibility and shield feasibility; atomic swap at a chunk boundary; ACK or NACK; the fast loop never blocks; opt-in, a fence, an altitude band and `M_max` (J51, J52) |
 | X-bus, fast loop to brainstem | `ExecutionChunk` | age at most `ell_max`; consecutive chunks agree on their overlap | capture-time indexing, cross-fade (Eq. 35), tolerance of `n_miss` missed decisions (Eq. 36), hold on expiry, shield on every tick |
-| I-bus, subcortex to cortex and hippocampus | `InterruptPacket` (Eq. 12) | causes in `C` only, refractory period, hold until resolved | a packet with `ack = j` or an explicit hand-off to the terminal safe behaviour |
+| I-bus, subcortex to cortex and hippocampus | `InterruptPacket` (Eq. 12) | causes in `C` only, refractory period, hold until resolved | a packet with `ack = j` or an explicit hand-off to the terminal safe behaviour (`DBus.hand_off`, fenced by epoch: L4 at the fast loop's next decision; J49) |
 
 A refused goal packet is answered with a NACK and one reason code: `SPEC_MISMATCH`,
 `NON_MONOTONE_K`, `EPOCH_MISMATCH`, `CLOCK_SKEW`, `TTL_EXPIRED`, `LATENT_STALE`, `INADMISSIBLE`,
-`SHIELD_PARAMS_NOT_VERIFIED`, `SHIELD_INFEASIBLE`, `VALIDATOR_FAULT` or `SUPERSEDED_BY_NEWER`.
+`SHIELD_PARAMS_NOT_VERIFIED`, `SHIELD_INFEASIBLE`, `VALIDATOR_FAULT`, `SUPERSEDED_BY_NEWER`, or,
+where the opt-in bounds are on, `OUTSIDE_FENCE`, `OUTSIDE_ALTITUDE` or `MILESTONE_BUDGET` (none
+of the three asks for a fresh interrupt; J51, J52).
 `TTL_EXPIRED` and `LATENT_STALE` also ask the fast loop for a fresh interrupt (J4);
 `SHIELD_INFEASIBLE` makes it raise BLOCKED with `b_t`, so the cortex replans around the obstacle.
 
@@ -231,9 +239,12 @@ apply the stop line, project through the shield, write the actuators.
 
 ## The goal route
 
-The cortex answers a request (snapshot latent `z_snap`, the pose at the snapshot) with every
-remaining milestone. The composer projects each with `P_down(c_text, z_snap, g)`, where `g` is
-the milestone waypoint's goal feature at the snapshot pose (`Embodiment.goal_feature`), and
+The cortex answers a request (snapshot latent `z_snap`; since Milestone 17 also the snapshot
+window's capture pose and frames, J44) with every remaining milestone. The composer projects
+each with `P_down(c_text, z_snap, g)`, where `g` is the milestone waypoint's goal feature
+(`Embodiment.goal_feature`) at `PlanRequest.pose`: the snapshot's pose in lockstep; in real time
+the newest pose when the request is built, which can be a decision later (the composer at the
+snapshot's pose, with `t_snap` on the capture time, is run 7's design; J43, J44), and
 replaces a goal outside the calibrated latent support by the nearest stored latent (G1,
 `goal_support: retrieval`). Later milestones of a packet are therefore projected from an older
 snapshot than their own segment. Training follows the same route: shards record each
@@ -245,6 +256,28 @@ on the goal the frozen `P_down` composes from each decision's recorded snapshot
 The calibration's support scale and the flight calibration of `tau` use the same goals.
 `P_down` lives in the model checkpoint next to the fast loop's state (not in its `state_dict`
 or memory budget) and is read by the composer only.
+
+## The cortical link (Milestone 17)
+
+A request carries the contract of `contracts/cortical.py` (J43): the task, why the cortex is
+asked (`origin`), the snapshot of the decision that raised the interrupt with its keyframes,
+taken from the fast loop's snapshot window (J44), the last verdicts and the reply budget.
+- **The VLM** (`cortex/vlm.py`) renders the request as text and frames on the chat wire (J45)
+  and answers with metric subgoals anchored at a named keyframe's capture pose.
+- **Admission** (`cortex/admission.py`) refuses a plan outside its bounds with reasons for one
+  repair, and splits over-long legs when the repairs run out (J46, J48).
+- **The deadline.** The link answers every request within `T_C^max` from its first sending,
+  with a plan or with the epoch's hand-off on the D-bus, after which the fast loop goes to L4
+  at its next decision (J49).
+- **In real time** the worker process drains to the newest request and cancels a superseded
+  call. The bridge thread sends the governor's pass budget (Proposition 1) and records every
+  request in the plan ledger. A plan's TTL covers its reply time.
+- **In lockstep** a planner on a virtual clock takes its own time (J50).
+- **The receiver's checks.** By default they are Table 4's list. A fence, an altitude band and
+  `M_max` can be turned on (`bus.fence_radius_m`, `bus.altitude_band_m`,
+  `bus.max_milestones`; J51, J52), and live VLM flights turn them on.
+- **A known limitation.** A planner that cannot be cancelled keeps its worker busy: each later
+  request is handed off at its deadline, and restarting the worker is not built (J49).
 
 ## Memory lifecycle
 

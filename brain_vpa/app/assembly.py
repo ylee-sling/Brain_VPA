@@ -35,10 +35,12 @@ from ..contracts.buses import (
     make_buses,
 )
 from ..contracts.clock import ChunkTiming, ManualClock, SystemMonotonicClock, TierSchedule
+from ..contracts.cortical import SnapshotWindow, TaskSpec
 from ..contracts.packets import EnergyThermalState, InterfaceSpec
 from ..contracts.rules import CorticalTrace
 from ..contracts.world import ComputeConfig, GovernorSettings, Pose, Shield, StepRecord
-from ..cortex.planner import Planner
+from ..cortex.chat import VirtualClock
+from ..cortex.planner import Planner, requires_frames, requires_snapshot
 from ..cortex.text import HashTextEncoder, TextEncoder
 from ..diencephalon.hypothalamus.barriers import ThermalBarrier
 from ..diencephalon.hypothalamus.governor import ConfigProfile, Governor, GovernorConfig
@@ -286,6 +288,9 @@ def build_stack(
         shield_index=LatestValue(0, name="shield index", enforce_ownership=enforce_ownership),
         pose=pose_box,
         latent=LatestValue(None, name="latent snapshot", enforce_ownership=enforce_ownership),
+        snapshots=LatestValue(
+            SnapshotWindow(), name="snapshot window", enforce_ownership=enforce_ownership
+        ),
     )
     stop_line = StopLine(("cortex", "governor", "operator"), enforce_ownership=enforce_ownership)
     reflex = ReflexLoop(
@@ -408,6 +413,11 @@ def cortex_service(
     support: LatentSupport | None = None,
     traces: SpscRing[CorticalTrace] | None = None,
     oracle: GoalOracle | None = None,
+    task: TaskSpec | None = None,
+    frames: bool = False,
+    require_snapshot: bool = False,
+    reply_budget_us: int | None = None,
+    ttl_cover: bool = True,
 ) -> CortexService:
     """Cortex-side endpoint of the D-bus and the I-bus for this stack.
 
@@ -415,6 +425,14 @@ def cortex_service(
     ``brain-vpa-train-pdown``), else an untrained one (it proposes the snapshot latent). Its
     waypoint-aware code uses the embodiment's goal feature. ``oracle`` replaces it by goal
     latents from the simulator (Milestone 13 diagnostic arm).
+
+    The service reads the stack's snapshot window (the cortical contract, Milestone 17), so
+    a request carries the snapshot it is made from. ``task`` is the task beside its
+    instruction; ``frames`` passes the snapshots' frames on to the planner (off: none is);
+    ``require_snapshot`` makes the first request wait for the first snapshot (a planner that
+    plans from it; implied by ``frames``). ``reply_budget_us`` is each request's reply budget
+    (default ``T_C^max``) and ``ttl_cover`` lengthens a plan's TTL to cover its reply time
+    (Milestone 17, phase C; see :class:`~brain_vpa.runtime.cortex_link.CortexService`).
     """
     spec = stack.spec
     p_down = projector if projector is not None else stack.models.goal_projector
@@ -430,6 +448,12 @@ def cortex_service(
         pose=stack.ports.pose,
         snapshot=stack.ports.latent,
         traces=traces if traces is not None else stack.traces,
+        snapshots=stack.ports.snapshots,
+        task=task,
+        frames=frames,
+        require_snapshot=require_snapshot,
+        reply_budget_us=reply_budget_us,
+        ttl_cover=ttl_cover,
     )
 
 
@@ -445,10 +469,30 @@ def attach_cortex(
     base_latency_us: int = 100_000,
     invocation: CortexInvocation | None = None,
     oracle: GoalOracle | None = None,
+    task: TaskSpec | None = None,
+    frames: bool = False,
+    require_snapshot: bool = False,
+    reply_budget_us: int | None = None,
+    retry_interval_us: int = 1_000_000,
+    ttl_cover: bool = True,
+    planner_clock: VirtualClock | None = None,
 ) -> InlineCortexLink:
     """Attach an in-process cortex for lockstep runs (Stage S0); ``invocation`` selects when
-    it answers (ablation A1; default: every interrupt, at once). ``oracle``: see
-    :func:`cortex_service`."""
+    it answers (ablation A1; default: every interrupt, at once). ``oracle``, ``task``,
+    ``frames``, ``require_snapshot``, ``reply_budget_us`` and ``ttl_cover``: see
+    :func:`cortex_service`; ``retry_interval_us`` and ``planner_clock``: see
+    :class:`~brain_vpa.runtime.cortex_link.InlineCortexLink`.
+
+    A planner that plans from the snapshot (``requires_snapshot``, a VLM) is attached only with
+    ``require_snapshot=True``, and one that reads its frames only with ``frames=True``, stated
+    here: the service's own ``frames`` implies the snapshot, the attachment does not (Milestone
+    17). Both raise ``ValueError`` otherwise."""
+    if requires_frames(planner) and not frames:
+        raise ValueError("this planner reads the snapshot's frames: attach it with frames=True")
+    if requires_snapshot(planner) and not require_snapshot:
+        raise ValueError(
+            "this planner plans from the snapshot: attach it with require_snapshot=True"
+        )
     service = cortex_service(
         stack,
         instruction=instruction,
@@ -456,6 +500,11 @@ def attach_cortex(
         support=support,
         traces=traces,
         oracle=oracle,
+        task=task,
+        frames=frames,
+        require_snapshot=require_snapshot,
+        reply_budget_us=reply_budget_us,
+        ttl_cover=ttl_cover,
     )
     link = InlineCortexLink(
         service,
@@ -464,6 +513,8 @@ def attach_cortex(
         settings=stack.ports.settings if stack.governor is not None else None,
         base_latency_us=base_latency_us,
         invocation=invocation,
+        retry_interval_us=retry_interval_us,
+        planner_clock=planner_clock,
     )
     stack.cortex = link
     stack.background.append(link)

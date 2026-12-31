@@ -19,6 +19,7 @@ import numpy as np
 import numpy.typing as npt
 
 from .clock import as_count, as_duration_us
+from .cortical import CortexSnapshot, PlanVerdict, TaskSpec
 from .packets import (
     AllostaticEnvelope,
     FloatArray,
@@ -185,7 +186,33 @@ class MilestoneSpec:
 
 @dataclass(frozen=True, slots=True, eq=False)
 class PlanRequest:
-    """Input of ``C_Theta`` (Eq. 9): instruction, snapshot and the interrupt being answered."""
+    """Input of ``C_Theta`` (Eq. 9): instruction, snapshot and the interrupt being answered.
+
+    Attributes:
+        instruction: the task instruction ``x_lang``.
+        epoch: the epoch the plan acknowledges (``ack``; 0 before any interrupt).
+        t_us: the plan's ``t_snap`` [us]: the time of the decision that raised ``interrupt``,
+            or the capture time of the snapshot for a request that answers none.
+        z_snap: latent of the snapshot, shape ``(d,)``, latent dtype.
+        interrupt: the interrupt being answered, or ``None``.
+        pose: the vehicle's pose when the request was built (the newest one published).
+        retrieved: related past episodes as text.
+
+    Attributes of the cortical contract (Milestone 17; a planner that ignores them plans as
+    before):
+        snapshot: the snapshot the plan is made from: the decision that raised ``interrupt``,
+            or the newest decision for a request that answers none. Its pose is the pose at
+            its capture, where ``pose`` above may belong to a later decision; ``None`` when the
+            subcortex published none or no longer holds it.
+        keyframes: the snapshots of ``interrupt.keyframes``, in their order: one for each
+            keyframe that carries a frame handle (``frame_id >= 0``), found by that handle.
+        task: the task beside its instruction, or ``None``.
+        origin: why the interrupt was requested, as ``"kind:detail"`` (see
+            :class:`~brain_vpa.contracts.cortical.InterruptContext`); empty when unknown.
+        feedback: the D-bus's last verdicts on this cortex's plans, oldest first (phase C).
+        reply_budget_us: the time the plan may take from its request [us]: the deadline of
+            the reply (``T_C^max`` by default), or ``None`` for the planner's own budget.
+    """
 
     instruction: str
     epoch: int
@@ -194,6 +221,33 @@ class PlanRequest:
     interrupt: InterruptPacket | None = None
     pose: Pose | None = None
     retrieved: tuple[str, ...] = ()
+    snapshot: CortexSnapshot | None = None
+    keyframes: tuple[CortexSnapshot, ...] = ()
+    task: TaskSpec | None = None
+    origin: str = ""
+    feedback: tuple[PlanVerdict, ...] = ()
+    reply_budget_us: int | None = None
+
+    def __post_init__(self) -> None:
+        feedback = tuple(self.feedback)
+        if not all(isinstance(item, PlanVerdict) for item in feedback):
+            raise PacketValidationError("feedback: every entry must be a PlanVerdict")
+        object.__setattr__(self, "feedback", feedback)
+        if self.reply_budget_us is not None:
+            budget = self.reply_budget_us
+            if isinstance(budget, bool) or not isinstance(budget, (int, np.integer)) or budget <= 0:
+                raise PacketValidationError("reply_budget_us: expected a positive int [us]")
+            object.__setattr__(self, "reply_budget_us", int(budget))
+        if self.snapshot is not None and not isinstance(self.snapshot, CortexSnapshot):
+            raise PacketValidationError("snapshot: expected a CortexSnapshot")
+        keyframes = tuple(self.keyframes)
+        if not all(isinstance(frame, CortexSnapshot) for frame in keyframes):
+            raise PacketValidationError("keyframes: every entry must be a CortexSnapshot")
+        object.__setattr__(self, "keyframes", keyframes)
+        if self.task is not None and not isinstance(self.task, TaskSpec):
+            raise PacketValidationError("task: expected a TaskSpec")
+        if not isinstance(self.origin, str):
+            raise PacketValidationError("origin: expected a string")
 
 
 @dataclass(frozen=True, slots=True, eq=False)

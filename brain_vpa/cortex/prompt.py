@@ -43,7 +43,16 @@ from ..contracts.rules import (
 )
 from .planner import PlanError
 
-__all__ = ["PlanDefaults", "extract_json", "parse_plan", "render_request"]
+__all__ = [
+    "PlanDefaults",
+    "PlanFields",
+    "extract_json",
+    "parse_number",
+    "parse_plan",
+    "parse_plan_fields",
+    "parse_shield_index",
+    "render_request",
+]
 
 SCHEMA_HINT = (
     '{"milestones":[{"description":"...","waypoint":[x,y,z,yaw],"dwell_timeout_s":20}],'
@@ -152,6 +161,11 @@ def _integer(value: Any, name: str, *, low: int = 0, high: int | None = None) ->
     if value < low or (high is not None and value > high):
         raise PlanError(f"{name}={value} is out of range")
     return value
+
+
+def parse_number(value: Any, name: str, *, low: float | None = None) -> float:
+    """A finite JSON number as a float (``PlanError`` otherwise), at least ``low``."""
+    return _number(value, name, low=low)
 
 
 def _band_rows(
@@ -278,22 +292,26 @@ def _rule(item: Any, spec: InterfaceSpec, request: PlanRequest, n_milestones: in
     )
 
 
-def parse_plan(
-    text: str,
-    spec: InterfaceSpec,
-    request: PlanRequest,
-    defaults: PlanDefaults,
-    *,
-    tokens: int = 0,
-) -> PlanResponse:
-    """Parse and validate a planner reply. Raises :class:`PlanError` on any defect."""
-    data = extract_json(text)
-    raw = data.get("milestones")
-    if not isinstance(raw, list) or not raw:
-        raise PlanError("milestones must be a non-empty list")
-    if len(raw) > defaults.max_milestones:
-        raise PlanError(f"at most {defaults.max_milestones} milestones are allowed")
-    milestones = tuple(_milestone(item, i, spec, defaults) for i, item in enumerate(raw))
+@dataclass(frozen=True, slots=True)
+class PlanFields:
+    """The plan-level fields of a reply that every planner's schema shares (Milestone 17).
+
+    Attributes:
+        enabled_primitives: primitive tokens of ``mask_k``, or None for all.
+        envelope: the allostatic envelope ``B``.
+        ttl_us: time to live [us].
+    """
+
+    enabled_primitives: tuple[int, ...] | None
+    envelope: AllostaticEnvelope
+    ttl_us: int
+
+
+def parse_plan_fields(
+    data: dict[str, Any], spec: InterfaceSpec, defaults: PlanDefaults
+) -> PlanFields:
+    """``enabled_primitives``, ``envelope`` and ``ttl_s`` of a reply, in that order, with the
+    defaults for the ones left out. Raises :class:`PlanError` on any defect."""
     enabled = None
     if data.get("enabled_primitives") is not None:
         raw_enabled = data["enabled_primitives"]
@@ -323,20 +341,43 @@ def parse_plan(
     ttl_us = defaults.ttl_us
     if data.get("ttl_s") is not None:
         ttl_us = round(_number(data["ttl_s"], "ttl_s", low=0.1) * 1e6)
+    return PlanFields(enabled, envelope, ttl_us)
+
+
+def parse_shield_index(data: dict[str, Any], spec: InterfaceSpec) -> int:
+    """``shield_param_index`` of a reply (0 when left out), an index into ``Xi``."""
+    return _integer(
+        data.get("shield_param_index", 0), "shield_param_index", high=spec.n_shield_param_sets - 1
+    )
+
+
+def parse_plan(
+    text: str,
+    spec: InterfaceSpec,
+    request: PlanRequest,
+    defaults: PlanDefaults,
+    *,
+    tokens: int = 0,
+) -> PlanResponse:
+    """Parse and validate a planner reply. Raises :class:`PlanError` on any defect."""
+    data = extract_json(text)
+    raw = data.get("milestones")
+    if not isinstance(raw, list) or not raw:
+        raise PlanError("milestones must be a non-empty list")
+    if len(raw) > defaults.max_milestones:
+        raise PlanError(f"at most {defaults.max_milestones} milestones are allowed")
+    milestones = tuple(_milestone(item, i, spec, defaults) for i, item in enumerate(raw))
+    fields = parse_plan_fields(data, spec, defaults)
     try:
         rule = None
         if data.get("rule") is not None:
             rule = _rule(data["rule"], spec, request, len(milestones))
         return PlanResponse(
             milestones=milestones,
-            envelope=envelope,
-            enabled_primitives=enabled,
-            shield_param_index=_integer(
-                data.get("shield_param_index", 0),
-                "shield_param_index",
-                high=spec.n_shield_param_sets - 1,
-            ),
-            ttl_us=ttl_us,
+            envelope=fields.envelope,
+            enabled_primitives=fields.enabled_primitives,
+            shield_param_index=parse_shield_index(data, spec),
+            ttl_us=fields.ttl_us,
             rule=rule,
             tokens=tokens,
         )

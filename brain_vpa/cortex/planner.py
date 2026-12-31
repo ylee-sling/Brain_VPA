@@ -18,14 +18,22 @@ yaw is the bearing of the leg that approaches it, from the snapshot pose or from
 milestone before it, and a sidestep's yaw is the heading of its own leg. A vehicle that faces
 its direction of travel then arrives facing the waypoint's yaw, so the goal view, the gate's
 yaw test and ``P_down``'s target agree.
+
+What a planner needs from its requests (Milestone 17). A planner that plans from the snapshot
+(``requires_snapshot``) or reads its frames (``requires_frames``) says so in a class or function
+attribute; :func:`requires_snapshot` and :func:`requires_frames` read it, and the assembly
+refuses to attach such a planner to a cortex service that does not provide them. A planner
+that can be cancelled (another thread superseding its request) has ``cancel()``.
+:class:`FallbackPlanner` tries planners in order: a VLM, then a deterministic one.
 """
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import math
-from collections.abc import Sequence
-from typing import Protocol
+from collections.abc import Callable, Iterator, Sequence
+from typing import Any, Protocol, TypeVar
 
 import numpy as np
 
@@ -35,11 +43,21 @@ from ..contracts.world import Pose, leg_bearing
 
 __all__ = [
     "SIDESTEP",
+    "CallScope",
+    "FallbackPlanner",
+    "MissingSnapshot",
     "MockCortex",
+    "PlanCancelled",
     "PlanError",
+    "PlanTimeout",
     "Planner",
     "PreconditionPlanner",
+    "bound_call",
+    "cancel_planner",
     "mission_planner",
+    "planner_requirements",
+    "requires_frames",
+    "requires_snapshot",
 ]
 
 Waypoint = tuple[float, float, float, float]
@@ -52,10 +70,90 @@ class PlanError(RuntimeError):
     """The planner could not produce a valid plan for this request."""
 
 
+class PlanTimeout(PlanError):
+    """The planner ran past its deadline (its own reply budget)."""
+
+
+class PlanCancelled(PlanError):
+    """The plan was cancelled before it was done: its request was superseded. Not a failure of
+    the planner, so a :class:`FallbackPlanner` does not try the next one."""
+
+
+class MissingSnapshot(PlanError):
+    """A planner that plans from the snapshot, or reads its frames, got a request without them
+    (a cortex service built without ``require_snapshot`` or ``frames``)."""
+
+
 class Planner(Protocol):
     """Black-box planner. May take seconds; it is never called from the fast or reflex tier."""
 
     def plan(self, request: PlanRequest) -> PlanResponse: ...
+
+
+def requires_snapshot(planner: object) -> bool:
+    """Whether ``planner`` (an instance, a class or a factory) plans from the request's
+    snapshot: its ``requires_snapshot`` attribute, False without one."""
+    return bool(getattr(planner, "requires_snapshot", False))
+
+
+def requires_frames(planner: object) -> bool:
+    """Whether ``planner`` reads the snapshot's frames: its ``requires_frames`` attribute."""
+    return bool(getattr(planner, "requires_frames", False))
+
+
+def cancel_planner(planner: object) -> bool:
+    """Cancel the plan ``planner`` is working on, if it can be cancelled; whether it could."""
+    cancel = getattr(planner, "cancel", None)
+    if not callable(cancel):
+        return False
+    cancel()
+    return True
+
+
+class CallScope(Protocol):
+    """A caller's hold on one plan: its cancellation and its deadline
+    (:class:`~brain_vpa.cortex.chat.CallControl` is one)."""
+
+    @property
+    def cancelled(self) -> bool: ...
+
+    def on_cancel(self, hook: Callable[[], None]) -> Callable[[], None]: ...
+
+    def remaining_us(self) -> int | None: ...
+
+
+@contextlib.contextmanager
+def bound_call(planner: object, scope: CallScope) -> Iterator[None]:
+    """Bind ``scope`` to the next plan of ``planner`` for the duration of the block: cancelling
+    the scope cancels that plan, and the plan ends by the scope's deadline. The scope exists
+    before the plan starts, so a cancellation can never miss its call or reach the next one (a
+    worker cancels the call it means). A planner that cannot be bound plans as before."""
+    bind = getattr(planner, "bind_scope", None)
+    if not callable(bind):
+        yield
+        return
+    bind(scope)
+    try:
+        yield
+    finally:
+        bind(None)
+
+
+_Factory = TypeVar("_Factory", bound=Callable[..., Any])
+
+
+def planner_requirements(
+    *, snapshot: bool = False, frames: bool = False
+) -> Callable[[_Factory], _Factory]:
+    """Mark a planner factory (a ``"module:callable"`` a cortex worker builds its planner with)
+    with what its planner needs, so that the flying process can check the cortex service before
+    it starts the worker. Frames imply the snapshot."""
+
+    def mark(factory: _Factory) -> _Factory:
+        vars(factory).update(requires_snapshot=snapshot or frames, requires_frames=frames)
+        return factory
+
+    return mark
 
 
 class MockCortex:
@@ -278,11 +376,32 @@ class MockCortex:
 
 class PreconditionPlanner:
     """Planner wrapper that attaches a symbolic precondition to every milestone (A5); with the
-    pose test of ``brain_vpa.eval.missions.goal_precondition`` it is the geometric gate."""
+    pose test of ``brain_vpa.eval.missions.goal_precondition`` it is the geometric gate. It needs
+    what its planner needs and cancels what its planner works on."""
 
     def __init__(self, inner: Planner, precondition: SymbolicPrecondition) -> None:
         self._inner = inner
         self._precondition = precondition
+
+    @property
+    def requires_snapshot(self) -> bool:
+        return requires_snapshot(self._inner)
+
+    @property
+    def requires_frames(self) -> bool:
+        return requires_frames(self._inner)
+
+    def cancel(self) -> None:
+        cancel_planner(self._inner)
+
+    def bind_scope(self, scope: CallScope | None) -> None:
+        bind = getattr(self._inner, "bind_scope", None)
+        if callable(bind):
+            bind(scope)
+
+    def last_call(self) -> dict[str, Any]:
+        report = getattr(self._inner, "last_call", None)
+        return dict(report()) if callable(report) else {}
 
     def plan(self, request: PlanRequest) -> PlanResponse:
         response = self._inner.plan(request)
@@ -290,6 +409,94 @@ class PreconditionPlanner:
             dataclasses.replace(ms, precondition=self._precondition) for ms in response.milestones
         )
         return dataclasses.replace(response, milestones=milestones)
+
+
+class FallbackPlanner:
+    """Planners tried in order until one answers (Milestone 17): a VLM, then a deterministic
+    planner, so that a request always gets a plan when any planner has one.
+
+    ``PlanCancelled`` ends the chain at once: the request was superseded, and no planner should
+    answer it. Any other ``PlanError`` (a timeout, no admissible plan, a transport error) moves
+    on to the next planner. When every planner fails, the chain raises ``PlanError`` with each
+    one's reason.
+
+    A deterministic planner after a VLM plans from its own last plan: :class:`MockCortex`, never
+    asked while the VLM answered, gives the mission's remaining waypoints from the start, which
+    for a mission with one goal (run 6's) is the goal.
+
+    Attributes:
+        names: a name per planner, for reports.
+        last_index: the planner that answered the last request, or None (none answered).
+        answered: requests answered, per planner.
+        failures: requests that no planner answered.
+        errors: the last few reasons a planner failed, as ``"name: reason"``.
+    """
+
+    def __init__(self, planners: Sequence[Planner], *, names: Sequence[str] | None = None) -> None:
+        if not planners:
+            raise ValueError("a fallback chain needs at least one planner")
+        self._planners = tuple(planners)
+        self.names = (
+            tuple(names) if names is not None else tuple(type(p).__name__ for p in self._planners)
+        )
+        if len(self.names) != len(self._planners) or len(set(self.names)) != len(self.names):
+            raise ValueError("give one distinct name per planner")
+        self.last_index: int | None = None
+        self.answered = [0] * len(self._planners)
+        self.failures = 0
+        self.errors: list[str] = []
+
+    @property
+    def planners(self) -> tuple[Planner, ...]:
+        return self._planners
+
+    @property
+    def requires_snapshot(self) -> bool:
+        return any(requires_snapshot(p) for p in self._planners)
+
+    @property
+    def requires_frames(self) -> bool:
+        return any(requires_frames(p) for p in self._planners)
+
+    def cancel(self) -> None:
+        """Cancel whatever the planners are working on."""
+        for planner in self._planners:
+            cancel_planner(planner)
+
+    def bind_scope(self, scope: CallScope | None) -> None:
+        """Bind ``scope`` to every planner of the chain that can be bound."""
+        for planner in self._planners:
+            bind = getattr(planner, "bind_scope", None)
+            if callable(bind):
+                bind(scope)
+
+    def last_call(self) -> dict[str, Any]:
+        """Which planner answered the last request (None: none did) and what it reports."""
+        index = self.last_index
+        if index is None:
+            return {"planner": None}
+        report = getattr(self._planners[index], "last_call", None)
+        details = dict(report()) if callable(report) else {}
+        return {"planner": self.names[index], "fallback": index > 0, **details}
+
+    def plan(self, request: PlanRequest) -> PlanResponse:
+        reasons: list[str] = []
+        for index, (name, planner) in enumerate(zip(self.names, self._planners, strict=True)):
+            try:
+                response = planner.plan(request)
+            except PlanCancelled:
+                self.last_index = None
+                raise
+            except PlanError as exc:
+                reasons.append(f"{name}: {exc}")
+                self.errors = [*self.errors, reasons[-1]][-16:]
+                continue
+            self.last_index = index
+            self.answered[index] += 1
+            return response
+        self.last_index = None
+        self.failures += 1
+        raise PlanError("every planner failed: " + "; ".join(reasons))
 
 
 def mission_planner(

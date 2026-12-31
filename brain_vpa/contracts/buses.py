@@ -78,6 +78,7 @@ from .packets import (
 from .timing import DurationHistogram
 
 __all__ = [
+    "METRIC_TOLERANCE_M",
     "AdmissibilityCheck",
     "BusSet",
     "ChunkWindow",
@@ -86,6 +87,7 @@ __all__ = [
     "DBusStats",
     "FeedbackKind",
     "GoalFeedback",
+    "HandOff",
     "IBus",
     "IBusStats",
     "IBusSubscription",
@@ -746,6 +748,12 @@ class NackReason(enum.Enum):
     VALIDATOR_FAULT = "validator_fault"  #: an injected check raised; refused fail-closed
     SUPERSEDED_BY_NEWER = "superseded_by_newer"  #: valid, but a newer valid packet arrived
     #: at the same chunk boundary
+    #: a waypoint farther from the odometry origin than the fence (opt-in, Milestone 17)
+    OUTSIDE_FENCE = "outside_fence"
+    #: a waypoint outside the altitude band (opt-in, Milestone 17)
+    OUTSIDE_ALTITUDE = "outside_altitude"
+    #: the mission's milestones would exceed ``M_max`` (Proposition 10; opt-in, Milestone 17)
+    MILESTONE_BUDGET = "milestone_budget"
 
 
 #: Refusals after which the plan cannot be repaired under the same snapshot: the paper
@@ -757,6 +765,10 @@ _FRESH_INTERRUPT_REASONS: Final[frozenset[NackReason]] = frozenset(
 #: replanning): the subcortex raises ``BLOCKED`` with ``b_t``. Without it, a refused first
 #: plan leaves the fast loop with no plan and no interrupt for the rest of the mission.
 _REPLAN_BLOCKED_REASONS: Final[frozenset[NackReason]] = frozenset({NackReason.SHIELD_INFEASIBLE})
+#: How far past the fence or the altitude band a waypoint may lie and still be met [m]: goal
+#: features are float32, which rounds a waypoint at the 50 m fence by a few micrometres, so a
+#: waypoint admission placed on a bound stays inside it.
+METRIC_TOLERANCE_M: Final = 1e-3
 
 
 class FeedbackKind(enum.Enum):
@@ -866,6 +878,21 @@ class DBusConfig:
             rests on the shield alone (Proposition 9).
         pending_capacity: goal packets the cortex may queue between chunk boundaries.
         feedback_capacity: ACK/NACK records kept for a cortex that is slow to poll.
+        fence_radius_m: refuse a packet with a waypoint (its goal features read as
+            ``(x, y, z, ...)`` in the odometry frame, the quadrotor's) farther from the
+            odometry origin than this, horizontally [m] (``OUTSIDE_FENCE``). Admission applies
+            the same fence on the cortex's side; this is the receiver's own copy, for a cortex
+            that skips admission. None (the default) checks no fence, as before Milestone 17.
+        altitude_band_m: refuse a packet with a waypoint below the first or above the second
+            altitude [m] (``OUTSIDE_ALTITUDE``); None (the default) checks no band. Both bounds
+            are met within ``METRIC_TOLERANCE_M`` (goal features are float32) and are checked
+            after the shield's (A3), before ``max_milestones``.
+        max_milestones: ``M_max`` of Proposition 10's mission bound, enforced by the receiver:
+            a packet whose milestones would bring the ones installed in this mission (this
+            D-bus's life) above it is refused (``MILESTONE_BUDGET``), after every other check.
+            None (the default) leaves the bound to the cortex, as before Milestone 17: a cortex
+            that keeps installing plans restarts the progress record with each and can keep a
+            mission from ever reaching L4.
     """
 
     kappa_stale: float
@@ -874,6 +901,9 @@ class DBusConfig:
     refuse_unobserved_sector: bool = False
     pending_capacity: int = 4
     feedback_capacity: int = 16
+    fence_radius_m: float | None = None
+    altitude_band_m: tuple[float, float] | None = None
+    max_milestones: int | None = None
 
     def __post_init__(self) -> None:
         kappa = float(self.kappa_stale)
@@ -897,6 +927,23 @@ class DBusConfig:
             "feedback_capacity",
             as_count(self.feedback_capacity, "feedback_capacity", minimum=1),
         )
+        if self.fence_radius_m is not None:
+            fence = float(self.fence_radius_m)
+            if not math.isfinite(fence) or fence <= 0.0:
+                raise ValueError(f"fence_radius_m must be finite and > 0, got {fence}")
+            object.__setattr__(self, "fence_radius_m", fence)
+        if self.altitude_band_m is not None:
+            band = tuple(float(v) for v in self.altitude_band_m)
+            if len(band) != 2 or not all(map(math.isfinite, band)) or not band[0] < band[1]:
+                raise ValueError(
+                    f"altitude_band_m must be (lowest, highest) with lowest < highest, got "
+                    f"{self.altitude_band_m}"
+                )
+            object.__setattr__(self, "altitude_band_m", band)
+        if self.max_milestones is not None:
+            object.__setattr__(
+                self, "max_milestones", as_count(self.max_milestones, "max_milestones", minimum=1)
+            )
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -938,6 +985,33 @@ class DBusStats:
     refused: dict[NackReason, int]
     feedback_dropped: int
     submit_rejected: int
+    hand_offs: int = 0
+    stale_hand_offs: int = 0
+    milestones_installed: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class HandOff:
+    """The cortex has no plan for an epoch: the explicit hand-off to the terminal safe behavior
+    of Table 4 (the I-bus's guarantee: a goal packet with ``ack = j`` or this). The fast loop
+    takes it at its next decision, for its current epoch only (epoch fencing), and goes to L4.
+
+    Attributes:
+        epoch: the epoch handed off (0: the first plan, before any interrupt).
+        t_us: when the cortex gave up [us].
+        reason: why (the planner's last error, or the reply's deadline).
+    """
+
+    epoch: int
+    t_us: int
+    reason: str = ""
+
+    def __post_init__(self) -> None:
+        if isinstance(self.epoch, bool) or not isinstance(self.epoch, int) or self.epoch < 0:
+            raise ValueError("epoch must be an int >= 0")
+        object.__setattr__(self, "t_us", as_timestamp_us(self.t_us, "t_us"))
+        if not isinstance(self.reason, str):
+            raise TypeError("reason must be a string")
 
 
 @dataclass(frozen=True, slots=True)
@@ -961,7 +1035,9 @@ class DBus:
     store, and only if all of the following hold (Algorithm 1 line 24; Section 3.4.2 A4):
     it is well-typed for the embodiment, ``k`` is monotone, ``ack == j``, its age is
     within TTL, ``D_stale <= kappa_stale``, its milestones are admissible, ``xi_Pi`` is in
-    ``Xi``, and its first milestone does not lie in a blocked sector. Otherwise the
+    ``Xi``, and its first milestone does not lie in a blocked sector. Where the configuration
+    asks for them (Milestone 17, opt-in), its waypoints also lie inside the fence and the
+    altitude band, and the mission's milestones stay within ``M_max``. Otherwise the
     current behavior is kept and a NACK with the first failing reason is returned.
 
     Args:
@@ -985,6 +1061,12 @@ class DBus:
         t0_us: int,
         enforce_ownership: bool = True,
     ) -> None:
+        bounded = config.fence_radius_m is not None or config.altitude_band_m is not None
+        if bounded and spec.d_goal_feature < 3:
+            raise ValueError(
+                f"a fence or an altitude band reads waypoints (x, y, z, ...) from the goal"
+                f" features; this embodiment's are {spec.d_goal_feature} wide"
+            )
         self._spec = spec
         self._schedule = schedule
         self._config = config
@@ -1006,7 +1088,14 @@ class DBus:
         )
         self._highest_k = -1
         self._installed = 0
+        self._milestones_installed = 0
         self._refused: dict[NackReason, int] = {r: 0 for r in NackReason}
+        self._hand_off: LatestValue[HandOff | None] = LatestValue(
+            None, name="D-bus hand-off", enforce_ownership=enforce_ownership
+        )
+        self._hand_off_taken: HandOff | None = None  # the fast loop's: the newest it judged
+        self._hand_offs = 0
+        self._stale_hand_offs = 0
 
     @property
     def config(self) -> DBusConfig:
@@ -1031,6 +1120,15 @@ class DBus:
         """Next unread ACK or NACK, or ``None``. Never blocks."""
         return self._feedback.try_pop()
 
+    def hand_off(self, epoch: int, now_us: int, reason: str = "") -> HandOff:
+        """Tell the subcortex there is no plan for ``epoch`` (Table 4): it goes to L4 at its
+        next decision if ``epoch`` is still its current one. A hand-off is a reply, so it
+        counts as contact. Never blocks; the newest hand-off replaces an older one unread."""
+        record = HandOff(epoch, now_us, reason)
+        self._hand_off.publish(record)
+        self._contact.publish(record.t_us)
+        return record
+
     # -- any thread -------------------------------------------------------
     def active(self) -> GoalPacket | None:
         """The installed goal packet, or ``None`` before the first installation."""
@@ -1040,6 +1138,20 @@ class DBus:
     def link_age_us(self, now_us: int) -> int:
         """Time since the cortex last made contact [us]."""
         return max(0, as_timestamp_us(now_us, "now_us") - self._contact.read())
+
+    def take_hand_off(self, epoch: int) -> HandOff | None:
+        """The cortex's newest hand-off if it is new and for ``epoch``, the receiver's current
+        epoch; a hand-off for an older epoch is stale (a newer interrupt has superseded it) and
+        is counted and ignored. Fast-loop thread only."""
+        record = self._hand_off.read()
+        if record is None or record is self._hand_off_taken:
+            return None
+        self._hand_off_taken = record
+        if record.epoch != epoch:
+            self._stale_hand_offs += 1
+            return None
+        self._hand_offs += 1
+        return record
 
     def link_expired(self, now_us: int) -> bool:
         """True iff the cortex has been silent for longer than ``T_C^max``; the fast loop
@@ -1111,6 +1223,7 @@ class DBus:
             )
         self._active.publish(winner)
         self._installed += 1
+        self._milestones_installed += int(winner.z_goals.shape[0])
         ack = GoalFeedback(
             kind=FeedbackKind.ACK,
             k=winner.k,
@@ -1125,7 +1238,13 @@ class DBus:
 
     def stats(self) -> DBusStats:
         return DBusStats(
-            self._installed, dict(self._refused), self._feedback.rejected, self._pending.rejected
+            self._installed,
+            dict(self._refused),
+            self._feedback.rejected,
+            self._pending.rejected,
+            self._hand_offs,
+            self._stale_hand_offs,
+            self._milestones_installed,
         )
 
     # -- validation pipeline (order is part of the contract) ---------------
@@ -1149,6 +1268,8 @@ class DBus:
             self._check_admissible,
             self._check_shield_params,
             self._check_shield_feasible,
+            self._check_metric_bounds,
+            self._check_milestone_budget,
         ):
             verdict = check(packet, ctx)
             if verdict.reason is not None:
@@ -1220,6 +1341,40 @@ class DBus:
                 NackReason.SHIELD_PARAMS_NOT_VERIFIED,
                 f"xi_Pi={packet.shield_param_index} is outside the pre-verified set"
                 f" of size {self._spec.n_shield_param_sets}",
+            )
+        return _ACCEPT
+
+    def _check_metric_bounds(self, packet: GoalPacket, ctx: SwapContext) -> _Verdict:
+        fence, band = self._config.fence_radius_m, self._config.altitude_band_m
+        points = packet.goal_features
+        if points is None or (fence is None and band is None):
+            return _ACCEPT
+        for i, row in enumerate(points.astype(np.float64)):
+            x, y, z = (float(v) for v in row[:3])
+            radius = math.hypot(x, y)
+            if fence is not None and radius > fence + METRIC_TOLERANCE_M:
+                return _Verdict(
+                    NackReason.OUTSIDE_FENCE,
+                    f"milestone {i + 1} lies {radius:.3f} m from the origin, outside the fence"
+                    f" of {fence:.3f} m",
+                )
+            if band is not None and not (
+                band[0] - METRIC_TOLERANCE_M <= z <= band[1] + METRIC_TOLERANCE_M
+            ):
+                return _Verdict(
+                    NackReason.OUTSIDE_ALTITUDE,
+                    f"milestone {i + 1} at {z:.3f} m is outside {band[0]:.3f}-{band[1]:.3f} m",
+                )
+        return _ACCEPT
+
+    def _check_milestone_budget(self, packet: GoalPacket, ctx: SwapContext) -> _Verdict:
+        budget = self._config.max_milestones
+        count = int(packet.z_goals.shape[0])
+        if budget is not None and self._milestones_installed + count > budget:
+            return _Verdict(
+                NackReason.MILESTONE_BUDGET,
+                f"{count} more milestones after {self._milestones_installed} installed exceed"
+                f" M_max={budget}",
             )
         return _ACCEPT
 

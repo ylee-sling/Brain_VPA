@@ -67,7 +67,7 @@ import tempfile
 import threading
 import time
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
@@ -84,6 +84,8 @@ from ..contracts.clock import SystemMonotonicClock
 from ..contracts.packets import InterfaceSpec
 from ..contracts.rules import MilestoneSpec, PlanRequest
 from ..contracts.timing import HistogramSnapshot, TimingRecorder
+from ..cortex.planner import requires_frames, requires_snapshot
+from ..cortex.worker import resolve
 from ..diencephalon.thalamus.ood import OodMonitor
 from ..drivers.gz_camera import DepthShadow, GazeboCameraReceiver
 from ..drivers.mavlink_udp import MavlinkUdpDriver
@@ -115,6 +117,7 @@ from .missions import (
     mission_base_stack,
     mission_precondition,
     mission_stack,
+    mission_task,
     mock_plant,
 )
 from .recorder import RunLog, RunRecorder
@@ -1228,13 +1231,20 @@ def realtime_mission_stack(
     oracle: GoalOracle | None = None,
     device: DeviceProfile = ORIN_NANO_SUPER_8GB,
     base_latency_us: int = 100_000,
+    planner_path: str | None = None,
+    planner_kwargs: Mapping[str, Any] | None = None,
 ) -> Stack:
     """The stack of one real-time mission on ``adapter``: the arm's options as
     :func:`~brain_vpa.eval.missions.mission_stack` applies them, and a process cortex
     (``stack.cortex``; not started) that plans the scenario's waypoints with the arm's
     precondition, composes goals with ``P_down`` (or ``oracle`` on the oracle route) and waits
     out the deliberation time of the lockstep cortex (``base_latency_us`` plus the tokens over
-    the governor's pass budget). Real-time missions answer every interrupt (A1.surprise)."""
+    the governor's pass budget). Real-time missions answer every interrupt (A1.surprise).
+
+    ``planner_path`` (``"module:callable"``) and ``planner_kwargs`` replace that planner (a VLM
+    on a double, Milestone 17): its worker builds it with the kwargs, the service gives it the
+    snapshot and the frames it declares it needs, and its plans take the time they take (no
+    modelled deliberation)."""
     if options.cortex != "surprise":
         raise ValueError(
             f"real-time missions answer every interrupt (cortex 'surprise'), not {options.cortex!r}"
@@ -1252,26 +1262,36 @@ def realtime_mission_stack(
         ood=ood,
         device=device,
     )
+    factory = None if planner_path is None else resolve(planner_path)
     service = cortex_service(
         stack,
         instruction=scenario.instruction,
         support=support if options.goal_support == "retrieval" else None,
         oracle=oracle if options.goal == "oracle" else None,
+        task=mission_task(scenario),
+        frames=factory is not None and requires_frames(factory),
+        require_snapshot=factory is not None and requires_snapshot(factory),
     )
-    stack.cortex = ProcessCortexLink(
-        service,
-        clock.now_us,
-        planner_path="brain_vpa.cortex.planner:mission_planner",
-        planner_kwargs={
+    if planner_path is None:
+        path = "brain_vpa.cortex.planner:mission_planner"
+        kwargs: dict[str, Any] = {
             "waypoints": [list(w) for w in scenario.waypoints],
             "min_free_range_m": cfg.bus.min_free_range_m,
             "precondition": mission_precondition(options, stack.spec.d_state),
-        },
-        encoder_kwargs={"dim": stack.spec.d_text},
-        deliberation=Deliberation(
+        }
+        deliberation: Deliberation | None = Deliberation(
             stack.ports.settings if stack.governor is not None else None,
             base_latency_us=base_latency_us,
-        ),
+        )
+    else:
+        path, kwargs, deliberation = planner_path, dict(planner_kwargs or {}), None
+    stack.cortex = ProcessCortexLink(
+        service,
+        clock.now_us,
+        planner_path=path,
+        planner_kwargs=kwargs,
+        encoder_kwargs={"dim": stack.spec.d_text},
+        deliberation=deliberation,
     )
     return stack
 
@@ -1866,6 +1886,8 @@ class RealtimeSession:
         )
         record["handover_in_us"] = handover["in_us"]
         record["handover_out_us"] = handover["out_us"]
+        # Milestone 17, phase C: every request to the cortex, its times and its verdict.
+        record["cortex"] = cortex.report()
         origin = clock.origin_ns
         pauses = [
             ((start - origin) // 1_000, (end - origin) // 1_000, generation)

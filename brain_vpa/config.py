@@ -158,6 +158,11 @@ class BusConfig:
         cortex_timeout_us: ``T_C^max`` [us].
         refractory_us: ``T_ref`` [us].
         refuse_unobserved_sector: refuse goals outside the free-range histogram.
+        fence_radius_m, altitude_band_m: the D-bus's own fence [m] and altitude band [m] for
+            every waypoint (``DBusConfig``); None checks none (the default). Admission's are
+            50 m and 0.3-10 m.
+        max_milestones: ``M_max`` of Proposition 10's mission bound, enforced by the D-bus
+            (``DBusConfig.max_milestones``); None leaves it to the cortex (the default).
     """
 
     kappa_stale: float = 0.5
@@ -165,6 +170,9 @@ class BusConfig:
     cortex_timeout_us: int = 15_000_000
     refractory_us: int = 500_000
     refuse_unobserved_sector: bool = False
+    fence_radius_m: float | None = None
+    altitude_band_m: tuple[float, float] | None = None
+    max_milestones: int | None = None
 
     def build(self) -> DBusConfig:
         return DBusConfig(
@@ -172,6 +180,9 @@ class BusConfig:
             min_free_range_m=self.min_free_range_m,
             cortex_timeout_us=self.cortex_timeout_us,
             refuse_unobserved_sector=self.refuse_unobserved_sector,
+            fence_radius_m=self.fence_radius_m,
+            altitude_band_m=self.altitude_band_m,
+            max_milestones=self.max_milestones,
         )
 
 

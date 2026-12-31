@@ -32,6 +32,14 @@ The loop runs its models where they are (Milestone 14, E0): it reads the device 
 floating-point type of their parameters once, moves each decision's inputs there and reads every
 result back through ``.cpu()`` (:mod:`brain_vpa.runtime.placement`). Models on the CPU in FP32
 compute exactly as before.
+
+The cortical contract (Milestone 17). With a ``snapshots`` port the loop publishes, once per
+decision, a :class:`~brain_vpa.contracts.cortical.SnapshotWindow`: this decision's snapshot (the
+frame by reference, its capture time and pose, ``z_t``, ``S_t``, ``b_t`` and the loop's status)
+and the contexts of the last interrupts. An interrupt's context is in the window before the
+interrupt is on the I-bus, and a keyframe carries the handle of its snapshot. The window is a
+side channel for the cortex: it changes no decision, and a snapshot that cannot be built is
+counted (``snapshot_rejects``) and left out, never raised into the decision.
 """
 
 from __future__ import annotations
@@ -66,6 +74,13 @@ from ..contracts.buses import (
     Resolution,
     SpscRing,
 )
+from ..contracts.cortical import (
+    MAX_INTERRUPT_CONTEXTS,
+    CortexSnapshot,
+    InterruptContext,
+    SnapshotWindow,
+    SubcorticalStatus,
+)
 from ..contracts.packets import (
     EnergyThermalState,
     ExecutionChunk,
@@ -73,6 +88,7 @@ from ..contracts.packets import (
     InterfaceSpec,
     InterruptCause,
     Keyframe,
+    PacketValidationError,
     ShieldConstraintSummary,
 )
 from ..contracts.rules import rule_features
@@ -197,7 +213,9 @@ class FastLoopPorts:
     ``shield_active`` (brainstem), ``energy`` (governor).
     Written by the fast loop: ``recover`` (ask the brainstem for shield back-off, L1),
     ``shield_index`` (``xi_Pi`` of the active plan), ``pose`` (for the bearing check of A3),
-    ``latent`` (capture time and latent of the last decision, the snapshot the cortex plans on).
+    ``latent`` (capture time and latent of the last decision, the snapshot the cortex plans on),
+    ``snapshots`` (the snapshot window of the cortical contract, Milestone 17; ``None`` publishes
+    none and leaves keyframes without a frame handle).
     """
 
     settings: LatestValue[GovernorSettings]
@@ -209,6 +227,7 @@ class FastLoopPorts:
     shield_index: LatestValue[int]
     pose: LatestValue[Pose | None]
     latent: LatestValue[tuple[int, npt.NDArray[Any]] | None]
+    snapshots: LatestValue[SnapshotWindow] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -350,6 +369,14 @@ class FastLoop:
         self._sigma_hist: deque[float] = deque(maxlen=spec.sigma_window)
         self._sigma_run = 0
         self._keyframes: deque[Keyframe] = deque(maxlen=max(spec.max_keyframes, 1))
+        # The cortical contract (Milestone 17): the snapshot of each keyframe above, entry for
+        # entry (None for one without a snapshot), and the contexts of the last interrupts.
+        self._keyframe_snaps: deque[CortexSnapshot | None] = deque(
+            maxlen=max(spec.max_keyframes, 1)
+        )
+        self._contexts: deque[InterruptContext] = deque(maxlen=MAX_INTERRUPT_CONTEXTS)
+        #: Snapshots or interrupt contexts that failed their validation and were left out.
+        self.snapshot_rejects = 0
         self._fsm: MilestoneFSM | None = None
         self._resume: MilestoneFSM | None = None
         self._forced: tuple[int, ...] | None = None
@@ -483,6 +510,89 @@ class FastLoop:
         self._last_cause = cause
         return True
 
+    def _snapshot(
+        self,
+        tick: int,
+        now_us: int,
+        obs: Observation,
+        z16: npt.NDArray[Any],
+        state: npt.NDArray[Any],
+        waypoint: npt.NDArray[Any] | None,
+        summary: ShieldConstraintSummary,
+        *,
+        hold: bool,
+        u: int,
+        ood: float,
+        score: float,
+        theta_w: float,
+        shield_active: bool,
+    ) -> CortexSnapshot | None:
+        """This decision as the cortex may see it (Milestone 17), with the frame by reference.
+        ``None``, counted, when a value fails the contract's validation: the snapshot is a side
+        channel and never stops a decision."""
+        fsm, ladder = self._fsm, self._ladder
+        try:
+            status = SubcorticalStatus(
+                k=0 if fsm is None else fsm.goal.k,
+                m=0 if fsm is None else fsm.m,
+                n_milestones=0 if fsm is None else fsm.n_milestones,
+                level=int(ladder.level),
+                attempt=ladder.attempt,
+                waiting=self._waiting,
+                hold=hold,
+                complete=self._complete,
+                terminal=self._terminal,
+                in_rule=self._resume is not None,
+                backoffs=self._backoffs,
+                since_progress_us=max(now_us - ladder.t_progress_us, 0),
+                dwell_us=0 if fsm is None else fsm.dwell_us(now_us),
+                dwell_timeout_us=0 if fsm is None else fsm.dwell_timeout_us,
+                u=u,
+                sigma_bar=self._sigma_bar,
+                ood=ood,
+                surprise=score,
+                theta_w=theta_w,
+                shield_active=shield_active,
+            )
+            return CortexSnapshot(
+                frame_id=tick,
+                t_cap_us=obs.t_cap_us,
+                t_decide_us=now_us,
+                z=z16,
+                pose=obs.pose,
+                state=state,
+                waypoint=waypoint,
+                b=summary,
+                status=status,
+                views=obs.views,
+            )
+        except PacketValidationError:
+            self.snapshot_rejects += 1
+            return None
+
+    def _context(
+        self,
+        snapshot: CortexSnapshot | None,
+        cause: InterruptCause,
+        origin: RaiseOrigin | None,
+        now_us: int,
+    ) -> InterruptContext | None:
+        """The context of the interrupt this decision is about to raise (``None`` without a
+        snapshot): its snapshot, and those of the keyframes the interrupt will carry."""
+        if snapshot is None:
+            return None
+        try:
+            return InterruptContext(
+                t_us=now_us,
+                cause=cause,
+                origin=origin.label if origin is not None else f"unknown:{cause.name}",
+                snapshot=snapshot,
+                keyframes=tuple(s for s in self._keyframe_snaps if s is not None),
+            )
+        except PacketValidationError:
+            self.snapshot_rejects += 1
+            return None
+
     def _request(self, cause: InterruptCause, origin: RaiseOrigin, now_us: int) -> None:
         """Ask for an interrupt at the end of this decision. A later request replaces the cause
         and origin of one still pending; the stop-then-snapshot clock keeps the first request's
@@ -594,6 +704,14 @@ class FastLoop:
                 RaiseOrigin(RaiseKind.REFUSAL, reason.name),
                 now_us,
             )
+
+        # The cortex has no plan for the current epoch (Table 4: an explicit hand-off to the
+        # terminal safe behavior; Milestone 17, decision 6): L4 at this decision, before a first
+        # plan too. Only the current epoch's hand-off counts; L4 is the top, so it never lowers
+        # the ladder.
+        if not self._terminal and self._buses.d.take_hand_off(self._buses.i.epoch) is not None:
+            self._ladder.update(now_us, at_least=Level.L4)
+            self._terminal = True
 
         # Lines 8-10: milestone gate and pointer.
         a_bar = ports.efference.read()
@@ -783,27 +901,61 @@ class FastLoop:
         else:
             ports.recover.publish(False)
 
-        # Link loss (G4): finish the milestones already held, then go to L4. Never wait.
+        # Link loss (G4): finish the milestones already held, then go to L4. Never wait. Before a
+        # first plan nothing is held: terminal at once (Milestone 17, decision 6).
         if cfg.cortex_link_required:
             expired = self._buses.d.link_expired(now_us)
             if expired and not self._link_lost:
                 self._request(InterruptCause.LINK, _LINK, now_us)
             self._link_lost = expired
-            if expired and (self._complete or self._waiting):
+            if expired and (self._complete or self._waiting or self._fsm is None):
                 self._terminal = True
         if self._terminal and self._buses.i.outstanding_epoch is not None:
             self._buses.i.resolve(self._buses.i.outstanding_epoch, Resolution.TERMINAL_HANDOFF)
 
-        if (
-            self._pending_cause is not None
-            and self._ready_to_raise(now_us, obs)
-            and self._raise(self._pending_cause, now_us, z16, self.pointer, summary)
-        ):
-            raised, origin = self._pending_cause, self._pending_origin
-            self._pending_cause = self._pending_origin = self._pending_since_us = None
-            flags |= StepFlags.INTERRUPT
-            if self._settle_note is not None:
-                settle_wait_us, settle_capped = self._settle_note
+        # The cortical contract (Milestone 17): this decision's snapshot, and the window that
+        # holds it. An interrupt's context is published before the interrupt is raised, so that
+        # whoever takes I_j from the I-bus finds it; a raise the refractory period suppresses
+        # withdraws it again.
+        shield_active = ports.shield_active.read()
+        window = ports.snapshots
+        snapshot = (
+            None
+            if window is None
+            else self._snapshot(
+                tick,
+                now_us,
+                obs,
+                z16,
+                state,
+                waypoint,
+                summary,
+                hold=hold,
+                u=u,
+                ood=ood,
+                score=score.score,
+                theta_w=settings.theta_w,
+                shield_active=shield_active,
+            )
+        )
+        published = False
+        pending = self._pending_cause
+        if pending is not None and self._ready_to_raise(now_us, obs):
+            context = self._context(snapshot, pending, self._pending_origin, now_us)
+            if window is not None and context is not None:
+                kept = (*self._contexts, context)[-MAX_INTERRUPT_CONTEXTS:]
+                window.publish(SnapshotWindow(newest=snapshot, interrupts=kept))
+            if self._raise(pending, now_us, z16, self.pointer, summary):
+                raised, origin = pending, self._pending_origin
+                self._pending_cause = self._pending_origin = self._pending_since_us = None
+                flags |= StepFlags.INTERRUPT
+                if self._settle_note is not None:
+                    settle_wait_us, settle_capped = self._settle_note
+                if context is not None:
+                    self._contexts.append(context)
+                    published = True
+        if window is not None and snapshot is not None and not published:
+            window.publish(SnapshotWindow(newest=snapshot, interrupts=tuple(self._contexts)))
 
         # An episode stays on record from the first sign of trouble until progress resumes
         # (Section 3.1, "tagging while awake"), plus a short tail that shows the outcome.
@@ -819,10 +971,13 @@ class FastLoop:
             flags |= StepFlags.EPISODE
 
         # Line 14: episodic log through the thalamic routing gate.
-        if ports.shield_active.read():
+        if shield_active:
             flags |= StepFlags.SHIELD_ACTIVE
         if flags & SALIENT_FLAGS:
-            self._keyframes.append(Keyframe(t_cap_us=obs.t_cap_us, z=z16))
+            # A keyframe's handle names its snapshot (-1, as before, when there is none).
+            handle = -1 if snapshot is None else snapshot.frame_id
+            self._keyframes.append(Keyframe(t_cap_us=obs.t_cap_us, z=z16, frame_id=handle))
+            self._keyframe_snaps.append(snapshot)
         if self._log is not None:
             store, flags = self._gate.admit(flags)
             if store:
