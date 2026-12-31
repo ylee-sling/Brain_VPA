@@ -705,6 +705,14 @@ class FastLoop:
                 now_us,
             )
 
+        # The cortex has no plan for the current epoch (Table 4: an explicit hand-off to the
+        # terminal safe behavior; Milestone 17, decision 6): L4 at this decision, before a first
+        # plan too. Only the current epoch's hand-off counts; L4 is the top, so it never lowers
+        # the ladder.
+        if not self._terminal and self._buses.d.take_hand_off(self._buses.i.epoch) is not None:
+            self._ladder.update(now_us, at_least=Level.L4)
+            self._terminal = True
+
         # Lines 8-10: milestone gate and pointer.
         a_bar = ports.efference.read()
         fsm = self._fsm
@@ -893,13 +901,14 @@ class FastLoop:
         else:
             ports.recover.publish(False)
 
-        # Link loss (G4): finish the milestones already held, then go to L4. Never wait.
+        # Link loss (G4): finish the milestones already held, then go to L4. Never wait. Before a
+        # first plan nothing is held: terminal at once (Milestone 17, decision 6).
         if cfg.cortex_link_required:
             expired = self._buses.d.link_expired(now_us)
             if expired and not self._link_lost:
                 self._request(InterruptCause.LINK, _LINK, now_us)
             self._link_lost = expired
-            if expired and (self._complete or self._waiting):
+            if expired and (self._complete or self._waiting or self._fsm is None):
                 self._terminal = True
         if self._terminal and self._buses.i.outstanding_epoch is not None:
             self._buses.i.resolve(self._buses.i.outstanding_epoch, Resolution.TERMINAL_HANDOFF)

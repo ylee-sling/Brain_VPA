@@ -29,9 +29,10 @@ that can be cancelled (another thread superseding its request) has ``cancel()``.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from typing import Any, Protocol, TypeVar
 
 import numpy as np
@@ -42,6 +43,7 @@ from ..contracts.world import Pose, leg_bearing
 
 __all__ = [
     "SIDESTEP",
+    "CallScope",
     "FallbackPlanner",
     "MissingSnapshot",
     "MockCortex",
@@ -50,6 +52,7 @@ __all__ = [
     "PlanTimeout",
     "Planner",
     "PreconditionPlanner",
+    "bound_call",
     "cancel_planner",
     "mission_planner",
     "planner_requirements",
@@ -105,6 +108,35 @@ def cancel_planner(planner: object) -> bool:
         return False
     cancel()
     return True
+
+
+class CallScope(Protocol):
+    """A caller's hold on one plan: its cancellation and its deadline
+    (:class:`~brain_vpa.cortex.chat.CallControl` is one)."""
+
+    @property
+    def cancelled(self) -> bool: ...
+
+    def on_cancel(self, hook: Callable[[], None]) -> Callable[[], None]: ...
+
+    def remaining_us(self) -> int | None: ...
+
+
+@contextlib.contextmanager
+def bound_call(planner: object, scope: CallScope) -> Iterator[None]:
+    """Bind ``scope`` to the next plan of ``planner`` for the duration of the block: cancelling
+    the scope cancels that plan, and the plan ends by the scope's deadline. The scope exists
+    before the plan starts, so a cancellation can never miss its call or reach the next one (a
+    worker cancels the call it means). A planner that cannot be bound plans as before."""
+    bind = getattr(planner, "bind_scope", None)
+    if not callable(bind):
+        yield
+        return
+    bind(scope)
+    try:
+        yield
+    finally:
+        bind(None)
 
 
 _Factory = TypeVar("_Factory", bound=Callable[..., Any])
@@ -362,6 +394,15 @@ class PreconditionPlanner:
     def cancel(self) -> None:
         cancel_planner(self._inner)
 
+    def bind_scope(self, scope: CallScope | None) -> None:
+        bind = getattr(self._inner, "bind_scope", None)
+        if callable(bind):
+            bind(scope)
+
+    def last_call(self) -> dict[str, Any]:
+        report = getattr(self._inner, "last_call", None)
+        return dict(report()) if callable(report) else {}
+
     def plan(self, request: PlanRequest) -> PlanResponse:
         response = self._inner.plan(request)
         milestones = tuple(
@@ -421,6 +462,22 @@ class FallbackPlanner:
         """Cancel whatever the planners are working on."""
         for planner in self._planners:
             cancel_planner(planner)
+
+    def bind_scope(self, scope: CallScope | None) -> None:
+        """Bind ``scope`` to every planner of the chain that can be bound."""
+        for planner in self._planners:
+            bind = getattr(planner, "bind_scope", None)
+            if callable(bind):
+                bind(scope)
+
+    def last_call(self) -> dict[str, Any]:
+        """Which planner answered the last request (None: none did) and what it reports."""
+        index = self.last_index
+        if index is None:
+            return {"planner": None}
+        report = getattr(self._planners[index], "last_call", None)
+        details = dict(report()) if callable(report) else {}
+        return {"planner": self.names[index], "fallback": index > 0, **details}
 
     def plan(self, request: PlanRequest) -> PlanResponse:
         reasons: list[str] = []

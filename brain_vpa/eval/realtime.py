@@ -1868,6 +1868,8 @@ class RealtimeSession:
         )
         record["handover_in_us"] = handover["in_us"]
         record["handover_out_us"] = handover["out_us"]
+        # Milestone 17, phase C: every request to the cortex, its times and its verdict.
+        record["cortex"] = cortex.report()
         origin = clock.origin_ns
         pauses = [
             ((start - origin) // 1_000, (end - origin) // 1_000, generation)

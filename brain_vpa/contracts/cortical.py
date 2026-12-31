@@ -61,6 +61,7 @@ __all__ = [
     "MAX_LADDER_LEVEL",
     "CortexSnapshot",
     "InterruptContext",
+    "PlanVerdict",
     "SnapshotWindow",
     "SubcorticalStatus",
     "TaskSpec",
@@ -566,3 +567,50 @@ class TaskSpec:
         if self.time_budget_us is not None:
             budget = _span(self.time_budget_us, "time_budget_us", allow_zero=False)
             set_(self, "time_budget_us", budget)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class PlanVerdict:
+    """The D-bus's verdict on one of the cortex's plans, as the next request carries it back
+    (the contract's ``feedback``, Milestone 17 phase C): without it a planner cannot tell a
+    refused plan from one that is flying, nor learn why a plan was refused.
+
+    Attributes:
+        k: the goal packet's sequence number.
+        ack: the epoch the plan answered.
+        t_us: time of the verdict [us].
+        verdict: ``"ack"``, or the refusal's reason (a ``NackReason`` value, e.g.
+            ``"latent_stale"``).
+        d_stale: ``D_stale`` of Eq. (37) if the D-bus evaluated it, else ``None``.
+        retrieved: the milestones (0-based) whose projected goal the composer replaced by
+            retrieval because it fell outside the latent support (G1).
+        detail: the D-bus's explanation of a refusal.
+    """
+
+    k: int
+    ack: int
+    t_us: int
+    verdict: str
+    d_stale: float | None = None
+    retrieved: tuple[int, ...] = ()
+    detail: str = ""
+
+    def __post_init__(self) -> None:
+        set_ = object.__setattr__
+        set_(self, "k", _count(self.k, "k"))
+        set_(self, "ack", _count(self.ack, "ack"))
+        set_(self, "t_us", _timestamp(self.t_us, "t_us"))
+        if not isinstance(self.verdict, str) or not self.verdict:
+            raise PacketValidationError("verdict: expected 'ack' or a refusal's reason")
+        if self.d_stale is not None:
+            set_(self, "d_stale", _real(self.d_stale, "d_stale", minimum=0.0))
+        retrieved: object = self.retrieved
+        if not isinstance(retrieved, tuple):
+            raise PacketValidationError("retrieved: expected a tuple of milestone indices")
+        set_(self, "retrieved", tuple(_count(i, "retrieved[i]") for i in retrieved))
+        if not isinstance(self.detail, str):
+            raise PacketValidationError("detail: expected a string")
+
+    @property
+    def accepted(self) -> bool:
+        return self.verdict == "ack"

@@ -19,7 +19,7 @@ import numpy as np
 import numpy.typing as npt
 
 from .clock import as_count, as_duration_us
-from .cortical import CortexSnapshot, TaskSpec
+from .cortical import CortexSnapshot, PlanVerdict, TaskSpec
 from .packets import (
     AllostaticEnvelope,
     FloatArray,
@@ -209,6 +209,9 @@ class PlanRequest:
         task: the task beside its instruction, or ``None``.
         origin: why the interrupt was requested, as ``"kind:detail"`` (see
             :class:`~brain_vpa.contracts.cortical.InterruptContext`); empty when unknown.
+        feedback: the D-bus's last verdicts on this cortex's plans, oldest first (phase C).
+        reply_budget_us: the time the plan may take from its request [us]: the deadline of
+            the reply (``T_C^max`` by default), or ``None`` for the planner's own budget.
     """
 
     instruction: str
@@ -222,8 +225,19 @@ class PlanRequest:
     keyframes: tuple[CortexSnapshot, ...] = ()
     task: TaskSpec | None = None
     origin: str = ""
+    feedback: tuple[PlanVerdict, ...] = ()
+    reply_budget_us: int | None = None
 
     def __post_init__(self) -> None:
+        feedback = tuple(self.feedback)
+        if not all(isinstance(item, PlanVerdict) for item in feedback):
+            raise PacketValidationError("feedback: every entry must be a PlanVerdict")
+        object.__setattr__(self, "feedback", feedback)
+        if self.reply_budget_us is not None:
+            budget = self.reply_budget_us
+            if isinstance(budget, bool) or not isinstance(budget, (int, np.integer)) or budget <= 0:
+                raise PacketValidationError("reply_budget_us: expected a positive int [us]")
+            object.__setattr__(self, "reply_budget_us", int(budget))
         if self.snapshot is not None and not isinstance(self.snapshot, CortexSnapshot):
             raise PacketValidationError("snapshot: expected a CortexSnapshot")
         keyframes = tuple(self.keyframes)

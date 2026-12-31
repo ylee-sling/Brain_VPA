@@ -49,7 +49,7 @@ from typing import Any, Final
 import numpy as np
 import numpy.typing as npt
 
-from ..contracts.cortical import CortexSnapshot, heading_offset
+from ..contracts.cortical import CortexSnapshot, PlanVerdict, heading_offset
 from ..contracts.packets import (
     AllostaticEnvelope,
     InterfaceSpec,
@@ -73,6 +73,7 @@ from .chat import (
     frame_images,
 )
 from .planner import (
+    CallScope,
     FallbackPlanner,
     MissingSnapshot,
     MockCortex,
@@ -90,8 +91,10 @@ from .prompt import (
     parse_plan_fields,
     parse_shield_index,
 )
+from .tape import RecordingChatBackend
 
 __all__ = [
+    "DEFAULT_ENVELOPE",
     "SCHEMA_EXAMPLE",
     "VlmAttempt",
     "VlmPlanner",
@@ -109,7 +112,8 @@ SCHEMA_EXAMPLE: Final[str] = (
     '{"description":"reach the goal","subgoal":{"forward_m":4.0,"left_m":0.0,"up_m":0.0}}],'
     '"ttl_s":5}'
 )
-_DEFAULT_ENVELOPE = AllostaticEnvelope(
+#: The allostatic envelope of a VLM's plan unless its reply states one.
+DEFAULT_ENVELOPE = AllostaticEnvelope(
     energy_budget_j=5.0e4, theta_max_c=85.0, v_ref_mps=2.0, time_budget_us=120_000_000
 )
 
@@ -256,6 +260,12 @@ def render_vlm_request(
         f"Uncertainty: dispersion {status.sigma_bar:.2f} (critical {sigma_crit:.2f}); novelty "
         f"{status.ood:.2f} (above 1: unlike the training data)."
     )
+    if request.feedback:
+        lines.append(
+            "Your last plans, oldest first: "
+            + "; ".join(_verdict_text(v) for v in request.feedback)
+            + "."
+        )
     parts: list[TextPart | ImagePart] = [TextPart("\n".join(lines) + "\n")]
     parts.append(TextPart(f"Frame {snapshot.frame_id}, the newest:"))
     parts.extend(frame_images(snapshot.views, depth=True, label=f"frame {snapshot.frame_id}"))
@@ -270,6 +280,21 @@ def render_vlm_request(
         parts.append(TextPart(_frame_text(snapshot, frame)))
         parts.extend(frame_images(views, depth=keyframe_depth, label=f"frame {frame.frame_id}"))
     return VlmPrompt(system, ChatMessage("user", tuple(parts)), (snapshot, *shown))
+
+
+def _verdict_text(verdict: PlanVerdict) -> str:
+    """One verdict of the D-bus as the model reads it."""
+    text = f"plan {verdict.k} (epoch {verdict.ack}) "
+    if verdict.accepted:
+        text += "was installed"
+    else:
+        text += f"was refused: {verdict.verdict.replace('_', ' ')}"
+    if verdict.d_stale is not None:
+        text += f", scene change {verdict.d_stale:.2f}"
+    if verdict.retrieved:
+        text += ", milestones " + ", ".join(str(i + 1) for i in verdict.retrieved)
+        text += " replaced from memory"
+    return text
 
 
 # ---------------------------------------------------------------------------
@@ -450,6 +475,7 @@ class VlmPlanner:
         self._sigma_crit = float(sigma_crit)
         self._lock = threading.Lock()
         self._control: CallControl | None = None
+        self._scope: CallScope | None = None
         self.traces: collections.deque[VlmTrace] = collections.deque(maxlen=64)
 
     @property
@@ -466,6 +492,26 @@ class VlmPlanner:
             control = self._control
         if control is not None:
             control.cancel()
+
+    def last_call(self) -> dict[str, Any]:
+        """What the last plan was: its outcome, its attempts, the time to the first token of
+        its first call and the waits of Proposition 1 [us] (the worker's report)."""
+        trace = self.last_trace
+        if trace is None:
+            return {}
+        first = trace.attempts[0].first_token_us if trace.attempts else None
+        return {
+            "outcome": trace.outcome,
+            "attempts": len(trace.attempts),
+            "first_token_us": first,
+            "waited_us": trace.waited_us,
+            "elapsed_us": trace.elapsed_us,
+        }
+
+    def bind_scope(self, scope: CallScope | None) -> None:
+        """Bind a caller's scope to the next plans (:func:`~brain_vpa.cortex.planner.bound_call`):
+        cancelling it cancels the plan, and the plan ends by its deadline."""
+        self._scope = scope
 
     def _before_call(self, control: CallControl) -> int:
         """Book the prompt's pass and wait until the bucket allows it (the decoded tokens of
@@ -509,7 +555,15 @@ class VlmPlanner:
         frames = {frame.frame_id: frame.pose for frame in prompt.frames}
         messages: list[ChatMessage] = list(prompt.messages)
         start = self._clock.now_us()
-        control = CallControl(start + self._budget_us, clock=self._clock)
+        budget = self._budget_us
+        if request.reply_budget_us is not None:
+            budget = min(budget, request.reply_budget_us)
+        scope = self._scope
+        left = None if scope is None else scope.remaining_us()
+        if left is not None:  # a duration: the scope's clock may not be this planner's
+            budget = min(budget, max(int(left), 0))
+        control = CallControl(start + budget, clock=self._clock)
+        unbind = None if scope is None else scope.on_cancel(control.cancel)
         with self._lock:
             self._control = control
         attempts: list[VlmAttempt] = []
@@ -548,6 +602,8 @@ class VlmPlanner:
         finally:
             with self._lock:
                 self._control = None
+            if unbind is not None:
+                unbind()
 
     def _attempts_for(
         self,
@@ -662,27 +718,35 @@ def vlm_mission_planner(
     max_attempts: int = 2,
     reply_budget_us: int = 12_000_000,
     keyframe_images: int = 2,
+    pass_budget: Callable[[], float] | None = None,
+    tape_path: str | None = None,
 ) -> Planner:
     """The cortex of a mission with a VLM: :class:`VlmPlanner` on the chat endpoint
     ``endpoint`` (:class:`~brain_vpa.cortex.chat.ChatEndpoint`'s settings), then
     :class:`~brain_vpa.cortex.planner.MockCortex` over the mission's waypoints when the VLM has
     no plan, with ``precondition`` on every milestone when it is given. A process cortex builds
     it in its worker (``planner_path="brain_vpa.cortex.vlm:vlm_mission_planner"``), which never
-    imports torch; the factory says it needs the snapshot and its frames."""
+    imports torch; the factory says it needs the snapshot and its frames. The worker passes the
+    governor's pass budget as ``pass_budget`` (Proposition 1); with ``tape_path`` every chat call
+    is appended to that tape (:mod:`brain_vpa.cortex.tape`), for a replay in lockstep."""
     spec = quadrotor_px4_sitl_spec()
     if n_primitives is not None:
         spec = dataclasses.replace(spec, n_primitives=int(n_primitives))
     settings = {"min_free_range_m": float(min_free_range_m), **dict(bounds or {})}
+    backend: ChatBackend = ChatCompletionsBackend(ChatEndpoint.from_mapping(endpoint))
+    if tape_path is not None:
+        backend = RecordingChatBackend(backend, tape_path)
     vlm = VlmPlanner(
-        ChatCompletionsBackend(ChatEndpoint.from_mapping(endpoint)),
+        backend,
         spec,
-        PlanDefaults(envelope=_DEFAULT_ENVELOPE),
+        PlanDefaults(envelope=DEFAULT_ENVELOPE),
         bounds=AdmissionBounds(**settings),
         primitive_names=primitive_names,
         max_tokens=max_tokens,
         max_attempts=max_attempts,
         reply_budget_us=reply_budget_us,
         keyframe_images=keyframe_images,
+        pass_budget=pass_budget,
     )
     mock = MockCortex(
         [(float(w[0]), float(w[1]), float(w[2]), float(w[3])) for w in waypoints],

@@ -768,6 +768,8 @@ class ScriptedTurn:
             answers: the call waits for its deadline), ``"truncated"`` (the reply stops at half
             its length with ``finish_reason`` ``"length"``), or None.
         completion_tokens: the tokens the server reports (default: a token per four characters).
+        finish_reason: how the reply ends, as given (a replayed tape's): the text is kept as it
+            is. Default: ``"stop"``, or ``"length"`` for a truncated or cut reply.
     """
 
     reply: str | Callable[[Sequence[ChatMessage]], str] = ""
@@ -775,6 +777,7 @@ class ScriptedTurn:
     first_token_us: int | None = None
     fault: str | None = None
     completion_tokens: int | None = None
+    finish_reason: str | None = None
 
     def __post_init__(self) -> None:
         if self.fault is not None and self.fault not in FAULTS:
@@ -863,6 +866,8 @@ class ScriptedChatBackend:
         tokens = turn.completion_tokens or max(1, -(-len(text) // self._chars))
         if tokens > max_tokens:
             text, tokens, finish = text[: max_tokens * self._chars], int(max_tokens), "length"
+        if turn.finish_reason is not None:
+            finish = turn.finish_reason
         record(turn.fault or "reply")
         elapsed = clock.now_us() - started
         first = turn.first_token_us if turn.first_token_us is not None else elapsed

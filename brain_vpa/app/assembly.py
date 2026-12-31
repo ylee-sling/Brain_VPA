@@ -415,6 +415,8 @@ def cortex_service(
     task: TaskSpec | None = None,
     frames: bool = False,
     require_snapshot: bool = False,
+    reply_budget_us: int | None = None,
+    ttl_cover: bool = True,
 ) -> CortexService:
     """Cortex-side endpoint of the D-bus and the I-bus for this stack.
 
@@ -427,7 +429,9 @@ def cortex_service(
     a request carries the snapshot it is made from. ``task`` is the task beside its
     instruction; ``frames`` passes the snapshots' frames on to the planner (off: none is);
     ``require_snapshot`` makes the first request wait for the first snapshot (a planner that
-    plans from it; implied by ``frames``).
+    plans from it; implied by ``frames``). ``reply_budget_us`` is each request's reply budget
+    (default ``T_C^max``) and ``ttl_cover`` lengthens a plan's TTL to cover its reply time
+    (Milestone 17, phase C; see :class:`~brain_vpa.runtime.cortex_link.CortexService`).
     """
     spec = stack.spec
     p_down = projector if projector is not None else stack.models.goal_projector
@@ -447,6 +451,8 @@ def cortex_service(
         task=task,
         frames=frames,
         require_snapshot=require_snapshot,
+        reply_budget_us=reply_budget_us,
+        ttl_cover=ttl_cover,
     )
 
 
@@ -465,10 +471,15 @@ def attach_cortex(
     task: TaskSpec | None = None,
     frames: bool = False,
     require_snapshot: bool = False,
+    reply_budget_us: int | None = None,
+    retry_interval_us: int = 1_000_000,
+    ttl_cover: bool = True,
 ) -> InlineCortexLink:
     """Attach an in-process cortex for lockstep runs (Stage S0); ``invocation`` selects when
     it answers (ablation A1; default: every interrupt, at once). ``oracle``, ``task``,
-    ``frames`` and ``require_snapshot``: see :func:`cortex_service`.
+    ``frames``, ``require_snapshot``, ``reply_budget_us`` and ``ttl_cover``: see
+    :func:`cortex_service`; ``retry_interval_us``: see
+    :class:`~brain_vpa.runtime.cortex_link.InlineCortexLink`.
 
     A planner that plans from the snapshot (``requires_snapshot``, a VLM) is attached only with
     ``require_snapshot=True``, and one that reads its frames only with ``frames=True``, stated
@@ -490,6 +501,8 @@ def attach_cortex(
         task=task,
         frames=frames,
         require_snapshot=require_snapshot,
+        reply_budget_us=reply_budget_us,
+        ttl_cover=ttl_cover,
     )
     link = InlineCortexLink(
         service,
@@ -498,6 +511,7 @@ def attach_cortex(
         settings=stack.ports.settings if stack.governor is not None else None,
         base_latency_us=base_latency_us,
         invocation=invocation,
+        retry_interval_us=retry_interval_us,
     )
     stack.cortex = link
     stack.background.append(link)

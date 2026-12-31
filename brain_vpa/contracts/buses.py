@@ -86,6 +86,7 @@ __all__ = [
     "DBusStats",
     "FeedbackKind",
     "GoalFeedback",
+    "HandOff",
     "IBus",
     "IBusStats",
     "IBusSubscription",
@@ -938,6 +939,32 @@ class DBusStats:
     refused: dict[NackReason, int]
     feedback_dropped: int
     submit_rejected: int
+    hand_offs: int = 0
+    stale_hand_offs: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class HandOff:
+    """The cortex has no plan for an epoch: the explicit hand-off to the terminal safe behavior
+    of Table 4 (the I-bus's guarantee: a goal packet with ``ack = j`` or this). The fast loop
+    takes it at its next decision, for its current epoch only (epoch fencing), and goes to L4.
+
+    Attributes:
+        epoch: the epoch handed off (0: the first plan, before any interrupt).
+        t_us: when the cortex gave up [us].
+        reason: why (the planner's last error, or the reply's deadline).
+    """
+
+    epoch: int
+    t_us: int
+    reason: str = ""
+
+    def __post_init__(self) -> None:
+        if isinstance(self.epoch, bool) or not isinstance(self.epoch, int) or self.epoch < 0:
+            raise ValueError("epoch must be an int >= 0")
+        object.__setattr__(self, "t_us", as_timestamp_us(self.t_us, "t_us"))
+        if not isinstance(self.reason, str):
+            raise TypeError("reason must be a string")
 
 
 @dataclass(frozen=True, slots=True)
@@ -1007,6 +1034,12 @@ class DBus:
         self._highest_k = -1
         self._installed = 0
         self._refused: dict[NackReason, int] = {r: 0 for r in NackReason}
+        self._hand_off: LatestValue[HandOff | None] = LatestValue(
+            None, name="D-bus hand-off", enforce_ownership=enforce_ownership
+        )
+        self._hand_off_taken: HandOff | None = None  # the fast loop's: the newest it judged
+        self._hand_offs = 0
+        self._stale_hand_offs = 0
 
     @property
     def config(self) -> DBusConfig:
@@ -1031,6 +1064,15 @@ class DBus:
         """Next unread ACK or NACK, or ``None``. Never blocks."""
         return self._feedback.try_pop()
 
+    def hand_off(self, epoch: int, now_us: int, reason: str = "") -> HandOff:
+        """Tell the subcortex there is no plan for ``epoch`` (Table 4): it goes to L4 at its
+        next decision if ``epoch`` is still its current one. A hand-off is a reply, so it
+        counts as contact. Never blocks; the newest hand-off replaces an older one unread."""
+        record = HandOff(epoch, now_us, reason)
+        self._hand_off.publish(record)
+        self._contact.publish(record.t_us)
+        return record
+
     # -- any thread -------------------------------------------------------
     def active(self) -> GoalPacket | None:
         """The installed goal packet, or ``None`` before the first installation."""
@@ -1040,6 +1082,20 @@ class DBus:
     def link_age_us(self, now_us: int) -> int:
         """Time since the cortex last made contact [us]."""
         return max(0, as_timestamp_us(now_us, "now_us") - self._contact.read())
+
+    def take_hand_off(self, epoch: int) -> HandOff | None:
+        """The cortex's newest hand-off if it is new and for ``epoch``, the receiver's current
+        epoch; a hand-off for an older epoch is stale (a newer interrupt has superseded it) and
+        is counted and ignored. Fast-loop thread only."""
+        record = self._hand_off.read()
+        if record is None or record is self._hand_off_taken:
+            return None
+        self._hand_off_taken = record
+        if record.epoch != epoch:
+            self._stale_hand_offs += 1
+            return None
+        self._hand_offs += 1
+        return record
 
     def link_expired(self, now_us: int) -> bool:
         """True iff the cortex has been silent for longer than ``T_C^max``; the fast loop
@@ -1125,7 +1181,12 @@ class DBus:
 
     def stats(self) -> DBusStats:
         return DBusStats(
-            self._installed, dict(self._refused), self._feedback.rejected, self._pending.rejected
+            self._installed,
+            dict(self._refused),
+            self._feedback.rejected,
+            self._pending.rejected,
+            self._hand_offs,
+            self._stale_hand_offs,
         )
 
     # -- validation pipeline (order is part of the contract) ---------------

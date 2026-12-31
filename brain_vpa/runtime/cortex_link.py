@@ -26,13 +26,16 @@ Two drivers run it:
 from __future__ import annotations
 
 import contextlib
+import dataclasses
+import math
 import multiprocessing
 import threading
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+import numpy as np
 import numpy.typing as npt
 
 from ..association.composer import ComposedPlan, GoalComposer
@@ -44,11 +47,18 @@ from ..contracts.buses import (
     LatestValue,
     SpscRing,
 )
-from ..contracts.cortical import CortexSnapshot, SnapshotWindow, TaskSpec
+from ..contracts.cortical import CortexSnapshot, PlanVerdict, SnapshotWindow, TaskSpec
 from ..contracts.packets import InterruptPacket
 from ..contracts.rules import CorticalTrace, EncodedPlan, PlanRequest
 from ..contracts.world import GovernorSettings, Pose
-from ..cortex.planner import PlanError, Planner, requires_frames, requires_snapshot
+from ..cortex.planner import (
+    PlanCancelled,
+    PlanError,
+    Planner,
+    PlanTimeout,
+    requires_frames,
+    requires_snapshot,
+)
 from ..cortex.text import TextEncoder
 from ..cortex.worker import plan_and_encode, resolve, serve
 
@@ -58,6 +68,8 @@ __all__ = [
     "CortexStats",
     "Deliberation",
     "InlineCortexLink",
+    "PlanLedger",
+    "PlanRecord",
     "ProcessCortexLink",
 ]
 
@@ -75,6 +87,12 @@ class CortexStats:
     (G1): their ratio is the retrieval fallback rate. ``unpaired`` counts the requests for an
     interrupt whose context the snapshot window did not hold (Milestone 17): such a request
     carries no snapshot.
+
+    Milestone 17, phase C: ``cancelled`` counts the calls the worker cancelled (superseded),
+    ``retries`` the failed plans tried again within their deadline, ``deadline_misses`` the
+    requests that had no reply by their deadline, ``hand_offs`` the epochs handed off to the
+    terminal safe behavior (Table 4), and ``ttl_clamped`` the plans whose TTL was lengthened to
+    cover their reply time.
     """
 
     requests: int = 0
@@ -89,6 +107,11 @@ class CortexStats:
     ignored: int = 0
     unsolicited: int = 0
     unpaired: int = 0
+    cancelled: int = 0
+    retries: int = 0
+    deadline_misses: int = 0
+    hand_offs: int = 0
+    ttl_clamped: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,6 +176,166 @@ class Deliberation:
         return self.base_latency_us + round(tokens / rate * 1e6)
 
 
+@dataclass(slots=True)
+class PlanRecord:
+    """One request to the cortex and what became of it (Milestone 17, phase C): its times on
+    the stack's clock [us], its plan and the D-bus's verdict.
+
+    Attributes:
+        request_id: the link's number of the request (a retry has a number of its own).
+        epoch: the epoch it answers (0: the first plan).
+        attempt: 1 for the first try, 2 for the first retry, ...
+        answers: ``"first plan"``, ``"replan"``, or the interrupt's cause (``"STALL"``, ...).
+        origin: why the interrupt was requested (``"kind:detail"``), or empty.
+        sent_us, deadline_us: when the request was sent, and its reply's deadline.
+        queued_us, planning_us: how long it waited in the worker and how long its plan took
+            (the worker's durations).
+        replied_us: when its plan or error came back.
+        planner, first_token_us: which planner of the chain answered and its time to the first
+            token, when the planner reports them.
+        submitted_us, k, tokens, ttl_us, ttl_clamped: the goal packet put on the D-bus.
+        verdict, verdict_us, d_stale: the D-bus's ACK or refusal reason, its time and
+            ``D_stale``.
+        displacement_m: how far the vehicle was from where the plan's snapshot was taken when
+            the verdict came [m].
+        outcome: ``"pending"``, ``"installed"``, ``"refused"``, ``"superseded"``,
+            ``"cancelled"``, ``"failed"``, ``"timeout"``, ``"deadline"``, ``"handed_off"``.
+        error: the planner's error, if any.
+    """
+
+    request_id: int
+    epoch: int
+    attempt: int
+    answers: str
+    origin: str
+    sent_us: int
+    deadline_us: int | None
+    queued_us: int | None = None
+    planning_us: int | None = None
+    replied_us: int | None = None
+    planner: str | None = None
+    first_token_us: int | None = None
+    submitted_us: int | None = None
+    k: int | None = None
+    tokens: int | None = None
+    ttl_us: int | None = None
+    ttl_clamped: bool = False
+    verdict: str | None = None
+    verdict_us: int | None = None
+    d_stale: float | None = None
+    displacement_m: float | None = None
+    outcome: str = "pending"
+    error: str = ""
+    capture_m: tuple[float, float, float] | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        """The record for a report (without the capture position)."""
+        record = dataclasses.asdict(self)
+        record.pop("capture_m")
+        return record
+
+
+class PlanLedger:
+    """The records of the last ``maxlen`` requests, oldest first; one thread writes it."""
+
+    def __init__(self, maxlen: int = 512) -> None:
+        if maxlen < 1:
+            raise ValueError("maxlen must be >= 1")
+        self._maxlen = maxlen
+        self._records: OrderedDict[int, PlanRecord] = OrderedDict()
+        self._by_k: dict[int, int] = {}
+
+    def open(
+        self,
+        request_id: int,
+        request: PlanRequest,
+        sent_us: int,
+        deadline_us: int | None,
+        attempt: int = 1,
+    ) -> PlanRecord:
+        interrupt = request.interrupt
+        if interrupt is not None:
+            answers = interrupt.cause.name
+        else:
+            answers = "first plan" if request.epoch == 0 else "replan"
+        pose = request.snapshot.pose if request.snapshot is not None else request.pose
+        capture = None
+        if pose is not None:
+            x, y, z = (float(v) for v in pose.position_m[:3])
+            capture = (x, y, z)
+        record = PlanRecord(
+            request_id=request_id,
+            epoch=request.epoch,
+            attempt=attempt,
+            answers=answers,
+            origin=request.origin,
+            sent_us=sent_us,
+            deadline_us=deadline_us,
+            capture_m=capture,
+        )
+        self._records[request_id] = record
+        while len(self._records) > self._maxlen:
+            _, old = self._records.popitem(last=False)
+            if old.k is not None:
+                self._by_k.pop(old.k, None)
+        return record
+
+    def get(self, request_id: int) -> PlanRecord | None:
+        return self._records.get(request_id)
+
+    def close(self, request_id: int, outcome: str, error: str = "") -> None:
+        """End a request that is still pending."""
+        record = self._records.get(request_id)
+        if record is not None and record.outcome == "pending":
+            record.outcome = outcome
+            record.error = error
+
+    def replied(self, request_id: int, now_us: int, timing: Mapping[str, Any] | None) -> None:
+        record = self._records.get(request_id)
+        if record is None:
+            return
+        record.replied_us = now_us
+        timing = timing or {}
+        queued, planning = timing.get("queued_us"), timing.get("planning_us")
+        record.queued_us = None if queued is None else int(queued)
+        record.planning_us = None if planning is None else int(planning)
+        details = timing.get("last_call") or {}
+        planner, first = details.get("planner"), details.get("first_token_us")
+        record.planner = None if planner is None else str(planner)
+        record.first_token_us = None if first is None else int(first)
+
+    def submitted(
+        self, request_id: int, k: int, now_us: int, tokens: int, ttl_us: int, clamped: bool
+    ) -> None:
+        record = self._records.get(request_id)
+        if record is None:
+            return
+        record.submitted_us, record.k, record.tokens = now_us, k, tokens
+        record.ttl_us, record.ttl_clamped = ttl_us, clamped
+        self._by_k[k] = request_id
+
+    def verdict(self, feedback: GoalFeedback, pose: Pose | None) -> None:
+        request_id = self._by_k.get(feedback.k)
+        record = None if request_id is None else self._records.get(request_id)
+        if record is None:
+            return
+        accepted = feedback.kind is FeedbackKind.ACK
+        record.verdict = "ack" if accepted else _reason(feedback)
+        record.verdict_us, record.d_stale = feedback.t_us, feedback.d_stale
+        if pose is not None and record.capture_m is not None:
+            here = np.asarray(pose.position_m[:3], dtype=np.float64)
+            record.displacement_m = float(np.linalg.norm(here - np.asarray(record.capture_m)))
+        if record.outcome == "pending":
+            record.outcome = "installed" if accepted else "refused"
+
+    def records(self) -> list[dict[str, Any]]:
+        return [record.as_dict() for record in self._records.values()]
+
+
+def _reason(feedback: GoalFeedback) -> str:
+    return "nack" if feedback.reason is None else feedback.reason.value
+
+
 class CortexService:
     """Cortex-side endpoint; every method is called from the one cortex-side thread.
 
@@ -178,6 +361,18 @@ class CortexService:
             as before Milestone 17: the fast loop publishes its latent at the start of a
             decision and its window at the end.
 
+        feedback_window: how many of the D-bus's last verdicts each request carries back
+            (``PlanRequest.feedback``, phase C).
+        reply_budget_us: each request's reply budget (``T_C^max`` by default: the D-bus's
+            ``cortex_timeout_us``, a reply or keep-alive within it); ``PlanRequest``'s field.
+        ttl_margin_us: a plan's TTL is lengthened to cover its reply time and this margin
+            (phase C): a plan that took longer than its TTL would otherwise arrive expired, and
+            its fresh interrupt would take as long again. The receiver's checks are unchanged
+            (B5: the age is ``now - t_snap``); epoch fencing and ``D_stale`` still refuse a plan
+            that a newer interrupt or a changed scene has overtaken.
+        ttl_cover: lengthen the TTL so (False: the stated TTL, as before Milestone 17; the
+            tests' control).
+
     The request's own fields are those of Milestone 16 either way: ``pose`` stays the newest
     pose when the request is built, which is what the goal composer and the mock planner read.
     Where the snapshot was taken is ``request.snapshot.pose``.
@@ -197,7 +392,15 @@ class CortexService:
         task: TaskSpec | None = None,
         frames: bool = False,
         require_snapshot: bool = False,
+        feedback_window: int = 4,
+        reply_budget_us: int | None = None,
+        ttl_margin_us: int = 500_000,
+        ttl_cover: bool = True,
     ) -> None:
+        if feedback_window < 0 or ttl_margin_us < 0:
+            raise ValueError("need feedback_window >= 0 and ttl_margin_us >= 0")
+        if reply_budget_us is not None and reply_budget_us <= 0:
+            raise ValueError("reply_budget_us must be positive")
         if task is not None and task.instruction != instruction:
             raise ValueError("the task's instruction differs from the service's instruction")
         if (frames or require_snapshot) and snapshots is None:
@@ -217,6 +420,13 @@ class CortexService:
         self._epoch = 0
         self.stats = CortexStats()
         self.feedback: deque[GoalFeedback] = deque(maxlen=64)
+        self._feedback_window = int(feedback_window)
+        self.reply_budget_us = int(
+            dbus.config.cortex_timeout_us if reply_budget_us is None else reply_budget_us
+        )
+        self.ttl_margin_us = int(ttl_margin_us)
+        self._ttl_cover = bool(ttl_cover)
+        self._retrieved_by_k: OrderedDict[int, tuple[int, ...]] = OrderedDict()
 
     def _shown(self, snapshot: CortexSnapshot) -> CortexSnapshot:
         """``snapshot`` as a planner receives it: with its frame only if frames are passed on."""
@@ -248,13 +458,45 @@ class CortexService:
     def keep_alive(self, now_us: int) -> None:
         self._dbus.keep_alive(now_us)
 
-    def drain_feedback(self) -> None:
+    def drain_feedback(self) -> list[GoalFeedback]:
+        """Take the D-bus's new verdicts; returns them, oldest first."""
+        new: list[GoalFeedback] = []
         while (item := self._dbus.poll_feedback()) is not None:
             self.feedback.append(item)
+            new.append(item)
             if item.kind is FeedbackKind.ACK:
                 self.stats.acks += 1
             else:
                 self.stats.nacks += 1
+        return new
+
+    def recent_verdicts(self) -> tuple[PlanVerdict, ...]:
+        """The last ``feedback_window`` verdicts, oldest first, as a request carries them."""
+        if self._feedback_window == 0:
+            return ()
+        recent = list(self.feedback)[-self._feedback_window :]
+        return tuple(
+            PlanVerdict(
+                k=item.k,
+                ack=item.ack,
+                t_us=item.t_us,
+                verdict="ack" if item.kind is FeedbackKind.ACK else _reason(item),
+                d_stale=None
+                if item.d_stale is None or not math.isfinite(item.d_stale)
+                else max(float(item.d_stale), 0.0),
+                retrieved=self._retrieved_by_k.get(item.k, ()),
+                detail=item.detail,
+            )
+            for item in recent
+        )
+
+    def hand_off(self, epoch: int, now_us: int, reason: str) -> None:
+        """No plan for ``epoch``: the explicit hand-off of Table 4 (the fast loop goes to L4)."""
+        self._dbus.hand_off(epoch, now_us, reason)
+        self.stats.hand_offs += 1
+
+    def newest_pose(self) -> Pose | None:
+        return self._pose.read()
 
     @property
     def epoch_seen(self) -> int:
@@ -294,6 +536,8 @@ class CortexService:
             pose=self._pose.read(),
             snapshot=shown,
             task=self._task,
+            feedback=self.recent_verdicts(),
+            reply_budget_us=self.reply_budget_us,
         )
 
     def pending_interrupt(self) -> InterruptPacket | None:
@@ -340,6 +584,8 @@ class CortexService:
             else tuple(self._shown(frame) for frame in context.keyframes),
             task=self._task,
             origin="" if context is None else context.origin,
+            feedback=self.recent_verdicts(),
+            reply_budget_us=self.reply_budget_us,
         )
 
     def next_request(self) -> PlanRequest | None:
@@ -348,12 +594,21 @@ class CortexService:
         return None if interrupt is None else self.request_for(interrupt)
 
     def submit(self, plan: EncodedPlan, request: PlanRequest, now_us: int) -> ComposedPlan:
-        """Compose ``G_k`` with ``ack = request.epoch`` and put it on the D-bus."""
+        """Compose ``G_k`` with ``ack = request.epoch`` and put it on the D-bus; its TTL covers
+        the plan's reply time (``ttl_margin_us``)."""
+        cover = now_us - request.t_us + self.ttl_margin_us
+        if self._ttl_cover and cover > plan.response.ttl_us:
+            response = dataclasses.replace(plan.response, ttl_us=int(cover))
+            plan = EncodedPlan(response, plan.h_milestones, plan.c_text)
+            self.stats.ttl_clamped += 1
         self._k += 1
         composed = self._composer.compose(
             plan.response, request, k=self._k, h_milestones=plan.h_milestones, c_text=plan.c_text
         )
         self._dbus.submit(composed.packet, now_us)
+        self._retrieved_by_k[composed.packet.k] = tuple(int(i) for i in composed.retrieved)
+        while len(self._retrieved_by_k) > 64:
+            self._retrieved_by_k.popitem(last=False)
         self.stats.submitted += 1
         self.stats.tokens += plan.response.tokens
         self.stats.composed += composed.packet.n_milestones
@@ -384,6 +639,12 @@ class InlineCortexLink:
         base_latency_us: fixed part of the deliberation time [us].
         default_passes_per_s: pass rate assumed when no governor is attached.
         invocation: when the cortex answers (default: every interrupt, at once).
+        retry_interval_us: a failed plan is tried again after this long while its request's
+            deadline (the service's ``reply_budget_us`` from the first try) allows; after
+            that its epoch is handed off to the terminal safe behavior (Milestone 17, decision
+            6). A planner that never fails (the mock) flies as before.
+
+    ``ledger`` records every request and what became of it (:class:`PlanRecord`).
     """
 
     def __init__(
@@ -396,7 +657,10 @@ class InlineCortexLink:
         base_latency_us: int = 100_000,
         default_passes_per_s: float = 20.0,
         invocation: CortexInvocation | None = None,
+        retry_interval_us: int = 1_000_000,
     ) -> None:
+        if retry_interval_us <= 0:
+            raise ValueError("retry_interval_us must be positive")
         self._service = service
         self._planner = planner
         self._text = text
@@ -404,10 +668,16 @@ class InlineCortexLink:
         self._base_us = base_latency_us
         self._default_rate = default_passes_per_s
         self._invocation = invocation if invocation is not None else CortexInvocation()
+        self._retry_us = int(retry_interval_us)
         self._started = False
-        self._thinking: tuple[int, EncodedPlan, PlanRequest] | None = None
+        self._thinking: tuple[int, EncodedPlan, PlanRequest, int] | None = None
         self._held: InterruptPacket | None = None
         self._next_clock_us: int | None = None
+        #: The request being answered: (request, its deadline [us], attempt), while it lasts.
+        self._attempt: tuple[PlanRequest, int, int] | None = None
+        self._retry_at: int | None = None
+        self._next_id = 0
+        self.ledger = PlanLedger()
         self.denied_ticks = 0
 
     @property
@@ -427,21 +697,49 @@ class InlineCortexLink:
             return self._default_rate
         return self._settings.read().cortical_passes_per_s
 
-    def _begin(self, request: PlanRequest, now_us: int) -> None:
+    def _begin(self, request: PlanRequest, now_us: int, *, attempt: int = 1) -> None:
+        if attempt == 1:
+            self._attempt = (request, now_us + self._service.reply_budget_us, 1)
+        assert self._attempt is not None
+        deadline = self._attempt[1]
+        self._next_id += 1
+        request_id = self._next_id
+        self.ledger.open(request_id, request, now_us, deadline, attempt)
         try:
             plan = plan_and_encode(self._planner, self._text, request)
-        except PlanError:
-            self._service.stats.plan_errors += 1
+        except PlanCancelled as exc:
+            self._service.stats.cancelled += 1
+            self.ledger.close(request_id, "cancelled", str(exc))
+            self._attempt, self._retry_at = None, None
             return
+        except PlanError as exc:
+            self._service.stats.plan_errors += 1
+            kind = "timeout" if isinstance(exc, PlanTimeout) else "failed"
+            self.ledger.replied(request_id, now_us, None)
+            if now_us + self._retry_us < deadline:
+                self.ledger.close(request_id, kind, str(exc))
+                self._attempt = (request, deadline, attempt + 1)
+                self._retry_at = now_us + self._retry_us
+                self._service.stats.retries += 1
+            else:
+                self.ledger.close(request_id, "handed_off", str(exc))
+                self._service.hand_off(request.epoch, now_us, str(exc))
+                self._attempt, self._retry_at = None, None
+            return
+        self.ledger.replied(request_id, now_us, None)
+        self._attempt, self._retry_at = None, None
         rate = max(self._rate(), 1e-9)
         ready = now_us + self._base_us + round(plan.response.tokens / rate * 1e6)
-        self._thinking = (ready, plan, request)
+        self._thinking = (ready, plan, request, request_id)
 
     def _restart(self, request: PlanRequest, now_us: int) -> None:
-        """Start on ``request``; a plan still being worked on is superseded."""
+        """Start on ``request``; a plan still being worked on, or one waiting to be tried
+        again, is superseded."""
         if self._thinking is not None:
             self._service.stats.superseded += 1
+            self.ledger.close(self._thinking[3], "superseded")
         self._thinking = None
+        self._attempt, self._retry_at = None, None
         self._begin(request, now_us)
 
     def _clocked(self, now_us: int) -> PlanRequest | None:
@@ -467,7 +765,8 @@ class InlineCortexLink:
     def __call__(self, now_us: int) -> None:
         service = self._service
         service.keep_alive(now_us)
-        service.drain_feedback()
+        for item in service.drain_feedback():
+            self.ledger.verdict(item, service.newest_pose())
         if self._rate() <= 0.0:  # the governor has denied cortical compute: think later
             self.denied_ticks += 1
             return
@@ -488,10 +787,23 @@ class InlineCortexLink:
             due = self._clocked(now_us)
             if due is not None:
                 self._restart(due, now_us)
+        retry = self._attempt
+        if self._retry_at is not None and now_us >= self._retry_at and retry is not None:
+            self._retry_at = None
+            self._begin(retry[0], now_us, attempt=retry[2])
         if self._thinking is not None and now_us >= self._thinking[0]:
-            _, plan, request = self._thinking
+            _, plan, request, request_id = self._thinking
             self._thinking = None
-            service.submit(plan, request, now_us)
+            composed = service.submit(plan, request, now_us)
+            packet = composed.packet
+            self.ledger.submitted(
+                request_id,
+                packet.k,
+                now_us,
+                plan.response.tokens,
+                packet.ttl_us,
+                packet.ttl_us != plan.response.ttl_us,
+            )
 
 
 class ProcessCortexLink:
@@ -507,12 +819,32 @@ class ProcessCortexLink:
         liveness_us: the worker counts as alive if it sent anything within this time [us].
         deliberation: hold each plan for its modelled deliberation time (module docstring);
             None submits a plan as soon as it comes back.
+        settings: the governor's settings mailbox, whose pass budget (Proposition 1) the
+            bridge sends the worker when it changes and every ``budget_period_us``; default:
+            the deliberation's.
+        retry_interval_us: a failed plan is tried again after this long while its deadline
+            allows; then its epoch is handed off (Milestone 17, decision 6).
+        budget_period_us: the longest time between two budget messages [us].
+        drain: the worker keeps only the newest request and cancels a superseded call (False:
+            requests in order, as before Milestone 17: the tests' control).
 
-    A plan the composer cannot compose (an oracle that cannot render, a malformed plan) is
-    counted as a plan error and kept in ``errors``; the bridge thread goes on. A planner whose
-    factory says it plans from the snapshot or reads its frames
-    (:func:`~brain_vpa.cortex.planner.planner_requirements`) is refused here, before the worker
-    starts, unless the service provides them (:meth:`CortexService.check_planner`).
+    Milestone 17, phase C. Every request has a deadline, ``service.reply_budget_us`` after it
+    was first sent (``T_C^max``). A plan or an error must come back by then:
+
+    * an error before the deadline is tried again (the same request, ``retry_interval_us``
+      later); at the deadline, or with no time for another try, the epoch is handed off to
+      the terminal safe behavior (:meth:`CortexService.hand_off`, Table 4);
+    * no reply by the deadline (a hung call: the worker's heartbeat alone would keep the link
+      alive for the whole L3 attempt) hands the epoch off as well, and the worker is told to
+      cancel the call;
+    * a newer request supersedes the pending one: the worker cancels its call.
+
+    ``ledger`` records every request (:class:`PlanRecord`); :meth:`report` gives the records
+    and the counters for a flight's report. A plan the composer cannot compose (an oracle that
+    cannot render, a malformed plan) is counted as a plan error and kept in ``errors``; the
+    bridge thread goes on. A planner whose factory says it plans from the snapshot or reads its
+    frames (:func:`~brain_vpa.cortex.planner.planner_requirements`) is refused here, before the
+    worker starts, unless the service provides them (:meth:`CortexService.check_planner`).
     """
 
     def __init__(
@@ -527,18 +859,37 @@ class ProcessCortexLink:
         poll_s: float = 0.02,
         liveness_us: int = 1_000_000,
         deliberation: Deliberation | None = None,
+        settings: LatestValue[GovernorSettings] | None = None,
+        retry_interval_us: int = 1_000_000,
+        budget_period_us: int = 1_000_000,
+        drain: bool = True,
     ) -> None:
         service.check_planner(resolve(planner_path))
+        if retry_interval_us <= 0 or budget_period_us <= 0:
+            raise ValueError("retry_interval_us and budget_period_us must be positive")
         self._service = service
         self._clock = clock_us
         self._poll_s = poll_s
         self._liveness_us = liveness_us
         self._deliberation = deliberation
+        self._settings = (
+            settings if settings is not None or deliberation is None else deliberation.settings
+        )
+        self._retry_us = int(retry_interval_us)
+        self._budget_period_us = int(budget_period_us)
         #: A plan back from the worker that waits for its deliberation time:
-        #: (sent [us], plan, request, ready [us] or None while the governor denies compute).
-        self._parked: tuple[int, EncodedPlan, PlanRequest, int | None] | None = None
+        #: (sent [us], plan, request, ready [us] or None while the governor denies compute,
+        #: request id).
+        self._parked: tuple[int, EncodedPlan, PlanRequest, int | None, int] | None = None
         self._sent_us: dict[int, int] = {}
+        self._deadline_us: dict[int, int] = {}
+        #: A failed request waiting to be tried again: (when [us], request, deadline, attempt).
+        self._retry: tuple[int, PlanRequest, int, int] | None = None
+        self._budget_sent: tuple[float, int] | None = None
+        self.budget_messages = 0
         self.denied_polls = 0
+        self.ledger = PlanLedger()
+        default_rate = 20.0 if deliberation is None else deliberation.default_passes_per_s
         context = multiprocessing.get_context("spawn")
         self._conn, child = context.Pipe(duplex=True)
         self._process = context.Process(
@@ -550,6 +901,7 @@ class ProcessCortexLink:
                 encoder_path,
                 dict(encoder_kwargs or {}),
             ),
+            kwargs={"drain": drain, "default_passes_per_s": default_rate},
             name="brain-vpa-cortex",
             daemon=True,
         )
@@ -612,50 +964,123 @@ class ProcessCortexLink:
                 self._process.join(timeout=5.0)
         self._conn.close()
 
-    def _send(self, request: PlanRequest) -> None:
-        self._next_id += 1
-        self._pending = {self._next_id: request}  # an older request is superseded
-        self._sent_us = {self._next_id: self._clock()}
-        if self._parked is not None:  # so is a plan that waits for its deliberation time
-            self._parked = None
-            self._service.stats.superseded += 1
+    def report(self) -> dict[str, Any]:
+        """The link's part of a flight's report: every request's record, the counters, the
+        last errors and the budget messages sent."""
+        return {
+            "plans": self.ledger.records(),
+            "stats": dataclasses.asdict(self._service.stats),
+            "errors": list(self.errors[-8:]),
+            "budget_messages": self.budget_messages,
+        }
+
+    def _post(self, message: tuple[Any, ...]) -> bool:
         try:
-            self._conn.send(("plan", self._next_id, request))
+            self._conn.send(message)
         except (OSError, ValueError) as exc:
             self.errors.append(f"send failed: {exc}")
+            return False
+        return True
 
-    def _submit(self, plan: EncodedPlan, request: PlanRequest, now_us: int) -> None:
+    def _send(
+        self, request: PlanRequest, *, deadline_us: int | None = None, attempt: int = 1
+    ) -> None:
+        now = self._clock()
+        self._next_id += 1
+        request_id = self._next_id
+        for older in self._pending:  # an older request is superseded: the worker cancels it
+            self.ledger.close(older, "superseded")
+        if attempt == 1:
+            self._retry = None  # so is a failed one waiting to be tried again
+        self._pending = {request_id: request}
+        self._sent_us = {request_id: now}
+        deadline = now + self._service.reply_budget_us if deadline_us is None else deadline_us
+        self._deadline_us = {request_id: deadline}
+        if self._parked is not None:  # so is a plan that waits for its deliberation time
+            self.ledger.close(self._parked[4], "superseded")
+            self._parked = None
+            self._service.stats.superseded += 1
+        self.ledger.open(request_id, request, now, deadline, attempt)
+        self._post(("plan", request_id, request))
+
+    def _submit(
+        self, plan: EncodedPlan, request: PlanRequest, now_us: int, request_id: int
+    ) -> None:
         try:
-            self._service.submit(plan, request, now_us)
+            composed = self._service.submit(plan, request, now_us)
         except (RuntimeError, ValueError) as exc:
             self._service.stats.plan_errors += 1
             self.errors.append(f"compose failed: {type(exc).__name__}: {exc}")
+            self.ledger.close(request_id, "failed", str(exc))
+            return
+        packet = composed.packet
+        self.ledger.submitted(
+            request_id,
+            packet.k,
+            now_us,
+            plan.response.tokens,
+            packet.ttl_us,
+            packet.ttl_us != plan.response.ttl_us,
+        )
+
+    def _failed(
+        self, request_id: int, request: PlanRequest, now_us: int, error: str, kind: str
+    ) -> None:
+        """A request's plan failed: try it again while its deadline allows, else hand off."""
+        deadline = self._deadline_us.pop(request_id, now_us)
+        record = self.ledger.get(request_id)
+        attempt = 1 if record is None else record.attempt
+        if now_us + self._retry_us < deadline:
+            self.ledger.close(request_id, kind, error)
+            self._retry = (now_us + self._retry_us, request, deadline, attempt + 1)
+            self._service.stats.retries += 1
+        else:
+            self.ledger.close(request_id, "handed_off", error)
+            self._service.hand_off(request.epoch, now_us, error)
 
     def _receive(self, now_us: int) -> None:
         try:
             while self._conn.poll(0):
                 message = self._conn.recv()
                 self._last_heard_us = now_us
-                if message[0] == "plan":
-                    request = self._pending.pop(message[1], None)
-                    sent = self._sent_us.pop(message[1], now_us)
+                kind = message[0]
+                if kind == "plan":
+                    request_id = message[1]
+                    timing = message[3] if len(message) > 3 else None
+                    request = self._pending.pop(request_id, None)
+                    sent = self._sent_us.pop(request_id, now_us)
+                    self._deadline_us.pop(request_id, None)
+                    self.ledger.replied(request_id, now_us, timing)
                     if request is None:
                         self._service.stats.superseded += 1
                     elif self._deliberation is None:
-                        self._submit(message[2], request, now_us)
+                        self._submit(message[2], request, now_us, request_id)
                     else:
-                        self._park(sent, message[2], request, now_us)
-                elif message[0] == "error":
-                    self._pending.pop(message[1], None)
+                        self._park(sent, message[2], request, now_us, request_id)
+                elif kind == "error":
+                    request_id = message[1]
+                    reason = str(message[2])
+                    request = self._pending.pop(request_id, None)
+                    self._sent_us.pop(request_id, None)
                     self._service.stats.plan_errors += 1
-                    self.errors.append(str(message[2]))
+                    self.errors.append(reason)
+                    self.ledger.replied(request_id, now_us, None)
+                    if request is not None:
+                        failure = str(message[3]) if len(message) > 3 else "failed"
+                        self._failed(request_id, request, now_us, reason, failure)
+                elif kind == "cancelled":
+                    self._service.stats.cancelled += 1
+                    self.ledger.close(message[1], "cancelled")
         except (EOFError, OSError):
             self._last_heard_us = None if not self._process.is_alive() else self._last_heard_us
 
-    def _park(self, sent_us: int, plan: EncodedPlan, request: PlanRequest, now_us: int) -> None:
+    def _park(
+        self, sent_us: int, plan: EncodedPlan, request: PlanRequest, now_us: int, request_id: int
+    ) -> None:
         assert self._deliberation is not None
         delay = self._deliberation.delay_us(plan.response.tokens)
-        self._parked = (sent_us, plan, request, None if delay is None else sent_us + delay)
+        ready = None if delay is None else sent_us + delay
+        self._parked = (sent_us, plan, request, ready, request_id)
         self._release(now_us)
 
     def _release(self, now_us: int) -> None:
@@ -663,17 +1088,42 @@ class ProcessCortexLink:
         parked = self._parked
         if parked is None or self._deliberation is None:
             return
-        sent, plan, request, ready = parked
+        sent, plan, request, ready, request_id = parked
         if ready is None:  # denied so far: the time starts when the budget returns
             delay = self._deliberation.delay_us(plan.response.tokens)
             if delay is None:
                 self.denied_polls += 1
                 return
             ready = now_us + delay
-            self._parked = (sent, plan, request, ready)
+            self._parked = (sent, plan, request, ready, request_id)
         if now_us >= ready:
             self._parked = None
-            self._submit(plan, request, now_us)
+            self._submit(plan, request, now_us, request_id)
+
+    def _overdue(self, now_us: int) -> None:
+        """A request without a reply by its deadline: hand its epoch off, cancel its call."""
+        for request_id, deadline in list(self._deadline_us.items()):
+            if now_us <= deadline or request_id not in self._pending:
+                continue
+            request = self._pending.pop(request_id)
+            self._deadline_us.pop(request_id, None)
+            self._sent_us.pop(request_id, None)
+            self._service.stats.deadline_misses += 1
+            reason = f"no reply within {self._service.reply_budget_us} us"
+            self.ledger.close(request_id, "deadline", reason)
+            self._service.hand_off(request.epoch, now_us, reason)
+            self._post(("cancel", request_id))
+
+    def _budget(self, now_us: int) -> None:
+        """Send the governor's pass budget when it changed, and every ``budget_period_us``."""
+        if self._settings is None:
+            return
+        rate = float(self._settings.read().cortical_passes_per_s)
+        last = self._budget_sent
+        due = last is None or rate != last[0] or now_us - last[1] >= self._budget_period_us
+        if due and self._post(("budget", rate)):
+            self._budget_sent = (rate, now_us)
+            self.budget_messages += 1
 
     def _bridge(self) -> None:
         service, started = self._service, False
@@ -685,7 +1135,14 @@ class ProcessCortexLink:
             alive = heard is not None and now - heard <= self._liveness_us
             if alive and self._process.is_alive():
                 service.keep_alive(now)
-            service.drain_feedback()
+            for item in service.drain_feedback():
+                self.ledger.verdict(item, service.newest_pose())
+            self._budget(now)
+            self._overdue(now)
+            retry = self._retry
+            if retry is not None and now >= retry[0] and not self._pending:
+                self._retry = None
+                self._send(retry[1], deadline_us=retry[2], attempt=retry[3])
             if not started:
                 request = service.initial_request()
                 if request is not None:
