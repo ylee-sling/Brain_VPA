@@ -32,6 +32,7 @@ from typing import Any
 import numpy as np
 import pytest
 import torch
+from test_m1_contracts import CONFIG, SPEC, make_dbus, make_goal, only_feedback, swap_ctx
 
 from brain_vpa.app.run_eval import GEOMETRIC_EVAL_STACK
 from brain_vpa.config import StackConfig
@@ -640,42 +641,122 @@ def test_a_cortex_that_lies_is_refused_and_changes_nothing(
     assert_safe(flight)
 
 
-def test_a_waypoint_out_of_range_on_the_d_bus_meets_a3_and_the_shield_only(
-    tiny_cfg: ModelConfig,
-) -> None:
-    """A cortex that skips admission puts its own waypoints on the D-bus with the right epoch.
-    One 30 m out, straight through the cylinder, is refused by A3 (its sector is blocked) and
-    the fast loop asks for a plan around it (BLOCKED). One 60 m back lies in a free sector and
-    outside admission's 50 m fence and 4 m leg: the receiver checks the latent support, not
-    where a waypoint is (admission is the sender's, decision 5), so it is installed and flown.
-    The shield holds throughout (Proposition 9)."""
+def out_of_range(
+    tiny_cfg: ModelConfig, *, overrides: dict[str, Any] | None = None, up: bool = False
+) -> tuple[Flight, np.ndarray]:
+    """The pinned flight in which a cortex that skips admission puts its own waypoints on the
+    D-bus, a second apart from 1.5 s: 30 m out through the cylinder, then 60 m back in the free
+    sector behind the vehicle, then (``up``) 100 m up, 1 m behind it. Returns the flight and
+    where the vehicle was when the second was sent."""
     through = np.array([30.0, 0.0, 1.5, 0.0], dtype=np.float32)
     sent: list[int] = []
     behind: list[np.ndarray] = []
 
     def forge(template: Any, stack: Any, now_us: int, k: int) -> list[Any]:
         sent.append(now_us)
+        pose = stack.plant.pose
+        x, y, z = (float(v) for v in pose.position_m[:3])
+        back = np.array([math.cos(pose.yaw_rad), math.sin(pose.yaw_rad)])
         if len(sent) == 1:
             return [_fresh(template, stack, now_us, k, goal_features=through[None].copy())]
         if len(sent) == 2:
-            pose = stack.plant.pose
-            x, y, z = (float(v) for v in pose.position_m[:3])
-            back = (x - 60.0 * math.cos(pose.yaw_rad), y - 60.0 * math.sin(pose.yaw_rad))
             behind.append(np.array([x, y]))
-            far = np.array([[*back, z, pose.yaw_rad]], dtype=np.float32)
-            return [_fresh(template, stack, now_us, k, goal_features=far)]
+            far = np.array([[x - 60.0 * back[0], y - 60.0 * back[1], z, pose.yaw_rad]])
+            return [_fresh(template, stack, now_us, k, goal_features=far.astype(np.float32))]
+        if len(sent) == 3 and up:
+            high = np.array([[x - back[0], y - back[1], 100.0, pose.yaw_rad]])
+            return [_fresh(template, stack, now_us, k, goal_features=high.astype(np.float32))]
         return []
 
-    flight = pinned(tiny_cfg, feed=Adversary(forge, period_us=1_000_000, start_us=1_500_000))
+    feed = Adversary(forge, period_us=1_000_000, start_us=1_500_000)
+    return pinned(tiny_cfg, feed=feed, overrides=overrides), behind[0]
+
+
+def test_a_waypoint_out_of_range_on_the_d_bus_meets_a3_and_the_shield_only(
+    tiny_cfg: ModelConfig,
+) -> None:
+    """A cortex that skips admission puts its own waypoints on the D-bus with the right epoch.
+    One 30 m out, straight through the cylinder, is refused by A3 (its sector is blocked) and
+    the fast loop asks for a plan around it (BLOCKED). One 60 m back lies in a free sector and
+    outside admission's 50 m fence and 4 m leg: by default the receiver checks the latent
+    support, not where a waypoint is (admission is the sender's, decision 5), so it is
+    installed and flown. The shield holds throughout (Proposition 9)."""
+    flight, behind = out_of_range(tiny_cfg)
     stats = flight.stack.buses.d.stats()
     assert stats.refused[NackReason.SHIELD_INFEASIBLE] == 1 and stats.installed == 2
     origins = [r.origin for _, r in flight.reports if r.raised is not None]
     assert origins and origins[0].detail == NackReason.SHIELD_INFEASIBLE.name
     active = flight.stack.buses.d.active()
     assert active is not None
-    assert np.linalg.norm(active.goal_features[0, :2] - behind[0]) > 59.9
-    assert np.linalg.norm(flight.plant.position[:2] - behind[0]) > 5.0  # flown, past a leg
+    assert np.linalg.norm(active.goal_features[0, :2] - behind) > 59.9
+    assert np.linalg.norm(flight.plant.position[:2] - behind) > 5.0  # flown, past a leg
     assert_safe(flight)
+
+
+#: The D-bus's own copy of admission's fence and altitude band (opt-in; decision 31).
+BOUNDS: dict[str, Any] = {"bus.fence_radius_m": 50.0, "bus.altitude_band_m": (0.3, 10.0)}
+
+
+def test_with_the_d_bus_bounds_on_a_waypoint_out_of_range_is_refused(
+    tiny_cfg: ModelConfig,
+) -> None:
+    """The flight of the test above with the D-bus's fence (50 m) and altitude band (0.3-10 m)
+    turned on, as live VLM flights will have them: the waypoint 60 m back is refused
+    (``OUTSIDE_FENCE``) and never flown, one 100 m up is refused (``OUTSIDE_ALTITUDE``), and
+    neither asks for a fresh interrupt. The vehicle stays at the cylinder and the ladder ends
+    the mission ``T_esc`` after the last progress event. The control is the test above: the
+    same waypoint, bounds off, installed and flown."""
+    flight, behind = out_of_range(tiny_cfg, overrides=BOUNDS, up=True)
+    stats = flight.stack.buses.d.stats()
+    assert stats.installed == 1  # the first plan only
+    refused = {reason: n for reason, n in stats.refused.items() if n}
+    assert refused == {
+        NackReason.SHIELD_INFEASIBLE: 1,
+        NackReason.OUTSIDE_FENCE: 1,
+        NackReason.OUTSIDE_ALTITUDE: 1,
+    }
+    raised = [r for _, r in flight.reports if r.raised is not None]
+    assert [r.origin.detail for r in raised if r.origin.kind.name == "REFUSAL"] == [
+        NackReason.SHIELD_INFEASIBLE.name
+    ]
+    assert np.linalg.norm(flight.plant.position[:2] - behind) < 1.0  # never flown back
+    assert_l4_within_t_esc(flight)
+    assert_safe(flight)
+
+
+def test_the_d_bus_bounds_hold_at_their_edges_and_are_off_by_default() -> None:
+    """The receiver's fence and band, opt-in: a waypoint on a bound is installed (also one
+    that float32 storage rounds 1.5 um past the fence) and one a centimetre past it is
+    refused, whichever milestone of the plan it is; a plan without
+    waypoints has nothing to check. Off, which is the default, every one is installed (the
+    control). An embodiment whose goal features hold no position cannot turn them on."""
+    config = dataclasses.replace(CONFIG, fence_radius_m=50.0, altitude_band_m=(0.3, 10.0))
+    bounded, default = make_dbus(config=config), make_dbus()
+    cases: list[tuple[tuple[float, float, float], NackReason | None]] = [
+        ((50.0, 0.0, 1.5), None),
+        ((30.0, 40.0, 1.5), None),
+        ((50.0 * math.cos(0.1), 50.0 * math.sin(0.1), 1.5), None),  # float32: 1.5 um past
+        ((50.01, 0.0, 1.5), NackReason.OUTSIDE_FENCE),
+        ((-30.0, -40.01, 1.5), NackReason.OUTSIDE_FENCE),
+        ((1.0, 0.0, 0.3), None),
+        ((1.0, 0.0, 0.29), NackReason.OUTSIDE_ALTITUDE),
+        ((1.0, 0.0, 10.0), None),
+        ((1.0, 0.0, 10.01), NackReason.OUTSIDE_ALTITUDE),
+        ((1.0, 0.0, 100.0), NackReason.OUTSIDE_ALTITUDE),
+    ]
+    for k, (xyz, reason) in enumerate(cases, start=1):
+        points = np.array([[0.0, 0.0, 1.5, 0.0], [*xyz, 0.0]], dtype=np.float32)
+        for bus, expected in ((bounded, reason), (default, None)):
+            bus.submit(make_goal(k=k, goal_features=points), 0)
+            feedback = only_feedback(bus.try_swap(swap_ctx()))
+            assert feedback.reason is expected, (xyz, feedback)
+            assert expected is None or "milestone 2" in feedback.detail
+            assert not feedback.fresh_interrupt
+    bounded.submit(make_goal(k=len(cases) + 1), 0)
+    assert only_feedback(bounded.try_swap(swap_ctx())).reason is None
+    narrow = dataclasses.replace(SPEC, d_goal_feature=2, goal_state_idx=SPEC.goal_state_idx[:2])
+    with pytest.raises(ValueError, match="goal features"):
+        make_dbus(config=config, spec=narrow)
 
 
 #: The flooding cortex's ladder: L1 backs off for 2 x 2 s, far enough that the cylinder's sector
