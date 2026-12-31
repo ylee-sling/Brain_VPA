@@ -81,12 +81,18 @@ from brain_vpa.eval.scenarios import (
 )
 from brain_vpa.models import ModelConfig, checkpoint_renderer
 from brain_vpa.runtime.cortex_link import Deliberation, ProcessCortexLink
+from brain_vpa.runtime.interpreter import RealtimeSettings
 from brain_vpa.training import train_stage1_jepa, train_stage2_flow
 from brain_vpa.training.data import Episode, dataset_renderer
 
 REPO = Path(__file__).resolve().parents[1]
 #: Open worlds of renderer 3: no blocker, so the expert flies straight to the goal.
 OPEN = ScenarioConfig(renderer=GAZEBO_RENDERER, p_blocker=0.0)
+#: The collector the real runs fly with (J9: ``--gc flight``): none runs while a stack flies.
+#: Under the interpreter's default a full collection stops every thread of the flying process
+#: (here pytest's, which holds the whole suite) for 130-285 ms, past the link's 100 ms command
+#: timeout, and the link hovers; ``tests/test_m14_timing.py`` flies the default on purpose.
+FLIGHT_GC = RealtimeSettings(gc="flight")
 
 
 def _world(obstacles: list[tuple[float, float]] | None = None) -> Scenario:
@@ -457,7 +463,7 @@ def collected(tmp_path_factory: pytest.TempPathFactory, tiny_cfg: ModelConfig) -
         plant="px4_gazebo",
         scenario=OPEN,
         mission=MissionConfig(duration_s=25.0, tail_s=0.4),
-        gazebo=GazeboPlantConfig(simulator="fake", worlds=str(root / "worlds")),
+        gazebo=GazeboPlantConfig(simulator="fake", worlds=str(root / "worlds"), realtime=FLIGHT_GC),
     )
     threads = torch.get_num_threads()
     torch.set_num_threads(1)
@@ -555,7 +561,7 @@ def stalled_and_abandoned(
     cfg = StackConfig(model=tiny_cfg)
     spec = cfg.spec()
     models = seeded_models(spec, cfg)
-    plant = GazeboPlantConfig(simulator="fake")
+    plant = GazeboPlantConfig(simulator="fake", realtime=FLIGHT_GC)
     worlds = WorldCache(tmp_path_factory.mktemp("worlds"), None)
     session = RealtimeSession(spec, plant, make_simulator(plant), worlds)
     options = RuntimeOptions(preconditions=True, precondition_radius_m=0.5)

@@ -73,6 +73,7 @@ from brain_vpa.eval.registry import ARRIVAL_M, RuntimeOptions, apply_overrides
 from brain_vpa.eval.scenarios import Scenario, ScenarioConfig, make_scenario
 from brain_vpa.models import ModelConfig
 from brain_vpa.runtime.cortex_link import InlineCortexLink
+from brain_vpa.runtime.interpreter import RealtimeSettings
 
 SEED = 5
 SCENARIO_SEED = 1_000_003
@@ -856,7 +857,7 @@ def realtime_flight(tiny_cfg: ModelConfig, tmp_path_factory: pytest.TempPathFact
     cfg = StackConfig(model=tiny_cfg)
     spec = cfg.spec()
     models = seeded_models(spec, cfg)
-    plant = GazeboPlantConfig(simulator="fake")
+    plant = GazeboPlantConfig(simulator="fake", realtime=RealtimeSettings(gc="flight"))  # J9
     worlds = WorldCache(tmp_path_factory.mktemp("worlds"), None)
     session = RealtimeSession(spec, plant, make_simulator(plant), worlds)
     options = RuntimeOptions(preconditions=True, precondition_radius_m=ARRIVAL_M)
