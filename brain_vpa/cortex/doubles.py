@@ -24,11 +24,18 @@ import dataclasses
 import time
 from collections.abc import Callable, Sequence
 
-from ..contracts.packets import quadrotor_px4_sitl_spec
+from ..contracts.packets import SymbolicPrecondition, quadrotor_px4_sitl_spec
 from ..contracts.rules import PlanRequest, PlanResponse
 from .admission import AdmissionBounds
 from .chat import ScriptedChatBackend, ScriptedTurn, WallClock
-from .planner import FallbackPlanner, MockCortex, PlanError, Planner, planner_requirements
+from .planner import (
+    FallbackPlanner,
+    MockCortex,
+    PlanError,
+    Planner,
+    PreconditionPlanner,
+    planner_requirements,
+)
 from .prompt import PlanDefaults
 
 __all__ = ["budget_echo_planner", "failing_planner", "hung_planner", "scripted_vlm_planner"]
@@ -54,10 +61,12 @@ def scripted_vlm_planner(
     reply_budget_us: int = 12_000_000,
     min_free_range_m: float = 1.0,
     pass_budget: Callable[[], float] | None = None,
+    precondition: SymbolicPrecondition | None = None,
 ) -> Planner:
     """A VLM planner whose server is scripted: each call answers the next of ``replies`` (the
     last repeats) after ``latency_us`` of wall time, on the call's scope (cancellable). With
-    ``fallback`` the mock planner answers when the VLM has no plan."""
+    ``fallback`` the mock planner answers when the VLM has no plan. ``precondition`` (the arm's
+    pose test, Milestone 17 phase D) is given to every milestone, as a mission's planner is."""
     from .vlm import DEFAULT_ENVELOPE, VlmPlanner  # local: vlm need not load for the others
 
     texts = list(replies) or ["{}"]
@@ -73,9 +82,10 @@ def scripted_vlm_planner(
         clock=WallClock(),
         pass_budget=pass_budget,
     )
-    if not fallback:
-        return vlm
-    return FallbackPlanner((vlm, _mock(waypoints, min_free_range_m)), names=("vlm", "mock"))
+    planner: Planner = vlm
+    if fallback:
+        planner = FallbackPlanner((vlm, _mock(waypoints, min_free_range_m)), names=("vlm", "mock"))
+    return planner if precondition is None else PreconditionPlanner(planner, precondition)
 
 
 class _Failing:

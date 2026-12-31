@@ -51,6 +51,7 @@ from ..contracts.cortical import CortexSnapshot, PlanVerdict, SnapshotWindow, Ta
 from ..contracts.packets import InterruptPacket
 from ..contracts.rules import CorticalTrace, EncodedPlan, PlanRequest
 from ..contracts.world import GovernorSettings, Pose
+from ..cortex.chat import VirtualClock
 from ..cortex.planner import (
     PlanCancelled,
     PlanError,
@@ -643,6 +644,13 @@ class InlineCortexLink:
             deadline (the service's ``reply_budget_us`` from the first try) allows; after
             that its epoch is handed off to the terminal safe behavior (Milestone 17, decision
             6). A planner that never fails (the mock) flies as before.
+        planner_clock: the virtual clock the planner runs on (a scripted chat backend's), or
+            None. With it a call's time is the time it took on that clock: its plan or its
+            error comes back that long after the request, in place of the token model, and a
+            reply that would come after the request's deadline is handed off at the deadline,
+            as the process link does (Milestone 17, phase D). The clock is moved forward to the
+            stack's time before each call and never back. Without it the token model applies
+            and a planner's error counts at once, as before.
 
     ``ledger`` records every request and what became of it (:class:`PlanRecord`).
     """
@@ -658,6 +666,7 @@ class InlineCortexLink:
         default_passes_per_s: float = 20.0,
         invocation: CortexInvocation | None = None,
         retry_interval_us: int = 1_000_000,
+        planner_clock: VirtualClock | None = None,
     ) -> None:
         if retry_interval_us <= 0:
             raise ValueError("retry_interval_us must be positive")
@@ -676,6 +685,12 @@ class InlineCortexLink:
         #: The request being answered: (request, its deadline [us], attempt), while it lasts.
         self._attempt: tuple[PlanRequest, int, int] | None = None
         self._retry_at: int | None = None
+        self._planner_clock = planner_clock
+        #: A call on the planner's clock whose plan or error is still on its way:
+        #: (when it comes back [us], request id, request, plan or None, error or None).
+        self._reply: tuple[int, int, PlanRequest, EncodedPlan | None, PlanError | None] | None = (
+            None
+        )
         self._next_id = 0
         self.ledger = PlanLedger()
         self.denied_ticks = 0
@@ -705,6 +720,13 @@ class InlineCortexLink:
         self._next_id += 1
         request_id = self._next_id
         self.ledger.open(request_id, request, now_us, deadline, attempt)
+        clock = self._planner_clock
+        started = 0
+        if clock is not None:
+            clock.wait_until(now_us)  # the planner's clock catches up with the stack's
+            started = clock.now_us()
+        plan: EncodedPlan | None = None
+        error: PlanError | None = None
         try:
             plan = plan_and_encode(self._planner, self._text, request)
         except PlanCancelled as exc:
@@ -713,24 +735,67 @@ class InlineCortexLink:
             self._attempt, self._retry_at = None, None
             return
         except PlanError as exc:
+            error = exc
+        if clock is not None:  # the call comes back when its time on the planner's clock is up
+            self._reply = (now_us + clock.now_us() - started, request_id, request, plan, error)
+            return
+        self._replied(request_id, request, plan, error, now_us, now_us)
+
+    def _replied(
+        self,
+        request_id: int,
+        request: PlanRequest,
+        plan: EncodedPlan | None,
+        error: PlanError | None,
+        replied_us: int,
+        now_us: int,
+    ) -> None:
+        """A call's plan or error is back (at ``replied_us``): an error is tried again while the
+        request's deadline allows, else its epoch is handed off; a plan goes on to the D-bus
+        after the token model's time (at once on the planner's clock)."""
+        assert self._attempt is not None
+        _, deadline, attempt = self._attempt
+        self.ledger.replied(request_id, replied_us, None)
+        if error is not None or plan is None:
             self._service.stats.plan_errors += 1
-            kind = "timeout" if isinstance(exc, PlanTimeout) else "failed"
-            self.ledger.replied(request_id, now_us, None)
+            kind = "timeout" if isinstance(error, PlanTimeout) else "failed"
+            reason = str(error)
             if now_us + self._retry_us < deadline:
-                self.ledger.close(request_id, kind, str(exc))
+                self.ledger.close(request_id, kind, reason)
                 self._attempt = (request, deadline, attempt + 1)
                 self._retry_at = now_us + self._retry_us
                 self._service.stats.retries += 1
             else:
-                self.ledger.close(request_id, "handed_off", str(exc))
-                self._service.hand_off(request.epoch, now_us, str(exc))
+                self.ledger.close(request_id, "handed_off", reason)
+                self._service.hand_off(request.epoch, now_us, reason)
                 self._attempt, self._retry_at = None, None
             return
-        self.ledger.replied(request_id, now_us, None)
         self._attempt, self._retry_at = None, None
-        rate = max(self._rate(), 1e-9)
-        ready = now_us + self._base_us + round(plan.response.tokens / rate * 1e6)
+        if self._planner_clock is not None:
+            ready = now_us
+        else:
+            rate = max(self._rate(), 1e-9)
+            ready = now_us + self._base_us + round(plan.response.tokens / rate * 1e6)
         self._thinking = (ready, plan, request, request_id)
+
+    def _due(self, now_us: int) -> None:
+        """Deliver the call on the planner's clock that has come back, or hand off its epoch
+        when no reply has come by its request's deadline (the process link's ``_overdue``)."""
+        reply = self._reply
+        if reply is None or self._attempt is None:
+            return
+        at_us, request_id, request, plan, error = reply
+        deadline = self._attempt[1]
+        if at_us > deadline and now_us > deadline:
+            self._reply = None
+            self._attempt, self._retry_at = None, None
+            self._service.stats.deadline_misses += 1
+            reason = f"no reply within {self._service.reply_budget_us} us"
+            self.ledger.close(request_id, "deadline", reason)
+            self._service.hand_off(request.epoch, now_us, reason)
+        elif at_us <= deadline and now_us >= at_us:
+            self._reply = None
+            self._replied(request_id, request, plan, error, at_us, now_us)
 
     def _restart(self, request: PlanRequest, now_us: int) -> None:
         """Start on ``request``; a plan still being worked on, or one waiting to be tried
@@ -738,7 +803,10 @@ class InlineCortexLink:
         if self._thinking is not None:
             self._service.stats.superseded += 1
             self.ledger.close(self._thinking[3], "superseded")
-        self._thinking = None
+        if self._reply is not None:  # so is a call still on its way
+            self._service.stats.superseded += 1
+            self.ledger.close(self._reply[1], "superseded")
+        self._thinking, self._reply = None, None
         self._attempt, self._retry_at = None, None
         self._begin(request, now_us)
 
@@ -767,6 +835,7 @@ class InlineCortexLink:
         service.keep_alive(now_us)
         for item in service.drain_feedback():
             self.ledger.verdict(item, service.newest_pose())
+        self._due(now_us)
         if self._rate() <= 0.0:  # the governor has denied cortical compute: think later
             self.denied_ticks += 1
             return
@@ -791,6 +860,7 @@ class InlineCortexLink:
         if self._retry_at is not None and now_us >= self._retry_at and retry is not None:
             self._retry_at = None
             self._begin(retry[0], now_us, attempt=retry[2])
+        self._due(now_us)  # a call that took no time on the planner's clock
         if self._thinking is not None and now_us >= self._thinking[0]:
             _, plan, request, request_id = self._thinking
             self._thinking = None

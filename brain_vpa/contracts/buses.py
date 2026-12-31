@@ -747,6 +747,8 @@ class NackReason(enum.Enum):
     VALIDATOR_FAULT = "validator_fault"  #: an injected check raised; refused fail-closed
     SUPERSEDED_BY_NEWER = "superseded_by_newer"  #: valid, but a newer valid packet arrived
     #: at the same chunk boundary
+    #: the mission's milestones would exceed ``M_max`` (Proposition 10; opt-in, Milestone 17)
+    MILESTONE_BUDGET = "milestone_budget"
 
 
 #: Refusals after which the plan cannot be repaired under the same snapshot: the paper
@@ -867,6 +869,12 @@ class DBusConfig:
             rests on the shield alone (Proposition 9).
         pending_capacity: goal packets the cortex may queue between chunk boundaries.
         feedback_capacity: ACK/NACK records kept for a cortex that is slow to poll.
+        max_milestones: ``M_max`` of Proposition 10's mission bound, enforced by the receiver:
+            a packet whose milestones would bring the ones installed in this mission (this
+            D-bus's life) above it is refused (``MILESTONE_BUDGET``), after every other check.
+            None (the default) leaves the bound to the cortex, as before Milestone 17: a cortex
+            that keeps installing plans restarts the progress record with each and can keep a
+            mission from ever reaching L4.
     """
 
     kappa_stale: float
@@ -875,6 +883,7 @@ class DBusConfig:
     refuse_unobserved_sector: bool = False
     pending_capacity: int = 4
     feedback_capacity: int = 16
+    max_milestones: int | None = None
 
     def __post_init__(self) -> None:
         kappa = float(self.kappa_stale)
@@ -898,6 +907,10 @@ class DBusConfig:
             "feedback_capacity",
             as_count(self.feedback_capacity, "feedback_capacity", minimum=1),
         )
+        if self.max_milestones is not None:
+            object.__setattr__(
+                self, "max_milestones", as_count(self.max_milestones, "max_milestones", minimum=1)
+            )
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -941,6 +954,7 @@ class DBusStats:
     submit_rejected: int
     hand_offs: int = 0
     stale_hand_offs: int = 0
+    milestones_installed: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -1033,6 +1047,7 @@ class DBus:
         )
         self._highest_k = -1
         self._installed = 0
+        self._milestones_installed = 0
         self._refused: dict[NackReason, int] = {r: 0 for r in NackReason}
         self._hand_off: LatestValue[HandOff | None] = LatestValue(
             None, name="D-bus hand-off", enforce_ownership=enforce_ownership
@@ -1167,6 +1182,7 @@ class DBus:
             )
         self._active.publish(winner)
         self._installed += 1
+        self._milestones_installed += int(winner.z_goals.shape[0])
         ack = GoalFeedback(
             kind=FeedbackKind.ACK,
             k=winner.k,
@@ -1187,6 +1203,7 @@ class DBus:
             self._pending.rejected,
             self._hand_offs,
             self._stale_hand_offs,
+            self._milestones_installed,
         )
 
     # -- validation pipeline (order is part of the contract) ---------------
@@ -1210,6 +1227,7 @@ class DBus:
             self._check_admissible,
             self._check_shield_params,
             self._check_shield_feasible,
+            self._check_milestone_budget,
         ):
             verdict = check(packet, ctx)
             if verdict.reason is not None:
@@ -1281,6 +1299,17 @@ class DBus:
                 NackReason.SHIELD_PARAMS_NOT_VERIFIED,
                 f"xi_Pi={packet.shield_param_index} is outside the pre-verified set"
                 f" of size {self._spec.n_shield_param_sets}",
+            )
+        return _ACCEPT
+
+    def _check_milestone_budget(self, packet: GoalPacket, ctx: SwapContext) -> _Verdict:
+        budget = self._config.max_milestones
+        count = int(packet.z_goals.shape[0])
+        if budget is not None and self._milestones_installed + count > budget:
+            return _Verdict(
+                NackReason.MILESTONE_BUDGET,
+                f"{count} more milestones after {self._milestones_installed} installed exceed"
+                f" M_max={budget}",
             )
         return _ACCEPT
 

@@ -45,6 +45,7 @@ from ..contracts.cortical import TaskSpec
 from ..contracts.packets import InterfaceSpec, SymbolicPrecondition
 from ..contracts.rules import MilestoneSpec, PlanRequest
 from ..contracts.world import F64, ComputeConfig
+from ..cortex.chat import VirtualClock
 from ..cortex.planner import (
     MockCortex,
     Planner,
@@ -378,6 +379,7 @@ def mission_stack(
     device: DeviceProfile = ORIN_NANO_SUPER_8GB,
     base_latency_us: int = 100_000,
     cortex: Planner | None = None,
+    planner_clock: VirtualClock | None = None,
 ) -> Stack:
     """Assemble the stack of one mission with an arm's runtime options.
 
@@ -388,6 +390,8 @@ def mission_stack(
     ``cortex`` replaces the mock planner (a VLM on a double, Milestone 17); it is attached with
     what it says it needs (the snapshot, its frames) and gets the arm's precondition. Every
     request carries the mission's task: the instruction and the scenario's waypoints.
+    ``planner_clock`` is the virtual clock such a planner runs on: its calls then take their
+    time on it (:class:`~brain_vpa.runtime.cortex_link.InlineCortexLink`).
     """
     opts = options if options is not None else RuntimeOptions()
     stack = mission_base_stack(
@@ -421,6 +425,7 @@ def mission_stack(
         task=mission_task(scenario),
         frames=requires_frames(planner),
         require_snapshot=requires_snapshot(planner),
+        planner_clock=planner_clock,
     )
     return stack
 

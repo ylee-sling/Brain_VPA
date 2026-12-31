@@ -39,6 +39,7 @@ from ..contracts.cortical import SnapshotWindow, TaskSpec
 from ..contracts.packets import EnergyThermalState, InterfaceSpec
 from ..contracts.rules import CorticalTrace
 from ..contracts.world import ComputeConfig, GovernorSettings, Pose, Shield, StepRecord
+from ..cortex.chat import VirtualClock
 from ..cortex.planner import Planner, requires_frames, requires_snapshot
 from ..cortex.text import HashTextEncoder, TextEncoder
 from ..diencephalon.hypothalamus.barriers import ThermalBarrier
@@ -474,11 +475,12 @@ def attach_cortex(
     reply_budget_us: int | None = None,
     retry_interval_us: int = 1_000_000,
     ttl_cover: bool = True,
+    planner_clock: VirtualClock | None = None,
 ) -> InlineCortexLink:
     """Attach an in-process cortex for lockstep runs (Stage S0); ``invocation`` selects when
     it answers (ablation A1; default: every interrupt, at once). ``oracle``, ``task``,
     ``frames``, ``require_snapshot``, ``reply_budget_us`` and ``ttl_cover``: see
-    :func:`cortex_service`; ``retry_interval_us``: see
+    :func:`cortex_service`; ``retry_interval_us`` and ``planner_clock``: see
     :class:`~brain_vpa.runtime.cortex_link.InlineCortexLink`.
 
     A planner that plans from the snapshot (``requires_snapshot``, a VLM) is attached only with
@@ -512,6 +514,7 @@ def attach_cortex(
         base_latency_us=base_latency_us,
         invocation=invocation,
         retry_interval_us=retry_interval_us,
+        planner_clock=planner_clock,
     )
     stack.cortex = link
     stack.background.append(link)
